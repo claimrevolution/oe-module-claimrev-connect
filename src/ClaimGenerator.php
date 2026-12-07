@@ -18,10 +18,13 @@ namespace OpenEMR\Modules\ClaimRevConnector;
 interface ClaimGenerator
 {
     /**
-     * Implementations may throw. The caller verifies each claim afterwards
-     * (AutoBillFacts::generatedFile) rather than trusting a return value.
+     * Implementations may throw, and may fail part-way (core marks each claim
+     * billed before the batch file is written). The caller verifies each
+     * claim afterwards (AutoBillFacts::generatedFile) rather than trusting
+     * the return value or the absence of an exception.
      *
      * @param list<array{pid: int, encounter: int, partnerId: int, payerId: int, level: int}> $claims
+     * @return list<string> Status messages from the generator (core's bill_info lines), for error reasons.
      */
-    public function generate(array $claims): void;
+    public function generate(array $claims): array;
 }

@@ -25,24 +25,35 @@ final class AutoBillService
 {
     public const LOCK = 'openemr.claimrev_auto_bill';
 
+    public const UNRECOVERABLE_REASON = 'Marked billed but no claim file was written — review in Billing Manager';
+
+    /** Lines of core's billing messages kept in an error reason. */
+    private const REASON_MESSAGE_LINES = 3;
+
     /** @var callable(int, int, int): array<string, mixed> */
     private $loadFacts;
 
-    /** @var callable(int, int): ?string */
+    /** @var callable(int, int, string): array{outcome: string, file: string} */
     private $generatedFile;
+
+    /** @var callable(): string */
+    private $dbNow;
 
     /**
      * @param callable(int, int, int): array<string, mixed> $loadFacts AutoBillFacts::load
-     * @param callable(int, int): ?string $generatedFile AutoBillFacts::generatedFile
+     * @param callable(int, int, string): array{outcome: string, file: string} $generatedFile AutoBillFacts::generatedFile
+     * @param callable(): string $dbNow AutoBillFacts::dbNow (database clock, compared with billing.process_date)
      */
     public function __construct(
         private readonly ClaimGenerator $generator,
         callable $loadFacts,
         callable $generatedFile,
+        callable $dbNow,
         private readonly int $claimRevPartnerId,
     ) {
         $this->loadFacts = $loadFacts;
         $this->generatedFile = $generatedFile;
+        $this->dbNow = $dbNow;
     }
 
     public static function run(): void
@@ -71,6 +82,7 @@ final class AutoBillService
                     new CoreClaimGenerator(),
                     AutoBillFacts::load(...),
                     AutoBillFacts::generatedFile(...),
+                    AutoBillFacts::dbNow(...),
                     AutoBillFacts::claimRevPartnerId()
                 );
                 return $service->process(ReadyToBillRepository::selectDue());
@@ -131,17 +143,20 @@ final class AutoBillService
             return $summary;
         }
 
-        $batchError = '';
-        try {
-            $this->generator->generate($batch);
-        } catch (\Throwable $e) {
-            $batchError = $e->getMessage();
-        }
+        [$batchRun, $batchMessages] = $this->attempt($batch);
         $failed = [];
         foreach ($batch as $claim) {
-            if (!$this->recordIfGenerated($claim, $summary)) {
+            if (!$this->recordOutcome($claim, $batchRun['since'], $summary)) {
                 $failed[] = $claim;
             }
+        }
+        if ($batchRun['error'] !== '') {
+            // Logged even when every claim verified: core threw after the
+            // last claim (e.g. in its completion step) and someone should know.
+            ServiceContainer::getLogger()->warning(
+                'ClaimRev auto-bill: claim generation threw',
+                ['error' => $batchRun['error'], 'claims' => count($batch)]
+            );
         }
         if ($failed === []) {
             return $summary;
@@ -150,19 +165,16 @@ final class AutoBillService
         // One bad encounter must not block the rest: retry the failures alone.
         // A batch of one has already had its only attempt.
         foreach ($failed as $claim) {
-            $error = $batchError;
+            $error = $batchRun['error'];
+            $messages = $batchMessages;
             if (count($batch) > 1) {
-                $error = '';
-                try {
-                    $this->generator->generate([$claim]);
-                } catch (\Throwable $e) {
-                    $error = $e->getMessage();
-                }
-                if ($this->recordIfGenerated($claim, $summary)) {
+                [$single, $messages] = $this->attempt([$claim]);
+                $error = $single['error'];
+                if ($this->recordOutcome($claim, $single['since'], $summary)) {
                     continue;
                 }
             }
-            $reason = $error !== '' ? $error : 'Claim was not generated (see the billing log)';
+            $reason = self::failureReason($error, $messages);
             ReadyToBillRepository::recordError($claim['pid'], $claim['encounter'], $reason);
             $summary['errors']++;
             $summary['problems'][] = 'Patient ' . $claim['pid'] . ' encounter ' . $claim['encounter'] . ': ' . $reason;
@@ -171,17 +183,64 @@ final class AutoBillService
     }
 
     /**
+     * Error reason for a claim that was not generated: the exception message
+     * if there was one, otherwise the last few lines core reported.
+     *
+     * @param list<string> $messages
+     */
+    public static function failureReason(string $error, array $messages): string
+    {
+        if ($error !== '') {
+            return $error;
+        }
+        $lines = array_values(array_filter(array_map(
+            static fn (string $m): string => trim(strip_tags($m)),
+            $messages
+        ), static fn (string $m): bool => $m !== ''));
+        if ($lines === []) {
+            return 'Claim was not generated (no message from core billing)';
+        }
+        return 'Claim was not generated: ' . implode(' / ', array_slice($lines, -self::REASON_MESSAGE_LINES));
+    }
+
+    /**
+     * @param list<array{pid: int, encounter: int, partnerId: int, payerId: int, level: int}> $claims
+     * @return array{0: array{since: string, error: string}, 1: list<string>}
+     */
+    private function attempt(array $claims): array
+    {
+        $since = ($this->dbNow)();
+        try {
+            $messages = $this->generator->generate($claims);
+            return [['since' => $since, 'error' => ''], $messages];
+        } catch (\Throwable $e) {
+            return [['since' => $since, 'error' => $e->getMessage()], []];
+        }
+    }
+
+    /**
+     * Records sent or unrecoverable; returns false when the claim was not
+     * billed at all (the caller may retry it).
+     *
      * @param array{pid: int, encounter: int, partnerId: int, payerId: int, level: int} $claim
      * @param array{sent: int, skipped: int, held: int, errors: int, problems: list<string>} $summary
      */
-    private function recordIfGenerated(array $claim, array &$summary): bool
+    private function recordOutcome(array $claim, string $since, array &$summary): bool
     {
-        $file = ($this->generatedFile)($claim['pid'], $claim['encounter']);
-        if ($file === null) {
-            return false;
+        $result = ($this->generatedFile)($claim['pid'], $claim['encounter'], $since);
+        switch ($result['outcome']) {
+            case AutoBillFacts::GENERATED:
+                ReadyToBillRepository::recordSent($claim['pid'], $claim['encounter'], $claim['level'], $result['file']);
+                $summary['sent']++;
+                return true;
+            case AutoBillFacts::NO_FILE:
+                ReadyToBillRepository::recordUnrecoverable($claim['pid'], $claim['encounter'], self::UNRECOVERABLE_REASON);
+                $summary['errors']++;
+                $summary['problems'][] = 'Patient ' . $claim['pid'] . ' encounter ' . $claim['encounter'] . ': '
+                    . self::UNRECOVERABLE_REASON;
+                return true;
+            default:
+                return false;
         }
-        ReadyToBillRepository::recordSent($claim['pid'], $claim['encounter'], $claim['level'], $file);
-        $summary['sent']++;
-        return true;
     }
 }

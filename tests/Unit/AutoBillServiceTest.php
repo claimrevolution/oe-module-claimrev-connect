@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
 
+use OpenEMR\Modules\ClaimRevConnector\AutoBillFacts;
 use OpenEMR\Modules\ClaimRevConnector\AutoBillService;
 use OpenEMR\Modules\ClaimRevConnector\ClaimGenerator;
 use OpenEMR\Modules\ClaimRevConnector\ReadyToBillState;
@@ -13,13 +14,22 @@ final class AutoBillServiceTest extends TestCase
 {
     /** @var list<list<array<string, int>>> */
     private array $generated = [];
-    /** @var array<string, string|null> "pid-enc" => file after generation */
+    /** @var array<string, array{outcome: string, file: string}> "pid-enc" => verification result after generation */
     private array $files = [];
     /** @var array<string, array<string, mixed>> "pid-enc" => facts overrides */
     private array $facts = [];
     /** @var list<int> encounters the generator throws on when batched alone */
     private array $explodeAlone = [];
     private bool $explodeBatch = false;
+    /** @var list<int> encounters core silently leaves unbilled (no exception) */
+    private array $silentlySkipped = [];
+    /** @var list<int> encounters core marks billed but writes no file for */
+    private array $billedWithoutFile = [];
+    /** @var list<string> messages the generator returns */
+    private array $messages = [];
+    /** @var list<string> the "since" each verification was asked about */
+    private array $verifiedSince = [];
+    private int $clock = 0;
 
     protected function setUp(): void
     {
@@ -34,9 +44,9 @@ final class AutoBillServiceTest extends TestCase
             {
             }
 
-            public function generate(array $claims): void
+            public function generate(array $claims): array
             {
-                $this->t->recordGenerate($claims);
+                return $this->t->recordGenerate($claims);
             }
         };
         return new AutoBillService(
@@ -45,15 +55,27 @@ final class AutoBillServiceTest extends TestCase
                 'fingerprint' => 'fp', 'totalLines' => 1, 'unbilledLines' => 1, 'level' => 1, 'payerId' => 12,
                 'payerPartnerId' => 4, 'claimRevPartnerId' => $partner, 'missingNpi' => [], 'institutional' => false,
             ],
-            fn (int $pid, int $enc): ?string => $this->files["$pid-$enc"] ?? null,
+            function (int $pid, int $enc, string $since): array {
+                $this->verifiedSince[] = $since;
+                return $this->files["$pid-$enc"] ?? ['outcome' => AutoBillFacts::NOT_BILLED, 'file' => ''];
+            },
+            fn (): string => 'now-' . ++$this->clock,
             4
         );
     }
 
-    /** @param list<array<string, int>> $claims */
-    public function recordGenerate(array $claims): void
+    /**
+     * @param list<array<string, int>> $claims
+     * @return list<string>
+     */
+    public function recordGenerate(array $claims): array
     {
         $this->generated[] = $claims;
+        foreach ($claims as $c) {
+            if (in_array($c['encounter'], $this->billedWithoutFile, true)) {
+                $this->files[$c['pid'] . '-' . $c['encounter']] = ['outcome' => AutoBillFacts::NO_FILE, 'file' => ''];
+            }
+        }
         if (count($claims) > 1 && $this->explodeBatch) {
             throw new \RuntimeException('batch failed');
         }
@@ -61,10 +83,14 @@ final class AutoBillServiceTest extends TestCase
             throw new \RuntimeException('bad claim ' . $claims[0]['encounter']);
         }
         foreach ($claims as $c) {
-            if (!in_array($c['encounter'], $this->explodeAlone, true)) {
-                $this->files[$c['pid'] . '-' . $c['encounter']] = 'batch.txt';
+            $key = $c['pid'] . '-' . $c['encounter'];
+            $skipped = in_array($c['encounter'], $this->explodeAlone, true)
+                || in_array($c['encounter'], $this->silentlySkipped, true);
+            if (!$skipped && !isset($this->files[$key])) {
+                $this->files[$key] = ['outcome' => AutoBillFacts::GENERATED, 'file' => 'batch.txt'];
             }
         }
+        return $this->messages;
     }
 
     private static function row(int $enc, string $state = ReadyToBillState::WAITING): array
@@ -78,15 +104,20 @@ final class AutoBillServiceTest extends TestCase
         return array_values(array_filter(\ClaimRevStubState::$queries, fn ($q) => str_starts_with($q['sql'], 'UPDATE')));
     }
 
+    /** @return list<array{sql: string, binds: array<int|string, mixed>}> */
+    private static function errorUpdates(): array
+    {
+        return array_values(array_filter(self::updates(), fn ($u) => str_contains($u['sql'], 'attempts = attempts + 1')));
+    }
+
     public function testCleanEncountersAreGeneratedInOneBatchAndRecordedSent(): void
     {
         $summary = $this->service()->process([self::row(5), self::row(6)]);
         self::assertCount(1, $this->generated);
         self::assertSame([5, 6], array_column($this->generated[0], 'encounter'));
         self::assertSame(2, $summary['sent']);
-        foreach (self::updates() as $u) {
-            self::assertStringContainsString('sent_level_1_at = NOW()', $u['sql']);
-        }
+        $sent = array_values(array_filter(self::updates(), fn ($u) => str_contains($u['sql'], 'sent_level_1_at = NOW()')));
+        self::assertCount(2, $sent);
     }
 
     public function testSkippedAndHeldRowsAreNotGenerated(): void
@@ -120,7 +151,7 @@ final class AutoBillServiceTest extends TestCase
         self::assertCount(4, $this->generated);
         self::assertSame(2, $summary['sent']);
         self::assertSame(1, $summary['errors']);
-        $errors = array_values(array_filter(self::updates(), fn ($u) => str_contains($u['sql'], 'attempts = attempts + 1')));
+        $errors = self::errorUpdates();
         self::assertCount(1, $errors);
         self::assertSame(['error', 'bad claim 6', 1, 6], $errors[0]['binds']);
     }
@@ -144,8 +175,82 @@ final class AutoBillServiceTest extends TestCase
     public function testSecondaryLevelIsPassedToTheGenerator(): void
     {
         $this->facts['1-5'] = ['level' => 2];
-        $this->service()->process([self::row(5, ReadyToBillState::SENT)]);
+        $this->service()->process([self::row(5)]);
         self::assertSame(2, $this->generated[0][0]['level']);
-        self::assertStringContainsString('sent_level_2_at', self::updates()[0]['sql']);
+        $sent = array_values(array_filter(self::updates(), fn ($u) => str_contains($u['sql'], 'sent_level_2_at')));
+        self::assertCount(1, $sent);
+    }
+
+    public function testSilentFailureReasonUsesCoreMessages(): void
+    {
+        $this->silentlySkipped = [5];
+        $this->messages = ['<b>No X-12 partner assigned for claim 1-5</b>', ''];
+        $this->service()->process([self::row(5)]);
+        self::assertSame(
+            'Claim was not generated: No X-12 partner assigned for claim 1-5',
+            self::errorUpdates()[0]['binds'][1]
+        );
+    }
+
+    public function testBilledButNoFileIsUnrecoverableAndNotRetried(): void
+    {
+        $this->explodeBatch = true;
+        $this->billedWithoutFile = [5];
+        $summary = $this->service()->process([self::row(5), self::row(6)]);
+        // batch + retry of 6 only; 5 must never be generated again
+        self::assertCount(2, $this->generated);
+        self::assertSame([6], array_column($this->generated[1], 'encounter'));
+        self::assertSame(1, $summary['sent']);
+        self::assertSame(1, $summary['errors']);
+        self::assertSame([], self::errorUpdates());
+        $unrecoverable = array_values(array_filter(self::updates(), fn ($u) => str_contains($u['sql'], 'attempts = ?')));
+        self::assertCount(1, $unrecoverable);
+        self::assertSame(
+            [ReadyToBillState::ERROR, AutoBillService::UNRECOVERABLE_REASON, ReadyToBillState::MAX_ATTEMPTS, 1, 5],
+            $unrecoverable[0]['binds']
+        );
+    }
+
+    public function testBilledButNoFileWithoutAnExceptionIsUnrecoverable(): void
+    {
+        $this->billedWithoutFile = [5];
+        $summary = $this->service()->process([self::row(5)]);
+        self::assertCount(1, $this->generated);
+        self::assertSame(1, $summary['errors']);
+        self::assertStringContainsString(AutoBillService::UNRECOVERABLE_REASON, $summary['problems'][0]);
+    }
+
+    public function testVerificationUsesTheClockReadBeforeEachAttempt(): void
+    {
+        $this->explodeBatch = true;
+        $this->service()->process([self::row(5), self::row(6)]);
+        // the batch is verified against now-1, each single against its own reading
+        self::assertSame(['now-1', 'now-1', 'now-2', 'now-3'], $this->verifiedSince);
+    }
+
+    public function testExceptionIsLoggedEvenWhenEveryClaimVerifies(): void
+    {
+        $this->explodeBatch = true;
+        $this->files['1-5'] = ['outcome' => AutoBillFacts::GENERATED, 'file' => 'b.txt'];
+        $this->files['1-6'] = ['outcome' => AutoBillFacts::GENERATED, 'file' => 'b.txt'];
+        $summary = $this->service()->process([self::row(5), self::row(6)]);
+        self::assertSame(2, $summary['sent']);
+        self::assertCount(1, $this->generated);
+        $warnings = array_values(array_filter(\ClaimRevStubState::$logs, fn ($l) => $l['level'] === 'warning'));
+        self::assertCount(1, $warnings);
+        self::assertSame('batch failed', $warnings[0]['context']['error']);
+    }
+
+    public function testFailureReasonPrefersTheExceptionAndKeepsTheLastLines(): void
+    {
+        self::assertSame('boom', AutoBillService::failureReason('boom', ['x']));
+        self::assertSame(
+            'Claim was not generated: b / c / d',
+            AutoBillService::failureReason('', ['a', ' b ', 'c', '', 'd'])
+        );
+        self::assertSame(
+            'Claim was not generated (no message from core billing)',
+            AutoBillService::failureReason('', [])
+        );
     }
 }

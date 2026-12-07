@@ -24,6 +24,11 @@ use OpenEMR\Core\OEGlobalsBag;
  */
 final class AutoBillFacts
 {
+    /** generatedFile() outcomes. */
+    public const GENERATED = 'generated';
+    public const NOT_BILLED = 'not_billed';
+    public const NO_FILE = 'no_file';
+
     public static function claimRevPartnerId(): int
     {
         $name = OEGlobalsBag::getInstance()->getString(GlobalConfig::CONFIG_X12_PARTNER_NAME, 'ClaimRev');
@@ -100,11 +105,29 @@ final class AutoBillFacts
         ];
     }
 
+    /** The database clock, to compare with billing.process_date (stamped by MySQL NOW()). */
+    public static function dbNow(): string
+    {
+        return TypeCoerce::asString(QueryUtils::fetchSingleValue('SELECT NOW() AS now', 'now'));
+    }
+
     /**
-     * After generation: the batch file the encounter went into, or null when
-     * it still has unbilled lines (generation did not happen for it).
+     * After a generate() call that started at $since (database clock): did
+     * this encounter really go out?
+     *
+     * - NOT_BILLED: it still has unbilled lines, so generation did not reach
+     *   it. Safe to try again.
+     * - NO_FILE: core marked it billed, but no line was stamped with a batch
+     *   file since $since, the file is not on disk, or (when core queues
+     *   uploads) no x12_remote_tracker row exists for it. Core marks each
+     *   claim billed before the batch file is written, so a failure part-way
+     *   leaves exactly this. Never retried: generating again would bill it
+     *   twice.
+     * - GENERATED: billed, stamped, on disk and queued. 'file' is the batch.
+     *
+     * @return array{outcome: string, file: string}
      */
-    public static function generatedFile(int $pid, int $encounter): ?string
+    public static function generatedFile(int $pid, int $encounter, string $since): array
     {
         $unbilled = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
             "SELECT COUNT(*) AS n FROM billing b INNER JOIN code_types ct ON ct.ct_key = b.code_type "
@@ -114,18 +137,66 @@ final class AutoBillFacts
             [$pid, $encounter]
         ));
         if ($unbilled > 0) {
-            return null;
+            return ['outcome' => self::NOT_BILLED, 'file' => ''];
         }
         // Same code-type join as the count above, for consistency with
         // BillingFingerprint::loadRows() (core-billable lines, not a hand-rolled
         // COPAY exclusion).
-        $file = TypeCoerce::asString(QueryUtils::fetchSingleValue(
-            "SELECT b.process_file FROM billing b INNER JOIN code_types ct ON ct.ct_key = b.code_type "
+        $row = QueryUtils::querySingleRow(
+            "SELECT b.process_file, b.x12_partner_id FROM billing b INNER JOIN code_types ct ON ct.ct_key = b.code_type "
             . "WHERE b.pid = ? AND b.encounter = ? AND b.activity = 1 AND ct.ct_claim = 1 AND ct.ct_active = 1 "
-            . "AND b.process_file <> '' ORDER BY b.process_date DESC LIMIT 1",
-            'process_file',
-            [$pid, $encounter]
-        ));
-        return $file === '' ? null : $file;
+            . "AND b.process_file <> '' AND b.process_date >= ? ORDER BY b.process_date DESC, b.id DESC LIMIT 1",
+            [$pid, $encounter, $since]
+        );
+        $file = $row === false ? '' : TypeCoerce::asString($row['process_file'] ?? '');
+        if ($file === '') {
+            return ['outcome' => self::NO_FILE, 'file' => ''];
+        }
+        $partnerId = TypeCoerce::asInt($row['x12_partner_id'] ?? 0);
+        if (!self::batchFileExists($file, $partnerId)) {
+            return ['outcome' => self::NO_FILE, 'file' => $file];
+        }
+        if (TypeCoerce::asBool(OEGlobalsBag::getInstance()->get('auto_sftp_claims_to_x12_partner'))) {
+            $queued = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
+                'SELECT COUNT(*) AS n FROM x12_remote_tracker WHERE x12_filename = ?',
+                'n',
+                [$file]
+            ));
+            if ($queued === 0) {
+                return ['outcome' => self::NO_FILE, 'file' => $file];
+            }
+        }
+        return ['outcome' => self::GENERATED, 'file' => $file];
+    }
+
+    /**
+     * BillingClaimBatch writes to OE_SITE_DIR/documents/edi; the
+     * per-insurance generator (gen_x12_based_on_ins_co) writes to the
+     * partner's x12_sftp_local_dir instead when one is set. Check both.
+     */
+    private static function batchFileExists(string $file, int $partnerId): bool
+    {
+        $name = basename($file);
+        $dirs = [];
+        $siteDir = OEGlobalsBag::getInstance()->getString('OE_SITE_DIR');
+        if ($siteDir !== '') {
+            $dirs[] = $siteDir . DIRECTORY_SEPARATOR . 'documents' . DIRECTORY_SEPARATOR . 'edi';
+        }
+        if ($partnerId > 0) {
+            $partnerDir = TypeCoerce::asString(QueryUtils::fetchSingleValue(
+                'SELECT x12_sftp_local_dir FROM x12_partners WHERE id = ?',
+                'x12_sftp_local_dir',
+                [$partnerId]
+            ));
+            if ($partnerDir !== '') {
+                $dirs[] = rtrim($partnerDir, '/\\');
+            }
+        }
+        foreach ($dirs as $dir) {
+            if (is_file($dir . DIRECTORY_SEPARATOR . $name)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

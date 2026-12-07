@@ -65,6 +65,20 @@ final class ReadyToBillRepository
         );
     }
 
+    /**
+     * An error that must not be retried (e.g. core marked the claim billed
+     * but wrote no file): attempts jump to MAX_ATTEMPTS so selectDue never
+     * picks the row up again until someone re-flags it.
+     */
+    public static function recordUnrecoverable(int $pid, int $encounter, string $reason): void
+    {
+        QueryUtils::sqlStatementThrowException(
+            'UPDATE mod_claimrev_ready_to_bill SET state = ?, state_reason = ?, attempts = ?, updated_at = NOW() '
+            . 'WHERE pid = ? AND encounter = ?',
+            [ReadyToBillState::ERROR, $reason, ReadyToBillState::MAX_ATTEMPTS, $pid, $encounter]
+        );
+    }
+
     public static function recordSent(int $pid, int $encounter, int $level, string $filename): void
     {
         $column = match ($level) {

@@ -23,11 +23,47 @@ use OpenEMR\Billing\BillingProcessor\BillingProcessor;
  */
 final class CoreClaimGenerator implements ClaimGenerator
 {
-    public function generate(array $claims): void
+    /** time() when the previous generate() call in this process finished. */
+    private static int $lastCallEndedAt = 0;
+
+    public function generate(array $claims): array
     {
         if ($claims === []) {
-            return;
+            return [];
         }
+        self::waitForNextSecond();
+        // Core prints progress for the Billing Manager pop-up; nothing reads it here.
+        ob_start();
+        try {
+            $logger = (new BillingProcessor(self::buildPost($claims)))->execute();
+            try {
+                // Writes core's billing log (process_bills.log), as
+                // billing_process.php does after rendering. The generator's
+                // completion callback may print download JS or need a CSRF
+                // key the background run doesn't have; the log is written
+                // before the callback runs, so a throw here loses nothing.
+                $logger->onLogComplete();
+            } catch (\Throwable) {
+            }
+            $messages = [];
+            foreach ((array) $logger->bill_info() as $line) {
+                $messages[] = TypeCoerce::asString($line);
+            }
+            return $messages;
+        } finally {
+            ob_end_clean();
+            self::$lastCallEndedAt = time();
+        }
+    }
+
+    /**
+     * The POST array Billing Manager's "Generate X12" sends for these claims.
+     *
+     * @param list<array{pid: int, encounter: int, partnerId: int, payerId: int, level: int}> $claims
+     * @return array{bn_x12: string, 'btn-continue': string, claims: array<string, array{bill: string, partner: string, payer: string}>}
+     */
+    public static function buildPost(array $claims): array
+    {
         $post = ['bn_x12' => '1', 'btn-continue' => '1', 'claims' => []];
         foreach ($claims as $claim) {
             $prefix = match ($claim['level']) {
@@ -41,12 +77,20 @@ final class CoreClaimGenerator implements ClaimGenerator
                 'payer' => $prefix . $claim['payerId'],
             ];
         }
-        // Core prints progress for the Billing Manager pop-up; nothing reads it here.
-        ob_start();
-        try {
-            (new BillingProcessor($post))->execute();
-        } finally {
-            ob_end_clean();
+        return $post;
+    }
+
+    /**
+     * Core names the batch file date('Y-m-d-His') (plus "-p<partner>" for the
+     * per-insurance generator) and appends to it, and each call queues an
+     * x12_remote_tracker row for that filename. Two calls in the same second
+     * would merge into one file that is uploaded twice, so every call starts
+     * in a later second than the previous call ended in.
+     */
+    private static function waitForNextSecond(): void
+    {
+        while (time() <= self::$lastCallEndedAt) {
+            usleep(50_000);
         }
     }
 }

@@ -45,6 +45,14 @@ final class ReadyToBillRepositoryTest extends TestCase
         self::assertSame([ReadyToBillState::ERROR, 'boom', 3, 9], $q['binds']);
     }
 
+    public function testRecordUnrecoverableStopsRetriesAtMaxAttempts(): void
+    {
+        ReadyToBillRepository::recordUnrecoverable(3, 9, 'no file');
+        $q = $this->lastQuery();
+        self::assertStringContainsString('attempts = ?', $q['sql']);
+        self::assertSame([ReadyToBillState::ERROR, 'no file', ReadyToBillState::MAX_ATTEMPTS, 3, 9], $q['binds']);
+    }
+
     public function testRecordSentWritesTheLevelColumn(): void
     {
         ReadyToBillRepository::recordSent(3, 9, 2, 'batch.txt');
