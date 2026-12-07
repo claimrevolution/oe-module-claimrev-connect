@@ -20,10 +20,15 @@ final class ReadyToBillState
     public const HELD_CHANGED = 'held_changed';
     public const SKIPPED = 'skipped';
     public const ERROR = 'error';
+    /** Set on a batch just before generation; never picked up again if left behind. */
+    public const GENERATING = 'generating';
     public const SENT = 'sent';
     public const FORWARDED = 'forwarded';
     public const REJECTED = 'rejected';
 
     /** Generation attempts before an errored row stops retrying until re-flagged. */
     public const MAX_ATTEMPTS = 3;
+
+    /** state_reason of a generating row: what stays visible if the run dies mid-generation. */
+    public const GENERATING_REASON = 'Claim generation was interrupted — check Billing Manager';
 }

@@ -131,4 +131,25 @@ final class ReadyToBillRepositoryTest extends TestCase
         $q = $this->lastQuery();
         self::assertSame([ReadyToBillState::FORWARDED, null, 3, 9], $q['binds']);
     }
+
+    public function testMarkGeneratingUpdatesTheWholeBatchInOneStatement(): void
+    {
+        ReadyToBillRepository::markGenerating([['pid' => 3, 'encounter' => 9], ['pid' => 4, 'encounter' => 10]]);
+        self::assertCount(1, \ClaimRevStubState::$queries);
+        $q = $this->lastQuery();
+        self::assertStringContainsString('WHERE (pid, encounter) IN ((?, ?), (?, ?))', $q['sql']);
+        self::assertSame([ReadyToBillState::GENERATING, ReadyToBillState::GENERATING_REASON, 3, 9, 4, 10], $q['binds']);
+    }
+
+    public function testMarkGeneratingWithNoClaimsRunsNoQuery(): void
+    {
+        ReadyToBillRepository::markGenerating([]);
+        self::assertSame([], \ClaimRevStubState::$queries);
+    }
+
+    public function testSelectDueNeverPicksUpGeneratingRows(): void
+    {
+        ReadyToBillRepository::selectDue();
+        self::assertStringNotContainsString('generating', $this->lastQuery()['sql']);
+    }
 }

@@ -23,6 +23,8 @@ use OpenEMR\Common\Database\QueryUtils;
 final class AutomationState
 {
     public const AUTO_BILL_LAST_RUN = 'auto_bill_last_run';
+    /** Date (Y-m-d) the last auto-bill configuration-problem notice was sent. */
+    public const AUTO_BILL_CONFIG_NOTICE = 'auto_bill_config_notice';
     public const AUTO_POST_LAST_RUN = 'auto_post_last_run';
     public const AUTO_POST_CURSOR = 'auto_post_cursor';
     public const AUTO_POST_FETCH_FAILURES = 'auto_post_fetch_failures';

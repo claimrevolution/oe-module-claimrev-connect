@@ -56,6 +56,30 @@ final class ReadyToBillRepository
         );
     }
 
+    /**
+     * Mark a batch as being generated. The reason is what stays visible if
+     * the run dies before recording an outcome (core calls die() on some
+     * malformed claims). selectDue() never picks these rows up again.
+     *
+     * @param list<array{pid: int, encounter: int}> $claims
+     */
+    public static function markGenerating(array $claims): void
+    {
+        if ($claims === []) {
+            return;
+        }
+        $binds = [ReadyToBillState::GENERATING, ReadyToBillState::GENERATING_REASON];
+        foreach ($claims as $claim) {
+            $binds[] = $claim['pid'];
+            $binds[] = $claim['encounter'];
+        }
+        QueryUtils::sqlStatementThrowException(
+            'UPDATE mod_claimrev_ready_to_bill SET state = ?, state_reason = ?, updated_at = NOW() '
+            . 'WHERE (pid, encounter) IN (' . implode(', ', array_fill(0, count($claims), '(?, ?)')) . ')',
+            $binds
+        );
+    }
+
     public static function recordError(int $pid, int $encounter, string $reason): void
     {
         QueryUtils::sqlStatementThrowException(
@@ -110,9 +134,10 @@ final class ReadyToBillRepository
 
     /**
      * Rows the auto-bill run looks at: never-sent or retryable rows, plus sent
-     * rows core has re-queued for the next payer level (unbilled billable
-     * lines exist again). A sent row with nothing left to bill is never
-     * rescanned.
+     * rows with unbilled billable lines again (core re-queued them for the
+     * next payer level, or someone re-opened them; AutoBillCheck tells the
+     * two apart). A sent row with nothing left to bill is never rescanned,
+     * and neither is a row left in `generating` by an interrupted run.
      *
      * @return list<array<string, mixed>>
      */

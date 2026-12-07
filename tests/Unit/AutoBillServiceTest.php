@@ -134,15 +134,6 @@ final class AutoBillServiceTest extends TestCase
         self::assertCount(1, $summary['problems']);
     }
 
-    public function testAlreadyHeldRowIsNotReportedAgain(): void
-    {
-        $this->facts['1-6'] = ['fingerprint' => 'changed'];
-        $row = self::row(6, ReadyToBillState::WAITING);
-        $row['state'] = ReadyToBillState::HELD_CHANGED;
-        $summary = $this->service()->process([$row]);
-        self::assertSame([], $summary['problems']);
-    }
-
     public function testBatchFailureRetriesOneAtATimeAndIsolatesTheBadClaim(): void
     {
         $this->explodeBatch = true;
@@ -271,5 +262,54 @@ final class AutoBillServiceTest extends TestCase
         self::assertSame([], $this->generated);
         self::assertSame(1, $summary['skipped']);
         self::assertSame([ReadyToBillState::SKIPPED, AutoBillCheck::REOPENED_REASON, 1, 5], self::updates()[0]['binds']);
+    }
+
+    public function testBatchIsMarkedGeneratingBeforeTheGeneratorRuns(): void
+    {
+        $this->facts['1-7'] = ['payerPartnerId' => 9];
+        $this->service()->process([self::row(5), self::row(6), self::row(7)]);
+        $first = self::updates()[1]; // [0] is the skip of encounter 7
+        self::assertStringContainsString('(pid, encounter) IN ((?, ?), (?, ?))', $first['sql']);
+        self::assertSame(
+            [ReadyToBillState::GENERATING, ReadyToBillState::GENERATING_REASON, 1, 5, 1, 6],
+            $first['binds']
+        );
+        $last = self::updates()[array_key_last(self::updates())];
+        self::assertSame(ReadyToBillState::SENT, $last['binds'][0]);
+    }
+
+    public function testNothingIsMarkedGeneratingWhenNothingIsGenerated(): void
+    {
+        $this->facts['1-5'] = ['payerPartnerId' => 9];
+        $this->service()->process([self::row(5)]);
+        foreach (self::updates() as $u) {
+            self::assertNotSame(ReadyToBillState::GENERATING, $u['binds'][0]);
+        }
+    }
+
+    public function testEveryHoldIsReported(): void
+    {
+        $this->facts['1-5'] = ['fingerprint' => 'changed'];
+        $this->facts['1-6'] = ['fingerprint' => 'changed'];
+        $summary = $this->service()->process([self::row(5), self::row(6)]);
+        self::assertSame(2, $summary['held']);
+        self::assertCount(2, $summary['problems']);
+    }
+
+    public function testConfigProblemNeedsThePartnerAndCoreUploadQueueing(): void
+    {
+        self::assertNull(AutoBillService::configProblem(4, '1'));
+        self::assertNull(AutoBillService::configProblem(4, true));
+        self::assertStringContainsString('X12 partner', (string) AutoBillService::configProblem(0, '1'));
+        self::assertStringContainsString('Automatically SFTP', (string) AutoBillService::configProblem(4, '0'));
+        self::assertNotNull(AutoBillService::configProblem(4, ''));
+        self::assertNotNull(AutoBillService::configProblem(4, null));
+    }
+
+    public function testConfigNoticeIsSentAtMostOncePerDay(): void
+    {
+        self::assertTrue(AutoBillService::configNoticeDue(null, '2026-12-07'));
+        self::assertTrue(AutoBillService::configNoticeDue('2026-12-06', '2026-12-07'));
+        self::assertFalse(AutoBillService::configNoticeDue('2026-12-07', '2026-12-07'));
     }
 }

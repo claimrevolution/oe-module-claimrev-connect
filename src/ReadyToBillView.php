@@ -53,6 +53,7 @@ final class ReadyToBillView
             ReadyToBillState::SKIPPED => ['status' => $state, 'label' => sprintf(xl('Skipped: %s'), $reason)],
             ReadyToBillState::ERROR => ['status' => $state, 'label' => sprintf(xl('Error: %s'), $reason)],
             ReadyToBillState::REJECTED => ['status' => $state, 'label' => sprintf(xl('Rejected: %s'), $reason)],
+            ReadyToBillState::GENERATING => ['status' => $state, 'label' => xl('Claim generation was interrupted — check Billing Manager')],
             default => ['status' => 'not_marked', 'label' => xl('Not marked ready to bill')],
         };
     }

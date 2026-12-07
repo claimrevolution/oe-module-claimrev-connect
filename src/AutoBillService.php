@@ -76,18 +76,40 @@ final class AutoBillService
             return;
         }
         try {
+            // Another process may have finished a run between the check above
+            // and taking the lock.
+            if (!AutomationState::isDue(AutomationState::AUTO_BILL_LAST_RUN, $interval, time())) {
+                return;
+            }
             AutomationState::set(AutomationState::AUTO_BILL_LAST_RUN, date('Y-m-d H:i:s'));
-            $summary = AutomationUser::runAs($user, function (): array {
+            $partnerId = AutoBillFacts::claimRevPartnerId();
+            $problem = self::configProblem($partnerId, $globals->get('auto_sftp_claims_to_x12_partner'));
+            if ($problem !== null) {
+                // Leave every row alone: skipping them all would need every
+                // encounter re-flagged once the setting is fixed.
+                $logger->warning('ClaimRev auto-bill skipped: ' . $problem);
+                $today = date('Y-m-d');
+                if (self::configNoticeDue(AutomationState::get(AutomationState::AUTO_BILL_CONFIG_NOTICE), $today)) {
+                    AutomationUser::runAs($user, static function () use ($problem): void {
+                        AutomationNotifier::send('Auto-billing is not running', [$problem]);
+                    });
+                    AutomationState::set(AutomationState::AUTO_BILL_CONFIG_NOTICE, $today);
+                }
+                return;
+            }
+            $summary = AutomationUser::runAs($user, function () use ($partnerId): array {
                 $service = new self(
                     new CoreClaimGenerator(),
                     AutoBillFacts::load(...),
                     AutoBillFacts::generatedFile(...),
                     AutoBillFacts::dbNow(...),
-                    AutoBillFacts::claimRevPartnerId()
+                    $partnerId
                 );
-                return $service->process(ReadyToBillRepository::selectDue());
+                $summary = $service->process(ReadyToBillRepository::selectDue());
+                // Inside runAs so the message is authored by the automation user.
+                AutomationNotifier::send('Auto-billing needs attention', $summary['problems']);
+                return $summary;
             });
-            AutomationNotifier::send('Auto-billing needs attention', $summary['problems']);
             if ($summary['sent'] + $summary['errors'] > 0) {
                 $logger->info('ClaimRev auto-bill run', $summary);
             }
@@ -96,6 +118,31 @@ final class AutoBillService
         } finally {
             NamedLock::release(self::LOCK);
         }
+    }
+
+    /**
+     * A setting that would make every run fail or strand its files, or null.
+     * Checked before any row is touched.
+     *
+     * Without core's auto_sftp_claims_to_x12_partner, core writes the batch
+     * but never queues it in x12_remote_tracker, so nothing would upload it.
+     */
+    public static function configProblem(int $claimRevPartnerId, mixed $autoSftp): ?string
+    {
+        if ($claimRevPartnerId <= 0) {
+            return 'The ClaimRev X12 partner was not found. Check the X12 partner name in the ClaimRev Connect settings.';
+        }
+        if (!TypeCoerce::asBool($autoSftp)) {
+            return 'Core setting "Automatically SFTP Claims To X12 Partner" is off, so generated claims would never be '
+                . 'queued for upload. Turn it on under Administration > Globals > Billing.';
+        }
+        return null;
+    }
+
+    /** At most one config-problem notice per day. */
+    public static function configNoticeDue(?string $lastSentDate, string $today): bool
+    {
+        return $lastSentDate !== $today;
     }
 
     /**
@@ -128,9 +175,8 @@ final class AutoBillService
                 case AutoBillCheck::HOLD:
                     ReadyToBillRepository::setState($pid, $encounter, ReadyToBillState::HELD_CHANGED, $decision['reason']);
                     $summary['held']++;
-                    if ($state !== ReadyToBillState::HELD_CHANGED) {
-                        $summary['problems'][] = "Patient $pid encounter $encounter: " . $decision['reason'];
-                    }
+                    // selectDue never returns held rows, so each hold is new.
+                    $summary['problems'][] = "Patient $pid encounter $encounter: " . $decision['reason'];
                     break;
                 case AutoBillCheck::GENERATE:
                     $batch[] = [
@@ -147,6 +193,12 @@ final class AutoBillService
             return $summary;
         }
 
+        // Visible (and never picked up again) if core die()s or the process is
+        // killed mid-generation; every outcome below overwrites it.
+        ReadyToBillRepository::markGenerating(array_map(
+            static fn (array $c): array => ['pid' => $c['pid'], 'encounter' => $c['encounter']],
+            $batch
+        ));
         [$batchRun, $batchMessages] = $this->attempt($batch);
         $failed = [];
         foreach ($batch as $claim) {

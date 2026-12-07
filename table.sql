@@ -182,7 +182,7 @@ CREATE TABLE `mod_claimrev_ready_to_bill` (
     `marked_by` INT(11) NOT NULL,
     `marked_at` DATETIME NOT NULL,
     `fingerprint` CHAR(64) NOT NULL COMMENT 'sha256 of the active billing lines when marked',
-    `state` VARCHAR(20) NOT NULL DEFAULT 'waiting' COMMENT 'waiting|held_changed|skipped|error|sent|forwarded|rejected',
+    `state` VARCHAR(20) NOT NULL DEFAULT 'waiting' COMMENT 'waiting|held_changed|skipped|error|generating|sent|forwarded|rejected',
     `state_reason` TEXT DEFAULT NULL,
     `attempts` TINYINT NOT NULL DEFAULT 0,
     `sent_level_1_at` DATETIME DEFAULT NULL,

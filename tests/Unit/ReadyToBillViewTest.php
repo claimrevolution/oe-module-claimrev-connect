@@ -109,4 +109,10 @@ final class ReadyToBillViewTest extends TestCase
     {
         self::assertSame('forwarded', ReadyToBillView::describe(self::row(['state' => ReadyToBillState::FORWARDED]), self::FP)['status']);
     }
+
+    public function testGeneratingShowsTheInterruptedLabel(): void
+    {
+        $d = ReadyToBillView::describe(['state' => ReadyToBillState::GENERATING, 'fingerprint' => 'x'], 'x');
+        self::assertSame(['status' => 'generating', 'label' => 'Claim generation was interrupted — check Billing Manager'], $d);
+    }
 }
