@@ -408,7 +408,8 @@ class GlobalConfig
             self::CONFIG_AUTOMATION_USER => [
                 'title' => 'Automation User',
                 'description' => 'OpenEMR user that automatic claim generation and ERA posting are recorded under. Required for auto-bill and auto-post to run.',
-                'type' => GlobalSetting::DATA_TYPE_TEXT,
+                // An array type renders as a select in Administration > Globals.
+                'type' => AutomationUser::userOptions(),
                 'default' => '',
             ],
             self::CONFIG_ENABLE_AUTO_BILL => [

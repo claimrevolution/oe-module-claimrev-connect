@@ -38,8 +38,12 @@ class QueryUtils
     public static function fetchRecords(string $sql, array $binds = []): array
     {
         self::record($sql, $binds);
+        $next = \ClaimRevStubState::nextQueryResult([]);
+        if ($next instanceof \Throwable) {
+            throw $next;
+        }
         /** @var list<array<string, mixed>> */
-        return \ClaimRevStubState::nextQueryResult([]);
+        return $next;
     }
 
     /** @param array<int|string, mixed> $binds */
