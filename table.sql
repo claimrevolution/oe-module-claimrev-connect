@@ -172,3 +172,65 @@ CREATE TABLE `mod_claimrev_auth` (
     CONSTRAINT `chk_auth_singleton` CHECK (`id` = 1)
 ) ENGINE=InnoDB;
 #EndIf
+
+-- Auto-bill: Ready-to-bill flags (one row per encounter)
+#IfNotTable mod_claimrev_ready_to_bill
+CREATE TABLE `mod_claimrev_ready_to_bill` (
+    `id` INT(11) PRIMARY KEY AUTO_INCREMENT NOT NULL,
+    `pid` BIGINT(20) NOT NULL,
+    `encounter` BIGINT(20) NOT NULL,
+    `marked_by` INT(11) NOT NULL,
+    `marked_at` DATETIME NOT NULL,
+    `fingerprint` CHAR(64) NOT NULL COMMENT 'sha256 of the active billing lines when marked',
+    `state` VARCHAR(20) NOT NULL DEFAULT 'waiting' COMMENT 'waiting|held_changed|skipped|error|sent|forwarded|rejected',
+    `state_reason` TEXT DEFAULT NULL,
+    `attempts` TINYINT NOT NULL DEFAULT 0,
+    `sent_level_1_at` DATETIME DEFAULT NULL,
+    `sent_level_2_at` DATETIME DEFAULT NULL,
+    `sent_level_3_at` DATETIME DEFAULT NULL,
+    `last_x12_filename` VARCHAR(255) NOT NULL DEFAULT '',
+    `updated_at` DATETIME DEFAULT NULL,
+    UNIQUE KEY `uk_pid_encounter` (`pid`, `encounter`),
+    KEY `idx_state` (`state`)
+) ENGINE=InnoDB;
+#EndIf
+
+-- Auto-post: ERAs held for a person (one row per payment advice)
+#IfNotTable mod_claimrev_era_exceptions
+CREATE TABLE `mod_claimrev_era_exceptions` (
+    `id` INT(11) PRIMARY KEY AUTO_INCREMENT NOT NULL,
+    `payment_advice_id` VARCHAR(64) NOT NULL,
+    `pid` BIGINT(20) DEFAULT NULL,
+    `encounter` BIGINT(20) DEFAULT NULL,
+    `reason` VARCHAR(40) NOT NULL,
+    `detail` TEXT DEFAULT NULL,
+    `era_classification` VARCHAR(40) NOT NULL DEFAULT '',
+    `claim_status_code` VARCHAR(4) NOT NULL DEFAULT '',
+    `amount` DECIMAL(12,2) NOT NULL DEFAULT 0,
+    `attempts` TINYINT NOT NULL DEFAULT 0 COMMENT 'post_error retries only',
+    `first_seen_at` DATETIME NOT NULL,
+    `last_seen_at` DATETIME NOT NULL,
+    UNIQUE KEY `uk_payment_advice` (`payment_advice_id`),
+    KEY `idx_reason` (`reason`)
+) ENGINE=InnoDB;
+#EndIf
+
+-- Automation key/value state (last-run times, ERA cursor, failure counters)
+#IfNotTable mod_claimrev_automation_state
+CREATE TABLE `mod_claimrev_automation_state` (
+    `name` VARCHAR(64) PRIMARY KEY NOT NULL,
+    `value` VARCHAR(255) NOT NULL DEFAULT '',
+    `updated_at` DATETIME DEFAULT NULL
+) ENGINE=InnoDB;
+#EndIf
+
+-- The services tick every 5 minutes; each one gates itself on its own interval setting and on/off switch.
+#IfNotRow background_services name ClaimRev_Auto_Bill
+INSERT INTO `background_services` (`name`, `title`, `active`, `running`, `next_run`, `execute_interval`, `function`, `require_once`, `sort_order`) VALUES
+('ClaimRev_Auto_Bill', 'ClaimRev Auto-bill (Ready to bill)', 1, 0, '2017-05-09 17:39:10', 5, 'start_claimrev_auto_bill', '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Bill_Service.php', 100);
+#Endif
+
+#IfNotRow background_services name ClaimRev_Auto_Post
+INSERT INTO `background_services` (`name`, `title`, `active`, `running`, `next_run`, `execute_interval`, `function`, `require_once`, `sort_order`) VALUES
+('ClaimRev_Auto_Post', 'ClaimRev ERA Auto-post', 1, 0, '2017-05-09 17:39:10', 5, 'start_claimrev_auto_post', '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Post_Service.php', 100);
+#Endif
