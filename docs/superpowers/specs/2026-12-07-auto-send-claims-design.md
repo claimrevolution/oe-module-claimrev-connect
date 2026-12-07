@@ -28,6 +28,7 @@ Providers want claims to leave OpenEMR without anyone doing anything after the v
 | Secondaries | **In scope.** Queued after the primary ERA posts, with crossover detection. |
 | Visibility | **An Auto-billing card on the module dashboard.** |
 | Rejections | **Display only.** When the claim status sync (2026-10-20 spec) marks a sent claim denied, the flag row moves to `rejected` with the reason. Nothing is re-sent automatically: a person fixes the claim and re-flags it. Only a transient payer or system error could safely be retried unchanged (see "Later"). |
+| Claim types | **837P only.** Core's 837I path needs UB04 data the fee sheet never captures (type of bill, revenue codes, admission and discharge fields), and its generator pulls in UI-side code (`interface/billing/ub04_dispose.php`). An encounter that would bill on a UB04 is skipped with the reason *institutional (837I), bill manually*. No customer bills institutional through the module today. |
 | Default | **Off.** Each practice opts in. |
 
 ## Flag and fingerprint
@@ -100,7 +101,8 @@ uploaded. The settings page warns when auto-bill is on and auto-send is off.
    - the encounter has billable lines, and they are not already billed at this payer level;
    - the payer at this level exists, and its `insurance_companies.x12_default_partner_id` is the
      ClaimRev partner (`oe_claimrev_x12_partner_name`);
-   - the billing provider, rendering provider and facility have NPIs.
+   - the billing provider, rendering provider and facility have NPIs;
+   - the claim is professional (837P), otherwise skipped as *institutional (837I), bill manually*.
 4. Pass the encounters that pass to `BillingProcessor` as a single batch, which produces one 837 per
    run. Core marks the billing rows billed, updates `last_level_billed`, writes claims history and
    queues the file in `x12_remote_tracker`.
@@ -148,7 +150,7 @@ Counts that link to lists, all read from `mod_claimrev_ready_to_bill`, except *N
 |---|---|
 | Waiting | Flagged. Goes out on the next run. |
 | Changed since Ready | Fingerprint mismatch. Needs re-flagging. |
-| Skipped | Shown with the reason: payer not routed to ClaimRev, no insurance, billed manually, missing NPI. |
+| Skipped | Shown with the reason: payer not routed to ClaimRev, no insurance, billed manually, missing NPI, institutional. |
 | Error | Generation failed. Shows the message and attempt count. |
 | Sent (primary / secondary / tertiary) | Shows the date and file name. |
 | Forwarded | Crossover. The primary payer handles the secondary. |
@@ -180,8 +182,6 @@ The card shows only when `oe_claimrev_enable_auto_bill` is on.
 - **`BillingProcessor` call shape.** Confirm on 8.0.x through 8.5.x that it can be driven headless
   from a background service, with no session or request globals. If it can't, the fallback is
   calling the X12 generation task directly.
-- **Professional (837P) only, or institutional (837I) too.** The assumption is 837P only for this
-  version. Confirm which claim formats the installs we target actually send.
 
 ## Later
 
@@ -189,3 +189,7 @@ The card shows only when `oe_claimrev_enable_auto_bill` is on.
   rejection was a payer or system outage, not a data problem: 277CA category E0, E1 or E2, or a
   ClaimRev system error. One automatic retry after a delay would be safe for those. Not in this
   version.
+- **837I.** Revisit when a customer needs it. Decide between per-facility UB04 defaults and requiring a
+  saved UB04 form before an encounter can be flagged Ready. The one customer who asked couldn't use
+  OpenEMR for institutional billing anyway, because OE can't split claims. That limit is in core, not in
+  this module.
