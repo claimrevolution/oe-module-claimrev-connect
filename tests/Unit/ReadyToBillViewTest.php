@@ -62,6 +62,40 @@ final class ReadyToBillViewTest extends TestCase
         self::assertStringContainsString('2026-12-05', $d['label']);
     }
 
+    public function testSentWithDifferentFingerprintIsChanged(): void
+    {
+        $d = ReadyToBillView::describe(self::row([
+            'state' => ReadyToBillState::SENT,
+            'sent_level_1_at' => '2026-12-01 08:00:00',
+        ]), 'bbbb');
+        self::assertSame('changed', $d['status']);
+    }
+
+    public function testSentWithNoLevelTimestampsShowsPlainSent(): void
+    {
+        $d = ReadyToBillView::describe(self::row(['state' => ReadyToBillState::SENT]), self::FP);
+        self::assertSame('sent', $d['status']);
+        self::assertSame('Sent', $d['label']);
+    }
+
+    public function testErrorWithDifferentFingerprintIsChanged(): void
+    {
+        $d = ReadyToBillView::describe(self::row([
+            'state' => ReadyToBillState::ERROR,
+            'state_reason' => 'boom',
+        ]), 'bbbb');
+        self::assertSame('changed', $d['status']);
+    }
+
+    public function testDeletedMarkingUserShowsIdInsteadOfName(): void
+    {
+        $d = ReadyToBillView::describe(self::row([
+            'marked_by' => 7,
+            'marked_by_username' => '',
+        ]), self::FP);
+        self::assertStringContainsString('#7', $d['label']);
+    }
+
     public function testReasonStatesIncludeTheReason(): void
     {
         foreach ([ReadyToBillState::SKIPPED, ReadyToBillState::ERROR, ReadyToBillState::REJECTED] as $state) {

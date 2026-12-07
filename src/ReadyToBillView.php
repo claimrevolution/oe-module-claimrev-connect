@@ -16,9 +16,15 @@ namespace OpenEMR\Modules\ClaimRevConnector;
 
 final class ReadyToBillView
 {
-    private const LEVEL_NAMES = [1 => 'primary', 2 => 'secondary', 3 => 'tertiary'];
+    /** Payer levels, in the order sent_level_N_at columns are checked. */
+    private const LEVELS = [1, 2, 3];
 
     /**
+     * Labels are plain text (they may embed payer- or user-supplied text such
+     * as a skip reason or a username) and are never HTML. Callers must escape
+     * them before inserting into markup; the ready-to-bill panel renders them
+     * via textContent, not innerHTML.
+     *
      * @param array<string, mixed>|null $row ReadyToBillRepository::find() result
      * @return array{status: string, label: string}
      */
@@ -29,25 +35,44 @@ final class ReadyToBillView
         }
         $state = TypeCoerce::asString($row['state'] ?? '');
         $reason = TypeCoerce::asString($row['state_reason'] ?? '');
+        // held_changed is always a mismatch; waiting/error/sent rows are only
+        // "changed" once the lines actually differ from what was flagged (for
+        // sent rows, that can only happen after core re-opens them for the
+        // next payer level).
+        $fingerprintMismatch = TypeCoerce::asString($row['fingerprint'] ?? '') !== $currentFingerprint;
         $changed = $state === ReadyToBillState::HELD_CHANGED
-            || ($state === ReadyToBillState::WAITING && TypeCoerce::asString($row['fingerprint'] ?? '') !== $currentFingerprint);
+            || (in_array($state, [ReadyToBillState::WAITING, ReadyToBillState::ERROR, ReadyToBillState::SENT], true)
+                && $fingerprintMismatch);
         if ($changed) {
             return ['status' => 'changed', 'label' => xl('Changed since marked ready — mark ready again to send')];
         }
         return match ($state) {
-            ReadyToBillState::WAITING => [
-                'status' => 'ready',
-                'label' => xl('Ready to bill') . ' — ' . xl('marked by') . ' '
-                    . TypeCoerce::asString($row['marked_by_username'] ?? '') . ' '
-                    . substr(TypeCoerce::asString($row['marked_at'] ?? ''), 0, 16),
-            ],
+            ReadyToBillState::WAITING => ['status' => 'ready', 'label' => self::readyLabel($row)],
             ReadyToBillState::SENT => self::sentLabel($row),
             ReadyToBillState::FORWARDED => ['status' => 'forwarded', 'label' => xl('Forwarded by the primary payer (crossover)')],
-            ReadyToBillState::SKIPPED => ['status' => $state, 'label' => xl('Skipped') . ': ' . $reason],
-            ReadyToBillState::ERROR => ['status' => $state, 'label' => xl('Error') . ': ' . $reason],
-            ReadyToBillState::REJECTED => ['status' => $state, 'label' => xl('Rejected') . ': ' . $reason],
+            ReadyToBillState::SKIPPED => ['status' => $state, 'label' => sprintf(xl('Skipped: %s'), $reason)],
+            ReadyToBillState::ERROR => ['status' => $state, 'label' => sprintf(xl('Error: %s'), $reason)],
+            ReadyToBillState::REJECTED => ['status' => $state, 'label' => sprintf(xl('Rejected: %s'), $reason)],
             default => ['status' => 'not_marked', 'label' => xl('Not marked ready to bill')],
         };
+    }
+
+    /** @param array<string, mixed> $row */
+    private static function readyLabel(array $row): string
+    {
+        $when = substr(TypeCoerce::asString($row['marked_at'] ?? ''), 0, 16);
+        return sprintf(xl('Ready to bill — marked by %s on %s'), self::markedBy($row), $when);
+    }
+
+    /** @param array<string, mixed> $row */
+    private static function markedBy(array $row): string
+    {
+        $username = TypeCoerce::asString($row['marked_by_username'] ?? '');
+        if ($username !== '') {
+            return $username;
+        }
+        // The user who marked it ready was deleted; fall back to their id.
+        return '#' . TypeCoerce::asString($row['marked_by'] ?? '');
     }
 
     /**
@@ -58,14 +83,22 @@ final class ReadyToBillView
     {
         $latestLevel = 0;
         $latestAt = '';
-        foreach (self::LEVEL_NAMES as $level => $_) {
+        foreach (self::LEVELS as $level) {
             $at = TypeCoerce::asString($row['sent_level_' . $level . '_at'] ?? '');
             if ($at !== '') {
                 $latestLevel = $level;
                 $latestAt = $at;
             }
         }
-        $name = self::LEVEL_NAMES[$latestLevel] ?? '';
-        return ['status' => 'sent', 'label' => xl('Sent') . ' (' . xl($name) . ') ' . substr($latestAt, 0, 16)];
+        if ($latestLevel === 0) {
+            return ['status' => 'sent', 'label' => xl('Sent')];
+        }
+        $levelName = match ($latestLevel) {
+            1 => xl('primary'),
+            2 => xl('secondary'),
+            3 => xl('tertiary'),
+            default => '',
+        };
+        return ['status' => 'sent', 'label' => sprintf(xl('Sent (%s) %s'), $levelName, substr($latestAt, 0, 16))];
     }
 }

@@ -74,7 +74,7 @@ final class ReadyToBillRepository
             default => throw new \InvalidArgumentException('Unknown payer level ' . $level),
         };
         QueryUtils::sqlStatementThrowException(
-            "UPDATE mod_claimrev_ready_to_bill SET state = ?, state_reason = NULL, {$column} = NOW(), "
+            "UPDATE mod_claimrev_ready_to_bill SET state = ?, state_reason = NULL, attempts = 0, {$column} = NOW(), "
             . 'last_x12_filename = ?, updated_at = NOW() WHERE pid = ? AND encounter = ?',
             [ReadyToBillState::SENT, $filename, $pid, $encounter]
         );
@@ -96,15 +96,22 @@ final class ReadyToBillRepository
 
     /**
      * Rows the auto-bill run looks at: never-sent or retryable rows, plus sent
-     * rows (one may now be queued for the next payer level).
+     * rows core has re-queued for the next payer level (unbilled billable
+     * lines exist again). A sent row with nothing left to bill is never
+     * rescanned.
      *
      * @return list<array<string, mixed>>
      */
     public static function selectDue(): array
     {
         return QueryUtils::fetchRecords(
-            "SELECT * FROM mod_claimrev_ready_to_bill "
-            . "WHERE (state IN ('waiting', 'error') AND attempts < ?) OR state = 'sent' ORDER BY marked_at",
+            'SELECT * FROM mod_claimrev_ready_to_bill r '
+            . "WHERE (r.state IN ('waiting', 'error') AND r.attempts < ?) "
+            . "OR (r.state = 'sent' AND EXISTS (SELECT 1 FROM billing b "
+            . 'INNER JOIN code_types ct ON ct.ct_key = b.code_type '
+            . 'WHERE b.pid = r.pid AND b.encounter = r.encounter AND b.activity = 1 AND b.billed = 0 '
+            . 'AND ct.ct_claim = 1 AND ct.ct_active = 1)) '
+            . 'ORDER BY r.marked_at',
             [ReadyToBillState::MAX_ATTEMPTS]
         );
     }

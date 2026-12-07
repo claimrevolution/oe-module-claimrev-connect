@@ -53,6 +53,13 @@ final class ReadyToBillRepositoryTest extends TestCase
         self::assertSame([ReadyToBillState::SENT, 'batch.txt', 3, 9], $q['binds']);
     }
 
+    public function testRecordSentResetsAttempts(): void
+    {
+        ReadyToBillRepository::recordSent(3, 9, 1, 'batch.txt');
+        $q = $this->lastQuery();
+        self::assertStringContainsString('attempts = 0', $q['sql']);
+    }
+
     public function testRecordSentRejectsAnUnknownLevel(): void
     {
         $this->expectException(\InvalidArgumentException::class);
@@ -63,10 +70,21 @@ final class ReadyToBillRepositoryTest extends TestCase
     {
         ReadyToBillRepository::selectDue();
         $q = $this->lastQuery();
-        self::assertStringContainsString("state IN ('waiting', 'error')", $q['sql']);
-        self::assertStringContainsString('attempts < ?', $q['sql']);
-        self::assertStringContainsString("state = 'sent'", $q['sql']);
+        self::assertStringContainsString("r.state IN ('waiting', 'error')", $q['sql']);
+        self::assertStringContainsString('r.attempts < ?', $q['sql']);
+        self::assertStringContainsString("r.state = 'sent'", $q['sql']);
         self::assertSame([ReadyToBillState::MAX_ATTEMPTS], $q['binds']);
+    }
+
+    public function testSelectDueOnlyRescansSentRowsWithUnbilledBillableLines(): void
+    {
+        ReadyToBillRepository::selectDue();
+        $sql = $this->lastQuery()['sql'];
+        self::assertStringContainsString('EXISTS (SELECT 1 FROM billing b', $sql);
+        self::assertStringContainsString('INNER JOIN code_types ct ON ct.ct_key = b.code_type', $sql);
+        self::assertStringContainsString('b.pid = r.pid AND b.encounter = r.encounter', $sql);
+        self::assertStringContainsString('b.activity = 1 AND b.billed = 0', $sql);
+        self::assertStringContainsString('ct.ct_claim = 1 AND ct.ct_active = 1', $sql);
     }
 
     public function testMarkRejectedOnlyTouchesSentOrForwardedRows(): void
@@ -75,5 +93,34 @@ final class ReadyToBillRepositoryTest extends TestCase
         $q = $this->lastQuery();
         self::assertStringContainsString("state IN ('sent', 'forwarded')", $q['sql']);
         self::assertSame([ReadyToBillState::REJECTED, 'Payer rejected: invalid member id', 3, 9], $q['binds']);
+    }
+
+    public function testFindMapsAMissingRowToNull(): void
+    {
+        self::assertNull(ReadyToBillRepository::find(3, 9));
+    }
+
+    public function testFindReturnsTheRowWhenPresent(): void
+    {
+        \ClaimRevStubState::$queryResults = [['pid' => 3, 'encounter' => 9, 'state' => ReadyToBillState::WAITING]];
+        $row = ReadyToBillRepository::find(3, 9);
+        self::assertSame(ReadyToBillState::WAITING, $row['state'] ?? null);
+        $q = $this->lastQuery();
+        self::assertSame([3, 9], $q['binds']);
+    }
+
+    public function testSetStateWritesStateAndReason(): void
+    {
+        ReadyToBillRepository::setState(3, 9, ReadyToBillState::SKIPPED, 'no insurance');
+        $q = $this->lastQuery();
+        self::assertStringContainsString('SET state = ?, state_reason = ?', $q['sql']);
+        self::assertSame([ReadyToBillState::SKIPPED, 'no insurance', 3, 9], $q['binds']);
+    }
+
+    public function testMarkForwardedSetsForwardedStateWithNoReason(): void
+    {
+        ReadyToBillRepository::markForwarded(3, 9);
+        $q = $this->lastQuery();
+        self::assertSame([ReadyToBillState::FORWARDED, null, 3, 9], $q['binds']);
     }
 }
