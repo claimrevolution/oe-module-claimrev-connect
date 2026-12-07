@@ -1,0 +1,61 @@
+<?php
+
+/**
+ * Decide what the auto-bill run does with one flagged encounter.
+ *
+ * @package   OpenEMR
+ * @link      https://www.open-emr.org
+ * @author    Brad Sharp <brad.sharp@claimrev.com>
+ * @copyright Copyright (c) 2026 Brad Sharp <brad.sharp@claimrev.com>
+ * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
+ */
+
+declare(strict_types=1);
+
+namespace OpenEMR\Modules\ClaimRevConnector;
+
+/**
+ * Decide what the auto-bill run does with one flagged encounter. Pure: every
+ * input comes from AutoBillFacts.
+ */
+final class AutoBillCheck
+{
+    public const GENERATE = 'generate';
+    public const SKIP = 'skip';
+    public const HOLD = 'hold';
+    public const NONE = 'none';
+
+    /**
+     * @param array{state: string, fingerprint: string} $row
+     * @param array{fingerprint: string, totalLines: int, unbilledLines: int, level: int, payerId: int,
+     *              payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool} $facts
+     * @return array{action: string, reason: string}
+     */
+    public static function evaluate(array $row, array $facts): array
+    {
+        if ($facts['totalLines'] === 0) {
+            return ['action' => self::SKIP, 'reason' => 'No billable lines'];
+        }
+        if ($facts['unbilledLines'] === 0) {
+            return $row['state'] === ReadyToBillState::SENT
+                ? ['action' => self::NONE, 'reason' => '']
+                : ['action' => self::SKIP, 'reason' => 'Billed manually'];
+        }
+        if ($facts['fingerprint'] !== $row['fingerprint']) {
+            return ['action' => self::HOLD, 'reason' => 'Billing lines changed since marked Ready'];
+        }
+        if ($facts['institutional']) {
+            return ['action' => self::SKIP, 'reason' => 'Institutional (837I), bill manually'];
+        }
+        if ($facts['payerId'] <= 0) {
+            return ['action' => self::SKIP, 'reason' => 'No insurance at payer level ' . $facts['level']];
+        }
+        if ($facts['claimRevPartnerId'] <= 0 || $facts['payerPartnerId'] !== $facts['claimRevPartnerId']) {
+            return ['action' => self::SKIP, 'reason' => 'Payer not routed to ClaimRev'];
+        }
+        if ($facts['missingNpi'] !== []) {
+            return ['action' => self::SKIP, 'reason' => 'Missing NPI: ' . implode(', ', $facts['missingNpi'])];
+        }
+        return ['action' => self::GENERATE, 'reason' => ''];
+    }
+}
