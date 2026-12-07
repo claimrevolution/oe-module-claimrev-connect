@@ -272,7 +272,7 @@ class GlobalConfig
     }
 
     /**
-     * @return array<string, array{title: string, description: string, type: string|array<string, string>, default: string}>
+     * @return array<string, array{title: string, description: string, type: string|array<int|string, string>, default: string, user_setting?: bool}>
      */
     public function getGlobalSettingSectionConfiguration(): array
     {
@@ -409,56 +409,68 @@ class GlobalConfig
                 'title' => 'Automation User',
                 'description' => 'OpenEMR user that automatic claim generation and ERA posting are recorded under. Required for auto-bill and auto-post to run.',
                 // An array type renders as a select in Administration > Globals.
-                'type' => AutomationUser::userOptions(),
+                'type' => $this->automationUserOptionsWithCurrent(),
                 'default' => '',
+                // Global-only: a browser-triggered automation run must use the
+                // configured identity, not whatever the logged-in user's User
+                // Settings override says.
+                'user_setting' => false,
             ],
             self::CONFIG_ENABLE_AUTO_BILL => [
                 'title' => 'Enable Auto-bill',
                 'description' => 'Generate claims automatically for encounters marked Ready to bill. Claim files are uploaded only when Auto Send Claim Files is also on.',
                 'type' => GlobalSetting::DATA_TYPE_BOOL,
                 'default' => '',
+                'user_setting' => false,
             ],
             self::CONFIG_AUTO_BILL_INTERVAL => [
                 'title' => 'Auto-bill Interval (minutes)',
                 'description' => 'Minutes between auto-bill runs. Minimum 5.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
                 'default' => '60',
+                'user_setting' => false,
             ],
             self::CONFIG_AUTO_BILL_UNFLAGGED_DAYS => [
                 'title' => 'Not-flagged Warning (days)',
                 'description' => 'Encounters with unbilled charges and no Ready flag older than this many days are listed on the dashboard.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
                 'default' => '3',
+                'user_setting' => false,
             ],
             self::CONFIG_ENABLE_AUTO_POST => [
                 'title' => 'Enable ERA Auto-post',
                 'description' => 'Post ERAs to OpenEMR automatically when their ClaimRev ERA classification is in the list below.',
                 'type' => GlobalSetting::DATA_TYPE_BOOL,
                 'default' => '',
+                'user_setting' => false,
             ],
             self::CONFIG_AUTO_POST_INTERVAL => [
                 'title' => 'ERA Auto-post Interval (minutes)',
                 'description' => 'Minutes between auto-post runs. Minimum 5.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
                 'default' => '60',
+                'user_setting' => false,
             ],
             self::CONFIG_AUTO_POST_CLASSIFICATIONS => [
                 'title' => 'ERA Classifications to Auto-post',
                 'description' => 'Comma-separated. Standard values: Paid, PartiallyPaid, PatientResponsibility, Capitation, PartiallyDenied, Denied, Pending. Anything not listed is held for review.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
                 'default' => 'Paid,PartiallyPaid,PatientResponsibility,Capitation',
+                'user_setting' => false,
             ],
             self::CONFIG_AUTO_POST_MAX_PAGES => [
                 'title' => 'ERA Auto-post Pages per Run',
                 'description' => 'Pages of 50 ERAs read per run.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
                 'default' => '5',
+                'user_setting' => false,
             ],
             self::CONFIG_AUTO_POST_LOOKBACK_DAYS => [
                 'title' => 'ERA Auto-post First-run Lookback (days)',
                 'description' => 'How far back the first auto-post run starts. Later runs continue from where the last one stopped.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
                 'default' => '30',
+                'user_setting' => false,
             ],
             // --- Override settings (auto-configured for production, configurable for alternate identity providers) ---
             self::CONFIG_OPTION_PORTAL_URL => [
@@ -499,5 +511,24 @@ class GlobalConfig
             ],
         ];
         return $settings;
+    }
+
+    /**
+     * AutomationUser::userOptions() plus the currently saved value, if it's
+     * non-empty and no longer in that list (e.g. the user was deactivated
+     * since the setting was saved). Without this, re-saving the Globals page
+     * would silently clear the setting back to "(not set)" because the
+     * select has no option matching the stored value.
+     *
+     * @return array<int|string, string>
+     */
+    private function automationUserOptionsWithCurrent(): array
+    {
+        $options = AutomationUser::userOptions();
+        $current = TypeCoerce::asString($this->getGlobalSetting(self::CONFIG_AUTOMATION_USER));
+        if ($current !== '' && !array_key_exists($current, $options)) {
+            $options[$current] = "(inactive user #$current)";
+        }
+        return $options;
     }
 }

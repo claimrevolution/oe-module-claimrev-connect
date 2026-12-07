@@ -151,7 +151,7 @@ class Bootstrap
                     $config['type'],
                     $value,
                     text($config['description']),
-                    true
+                    $config['user_setting'] ?? true
                 )
             );
         }

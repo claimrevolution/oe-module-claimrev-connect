@@ -21,36 +21,54 @@ use OpenEMR\Core\OEGlobalsBag;
 
 /**
  * The OpenEMR user the automation services act as. Core billing and posting
- * code reads the acting user from the session (authUserID), so a run gives
- * core a session where the configured user is logged in, and puts the
- * original back after.
+ * code reads the acting user's full identity from the session (authUserID,
+ * authUser, authProvider, userauthorized), so a run gives core a session
+ * where the configured user is logged in -- group and authorized flag
+ * included, not just id/username -- and puts the original back after.
  * There is deliberately no fallback user: if the setting is empty or the user
  * is inactive, the services don't run.
  */
 final class AutomationUser
 {
-    /** @return array{id: int, username: string}|null */
+    /**
+     * Resolves the configured user along with the rest of core's login
+     * identity (group / authorized flag) so runAs() can give core a session
+     * that looks like this user actually logged in.
+     *
+     * @return array{id: int, username: string, authorized: int, group: string}|null
+     */
     public static function resolve(): ?array
     {
         $id = TypeCoerce::asInt(OEGlobalsBag::getInstance()->get(GlobalConfig::CONFIG_AUTOMATION_USER) ?? 0);
         if ($id <= 0) {
             return null;
         }
+        // `groups` is a reserved word in MySQL 8 and must be backtick-quoted.
+        // Core sets authProvider from this same join (UserService::getAuthGroupForUser)
+        // and userauthorized from users.authorized (AuthUtils::setUserSessionVariables).
         $row = QueryUtils::querySingleRow(
-            "SELECT id, username FROM users WHERE id = ? AND active = 1 AND username <> ''",
+            "SELECT u.id, u.username, u.authorized, g.name AS group_name FROM users u "
+            . "LEFT JOIN `groups` g ON g.user = u.username WHERE u.id = ? AND u.active = 1 AND u.username <> '' LIMIT 1",
             [$id]
         );
         if ($row === false) {
             return null;
         }
-        return ['id' => TypeCoerce::asInt($row['id'] ?? 0), 'username' => TypeCoerce::asString($row['username'] ?? '')];
+        $group = $row['group_name'] ?? null;
+        return [
+            'id' => TypeCoerce::asInt($row['id'] ?? 0),
+            'username' => TypeCoerce::asString($row['username'] ?? ''),
+            'authorized' => TypeCoerce::asInt($row['authorized'] ?? 0),
+            'group' => $group === null ? 'Default' : TypeCoerce::asString($group, 'Default'),
+        ];
     }
 
     /**
-     * Options for the Automation User global (a select). Built while globals
-     * load on every page, so it must never throw.
+     * Options for the Automation User global (a select). Built only when the
+     * Globals admin page or User Settings page loads (not every page), so it
+     * must never throw.
      *
-     * @return array<string, string>
+     * @return array<int|string, string>
      */
     public static function userOptions(): array
     {
@@ -60,9 +78,12 @@ final class AutomationUser
                 "SELECT id, username, fname, lname FROM users WHERE active = 1 AND username <> '' ORDER BY lname, fname"
             );
             foreach ($rows as $row) {
-                $options[(string) TypeCoerce::asInt($row['id'] ?? 0)] = TypeCoerce::asString($row['lname'] ?? '')
-                    . ', ' . TypeCoerce::asString($row['fname'] ?? '')
-                    . ' (' . TypeCoerce::asString($row['username'] ?? '') . ')';
+                $lname = trim(TypeCoerce::asString($row['lname'] ?? ''));
+                $fname = trim(TypeCoerce::asString($row['fname'] ?? ''));
+                $username = TypeCoerce::asString($row['username'] ?? '');
+                $name = trim(trim($lname . ', ' . $fname), ', ');
+                $label = $name !== '' ? $name . ' (' . $username . ')' : $username;
+                $options[(string) TypeCoerce::asInt($row['id'] ?? 0)] = $label;
             }
         } catch (\Throwable) {
             return ['' => '(not set)'];
@@ -71,8 +92,17 @@ final class AutomationUser
     }
 
     /**
+     * Runs $fn with core's full login identity swapped to $user: the id and
+     * username core reads everywhere (authUserID/authUser), plus authProvider
+     * (the user's group, read by e.g. library/pnotes.inc.php addPnote for the
+     * pnotes.groupname column) and userauthorized (users.authorized, read by
+     * billing/posting code such as library/FeeSheet.class.php and the clinical
+     * forms' save.php files). Without these two, a browser-triggered run would
+     * mix the automation user's id with the logged-in person's group and
+     * authorization.
+     *
      * @template T
-     * @param array{id: int, username: string} $user
+     * @param array{id: int, username: string, authorized: int, group: string} $user
      * @param callable(): T $fn
      * @return T
      */
@@ -82,7 +112,12 @@ final class AutomationUser
         // into a real user's stored session (8.x write-through sessions save
         // on every set; see the Task 1-3 review, P1).
         return ModuleSession::runWithOverrides(
-            ['authUserID' => $user['id'], 'authUser' => $user['username']],
+            [
+                'authUserID' => $user['id'],
+                'authUser' => $user['username'],
+                'authProvider' => $user['group'],
+                'userauthorized' => $user['authorized'],
+            ],
             $fn
         );
     }

@@ -35,6 +35,13 @@ final class AutomationNotifier
             require_once $fileroot . '/library/pnotes.inc.php';
         }
 
+        // A run summary is a nice-to-have, not part of the work the run did.
+        // Never let a missing/throwing notification path fail the run.
+        if (!function_exists('addPnote')) {
+            error_log('ClaimRev Connect: addPnote() is not available; skipping run summary notification');
+            return;
+        }
+
         $setting = $globals->getString(GlobalConfig::CONFIG_NOTIFICATION_RECIPIENT, 'admin');
         $recipients = array_values(array_filter(array_map(trim(...), explode(';', $setting))));
         if ($recipients === []) {
@@ -42,8 +49,12 @@ final class AutomationNotifier
         }
 
         $text = 'ClaimRev: ' . $title . "\n\n- " . implode("\n- ", $lines);
-        foreach ($recipients as $recipient) {
-            addPnote(0, $text, 0, 1, 'ClaimRev', $recipient, '', 'New', 'claimrev-automation');
+        try {
+            foreach ($recipients as $recipient) {
+                addPnote(0, $text, 0, 1, 'ClaimRev', $recipient, '', 'New', 'claimrev-automation');
+            }
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: run summary notification failed: ' . $e->getMessage());
         }
     }
 }
