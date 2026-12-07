@@ -27,6 +27,7 @@ Providers want claims to leave OpenEMR without anyone doing anything after the v
 | How claims are built | **Core's `BillingProcessor`** with the same X12 task Billing Manager uses. The module writes no 837 code. |
 | Secondaries | **In scope.** Queued after the primary ERA posts, with crossover detection. |
 | Visibility | **An Auto-billing card on the module dashboard.** |
+| Rejections | **Display only.** When the claim status sync (2026-10-20 spec) marks a sent claim denied, the flag row moves to `rejected` with the reason. Nothing is re-sent automatically: a person fixes the claim and re-flags it. Only a transient payer or system error could safely be retried unchanged (see "Later"). |
 | Default | **Off.** Each practice opts in. |
 
 ## Flag and fingerprint
@@ -38,7 +39,7 @@ New table `mod_claimrev_ready_to_bill` (in `table.sql`, with an upgrade path for
 | `pid`, `encounter` | Unique key. One row per encounter. |
 | `marked_by`, `marked_at` | Who clicked Ready, and when. |
 | `fingerprint` | SHA-256 of the encounter's active `billing` lines, normalized (see below). |
-| `state` | `waiting`, `held_changed`, `skipped`, `error`, `sent`, `forwarded` |
+| `state` | `waiting`, `held_changed`, `skipped`, `error`, `sent`, `forwarded`, `rejected` |
 | `state_reason` | The skip reason or error message. |
 | `attempts` | Generation attempts since the last flag. Reset when the encounter is re-flagged. |
 | `sent_level_1_at`, `sent_level_2_at`, `sent_level_3_at` | When each payer level went out. |
@@ -151,6 +152,7 @@ Counts that link to lists, all read from `mod_claimrev_ready_to_bill`, except *N
 | Error | Generation failed. Shows the message and attempt count. |
 | Sent (primary / secondary / tertiary) | Shows the date and file name. |
 | Forwarded | Crossover. The primary payer handles the secondary. |
+| Rejected | ClaimRev or the payer rejected it (from the claim status sync). Shows the reason. Fix it and re-flag. |
 | Not flagged | Encounters with active billing lines, no flag row, not billed, and older than `oe_claimrev_auto_bill_unflagged_days`. |
 
 The card shows only when `oe_claimrev_enable_auto_bill` is on.
@@ -175,11 +177,15 @@ The card shows only when `oe_claimrev_enable_auto_bill` is on.
 
 ## Still open
 
-- **277 rejections and the flag.** When the claim status sync (2026-10-20 spec) marks a sent claim
-  denied, should the flag row move to a `rejected` state on the dashboard? The working assumption is
-  yes, shown only, with no automatic re-send. A person fixes the claim and re-flags it.
 - **`BillingProcessor` call shape.** Confirm on 8.0.x through 8.5.x that it can be driven headless
   from a background service, with no session or request globals. If it can't, the fallback is
   calling the X12 generation task directly.
 - **Professional (837P) only, or institutional (837I) too.** The assumption is 837P only for this
   version. Confirm which claim formats the installs we target actually send.
+
+## Later
+
+- **Auto-retry transient rejections.** Re-sending a claim without changing it only helps when the
+  rejection was a payer or system outage, not a data problem: 277CA category E0, E1 or E2, or a
+  ClaimRev system error. One automatic retry after a delay would be safe for those. Not in this
+  version.
