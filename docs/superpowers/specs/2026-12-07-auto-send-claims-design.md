@@ -1,0 +1,185 @@
+# Auto-send claims (Ready-to-bill flag, primary and secondary)
+
+**Status:** design agreed 2026-12-07. Part 1 of 2. Part 2 is ERA auto-posting, which gets its own spec.
+Both ship in the same module version, with other items still to come.
+
+## Problem
+
+Providers want claims to leave OpenEMR without anyone doing anything after the visit is coded.
+
+- The module already **uploads** 837 files on its own. Billing Manager's *Generate X12* queues a file
+  in `x12_remote_tracker`, and X12_SFTP sends it when `oe_claimrev_config_auto_send_claim_files` is on
+  (`src/Billing_Claimrev_Service.php`).
+- **Generating** the 837 is still manual: someone has to filter, select and generate in Billing Manager.
+- Core has no "this encounter is done and billable" signal. `billing.billed = 0` only means nobody has
+  generated a claim yet. It does not mean the provider is finished.
+- After a primary ERA posts, nothing bills the secondary. The module's posting
+  (`PaymentAdvicePostingService`) never calls `SLEOB::arSetupSecondary()`.
+
+## Decisions made
+
+| Question | Decision |
+|---|---|
+| What counts as "ready" | **A Ready-to-bill flag the module owns.** It is set by an explicit click. Core e-sign is **not** used. |
+| Where the button goes | **The encounter screen and the fee sheet.** |
+| Changes after flagging | **Hold until re-flagged.** A fingerprint of the billing lines is stored when the flag is set. If the lines differ at send time, the claim is held and shown as *Changed since Ready*. |
+| Core OpenEMR changes | **None.** Only core events, core billing code and module tables are used. |
+| How claims are built | **Core's `BillingProcessor`** with the same X12 task Billing Manager uses. The module writes no 837 code. |
+| Secondaries | **In scope.** Queued after the primary ERA posts, with crossover detection. |
+| Visibility | **An Auto-billing card on the module dashboard.** |
+| Default | **Off.** Each practice opts in. |
+
+## Flag and fingerprint
+
+New table `mod_claimrev_ready_to_bill` (in `table.sql`, with an upgrade path for existing installs):
+
+| Column | Purpose |
+|---|---|
+| `pid`, `encounter` | Unique key. One row per encounter. |
+| `marked_by`, `marked_at` | Who clicked Ready, and when. |
+| `fingerprint` | SHA-256 of the encounter's active `billing` lines, normalized (see below). |
+| `state` | `waiting`, `held_changed`, `skipped`, `error`, `sent`, `forwarded` |
+| `state_reason` | The skip reason or error message. |
+| `attempts` | Generation attempts since the last flag. Reset when the encounter is re-flagged. |
+| `sent_level_1_at`, `sent_level_2_at`, `sent_level_3_at` | When each payer level went out. |
+| `last_x12_filename` | The file the most recent level was generated into. |
+| `updated_at` | |
+
+**Fingerprint input:** every `billing` row for the encounter with `activity = 1`, excluding the
+`COPAY` code type. For each row, take code type, code, modifier, units, fee and justify. Sort the rows
+by those values, then hash. Row order and row ids must not change the hash. A change to code,
+modifier, units, fee or justification must change it.
+
+**Marking Ready** writes or overwrites the row: it records the current fingerprint, sets
+`state = waiting`, and resets `attempts` and `state_reason`. Clearing the flag deletes the row. The
+mark and clear endpoints need a logged-in user with billing ACL and a CSRF token (`CsrfHelper`).
+
+## The buttons
+
+**Encounter screen.** Listen for `EncounterButtonEvent` and add a **Ready to bill** button that shows
+the current state: *Not marked*, *Ready — marked by X on date*, *Changed since Ready*, *Sent*.
+
+**Fee sheet.** The fee sheet fires no events of its own, but it calls `Header::setupHeader()`
+(`interface/forms/fee_sheet/new.php`), which fires `ScriptFilterEvent`. When the script path is
+`forms/fee_sheet/new.php`, add a module JS file. The script:
+
+- adds **Ready to bill** and **Save & mark ready** next to the fee sheet's Save button. *Save & mark
+  ready* saves first, then marks, so the fingerprint is taken from the saved lines;
+- shows the same state as the encounter button;
+- finds the page elements with selectors kept in one place in the script. If the selectors don't match,
+  it adds nothing and logs to the console. It must never break the fee sheet. The fee sheet is part of
+  every supported-version check.
+
+Both hooks are wrapped in a `Throwable` fault boundary (see the module-render-fault lesson from
+v2.1.5 and v2.1.7).
+
+## The background service
+
+New background service `ClaimRev_Auto_Bill`, registered by `ClaimRevModuleSetup` next to X12_SFTP.
+It is a thin wrapper around a new `AutoBillService`.
+
+**Settings** (module globals):
+
+- `oe_claimrev_enable_auto_bill`: on/off, default off.
+- `oe_claimrev_auto_bill_interval`: minutes between runs, default 60.
+- `oe_claimrev_auto_bill_unflagged_days`: days before a coded but unflagged encounter is listed on the
+  dashboard, default 3.
+
+Auto-bill generates files. `oe_claimrev_config_auto_send_claim_files` still controls whether they are
+uploaded. The settings page warns when auto-bill is on and auto-send is off.
+
+**Each run:**
+
+1. Take the named DB lock `claimrev_auto_bill` (`GET_LOCK`, timeout 0). If another run holds it, exit.
+2. Select rows with `state IN ('waiting','error')` and `attempts < 3`, plus encounters that core has
+   queued for a higher payer level (see Secondaries).
+3. **Check each encounter** before generating. On failure, set `skipped` or `held_changed` with a
+   reason and move on to the next one:
+   - the fingerprint matches the current lines, otherwise `held_changed`;
+   - the encounter has billable lines, and they are not already billed at this payer level;
+   - the payer at this level exists, and its `insurance_companies.x12_default_partner_id` is the
+     ClaimRev partner (`oe_claimrev_x12_partner_name`);
+   - the billing provider, rendering provider and facility have NPIs.
+4. Pass the encounters that pass to `BillingProcessor` as a single batch, which produces one 837 per
+   run. Core marks the billing rows billed, updates `last_level_billed`, writes claims history and
+   queues the file in `x12_remote_tracker`.
+5. For each encounter in the batch, set `state = sent`, `sent_level_N_at`, and `last_x12_filename`.
+6. The existing X12_SFTP uploader sends the file. No change is needed there.
+
+Billing Manager keeps working. An encounter someone bills by hand fails the "not already billed at
+this level" check and is skipped with the reason *billed manually*.
+
+## Secondaries
+
+In `PaymentAdvicePostingService`, after a primary advice posts successfully (CLP02 = 1) and the
+patient has insurance at the next level:
+
+- **No crossover:** call `SLEOB::arSetupSecondary($pid, $encounter, false, 0)`. Core picks the next
+  payer and re-queues the claim.
+- **Crossover:** the ERA shows the primary forwarded the claim, through CLP02 19, 20 or 21, or an
+  NM1\*TT crossover carrier. Call `arSetupSecondary(..., 1)`. Core sets status 6 (forwarded) and no
+  claim is sent. Set the flag row to `state = forwarded`.
+
+This lives in the posting service, so manual posting and Part 2's auto-posting both use it. The
+auto-bill run picks up encounters queued for the secondary. The Ready flag and fingerprint from the
+primary still apply. Core's X12 generator builds the COB loops (2320/2430) from `ar_activity`.
+
+The same applies from secondary to tertiary.
+
+## Errors
+
+| Failure | Behavior |
+|---|---|
+| Run already in progress | The lock is held, so this run exits. |
+| An encounter fails a check | `skipped` or `held_changed` with a reason. The rest of the batch continues. |
+| `BillingProcessor` throws on the batch | Retry the same encounters one at a time in the same run. Successful ones become `sent`. Failed ones become `error` with the message and `attempts + 1`. At 3 attempts the row stays `error` and is not retried until it is re-flagged. |
+| Upload fails | Unchanged. The existing `x12_remote_tracker` retry and `x12_retry.php` handle it. |
+| Any unexpected `Throwable` in the service | Logged, the run ends, and the lock is released. Rows keep their current state. |
+
+**Notification:** a run that ends with new `error` or `held_changed` rows sends a single summary
+through `ClaimRev_Notification_Service`. It does not send one notice per claim.
+
+## Dashboard: Auto-billing card
+
+Counts that link to lists, all read from `mod_claimrev_ready_to_bill`, except *Not flagged*:
+
+| State | Meaning |
+|---|---|
+| Waiting | Flagged. Goes out on the next run. |
+| Changed since Ready | Fingerprint mismatch. Needs re-flagging. |
+| Skipped | Shown with the reason: payer not routed to ClaimRev, no insurance, billed manually, missing NPI. |
+| Error | Generation failed. Shows the message and attempt count. |
+| Sent (primary / secondary / tertiary) | Shows the date and file name. |
+| Forwarded | Crossover. The primary payer handles the secondary. |
+| Not flagged | Encounters with active billing lines, no flag row, not billed, and older than `oe_claimrev_auto_bill_unflagged_days`. |
+
+The card shows only when `oe_claimrev_enable_auto_bill` is on.
+
+## Testing
+
+**Unit tests:**
+- Fingerprint: the same hash regardless of row order, and a different hash for each field change.
+- The check rules: each skip reason.
+- Crossover detection from advice data.
+- State transitions: mark, change, re-mark, send, error, and stopping at 3 attempts.
+
+**Integration** (oe8 Docker, DEMO1 / TEST01 simulator):
+1. Flag an encounter and run the service. Confirm the 837 reaches ClaimRev.
+2. Edit the fee sheet. Confirm `held_changed` and that nothing is sent.
+3. Re-flag and confirm it sends.
+4. Post the simulated primary ERA. Confirm the secondary queues, generates with COB, and sends.
+5. Use a crossover ERA. Confirm `forwarded` and that no secondary is sent.
+6. Force a generation failure on one encounter in a batch. Confirm the others still send.
+
+**Version check:** the fee-sheet button on every supported OE version.
+
+## Still open
+
+- **277 rejections and the flag.** When the claim status sync (2026-10-20 spec) marks a sent claim
+  denied, should the flag row move to a `rejected` state on the dashboard? The working assumption is
+  yes, shown only, with no automatic re-send. A person fixes the claim and re-flags it.
+- **`BillingProcessor` call shape.** Confirm on 8.0.x through 8.5.x that it can be driven headless
+  from a background service, with no session or request globals. If it can't, the fallback is
+  calling the X12 generation task directly.
+- **Professional (837P) only, or institutional (837I) too.** The assumption is 837P only for this
+  version. Confirm which claim formats the installs we target actually send.
