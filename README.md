@@ -109,6 +109,8 @@ a namespaced service class so the cron table can address it by name.
 | `ClaimRev_Notifications`      | `start_claimrev_notifications`    | 60 minutes | `NotificationPollService::run`        |
 | `ClaimRev_Watchdog`           | `start_claimrev_watchdog`         | 20 minutes | `ClaimRevModuleSetup::resetStuckServices` |
 | `ClaimRev_Elig_Sweep`         | `start_eligibility_sweep`         | 1440 minutes (daily) | `EligibilitySweepService::run` |
+| `ClaimRev_Auto_Bill`          | `start_claimrev_auto_bill`        | 5 minutes  | `AutoBillService::run`                |
+| `ClaimRev_Auto_Post`          | `start_claimrev_auto_post`        | 5 minutes  | `AutoPostService::run`                |
 
 The watchdog only resets services other than itself; otherwise a watchdog
 run that exceeds 10 minutes would clear its own running flag mid-execution.

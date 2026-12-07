@@ -224,7 +224,7 @@ CREATE TABLE `mod_claimrev_automation_state` (
 ) ENGINE=InnoDB;
 #EndIf
 
--- The services tick every 5 minutes; each one gates itself on its own interval setting and on/off switch.
+-- The services tick every 5 minutes. Each one gates itself on its own interval setting and on/off switch.
 #IfNotRow background_services name ClaimRev_Auto_Bill
 INSERT INTO `background_services` (`name`, `title`, `active`, `running`, `next_run`, `execute_interval`, `function`, `require_once`, `sort_order`) VALUES
 ('ClaimRev_Auto_Bill', 'ClaimRev Auto-bill (Ready to bill)', 1, 0, '2017-05-09 17:39:10', 5, 'start_claimrev_auto_bill', '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Bill_Service.php', 100);

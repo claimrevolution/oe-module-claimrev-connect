@@ -99,8 +99,8 @@ class ModuleManagerListener extends AbstractModuleActionListener
     {
         // Register background services
         QueryUtils::sqlStatementThrowException(
-            "UPDATE `background_services` SET `active` = '1' WHERE `name` IN (?, ?, ?, ?, ?, ?)",
-            ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Watchdog', 'ClaimRev_Notifications', 'ClaimRev_Elig_Sweep']
+            "UPDATE `background_services` SET `active` = '1' WHERE `name` IN (?, ?, ?, ?, ?, ?, ?, ?)",
+            ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Watchdog', 'ClaimRev_Notifications', 'ClaimRev_Elig_Sweep', 'ClaimRev_Auto_Bill', 'ClaimRev_Auto_Post']
         );
         ServiceContainer::getLogger()->info('ClaimRev background tasks enabled');
 
@@ -122,8 +122,8 @@ class ModuleManagerListener extends AbstractModuleActionListener
     {
         // Unregister background services
         QueryUtils::sqlStatementThrowException(
-            "UPDATE `background_services` SET `active` = '0' WHERE `name` IN (?, ?, ?, ?, ?, ?)",
-            ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Watchdog', 'ClaimRev_Notifications', 'ClaimRev_Elig_Sweep']
+            "UPDATE `background_services` SET `active` = '0' WHERE `name` IN (?, ?, ?, ?, ?, ?, ?, ?)",
+            ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Watchdog', 'ClaimRev_Notifications', 'ClaimRev_Elig_Sweep', 'ClaimRev_Auto_Bill', 'ClaimRev_Auto_Post']
         );
         ServiceContainer::getLogger()->info('ClaimRev background tasks disabled');
         return $currentActionStatus;
@@ -137,8 +137,8 @@ class ModuleManagerListener extends AbstractModuleActionListener
     private function unregister($modId, $currentActionStatus): mixed
     {
         QueryUtils::sqlStatementThrowException(
-            "DELETE FROM `background_services` WHERE `name` IN (?, ?, ?, ?, ?, ?)",
-            ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Watchdog', 'ClaimRev_Notifications', 'ClaimRev_Elig_Sweep']
+            "DELETE FROM `background_services` WHERE `name` IN (?, ?, ?, ?, ?, ?, ?, ?)",
+            ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Watchdog', 'ClaimRev_Notifications', 'ClaimRev_Elig_Sweep', 'ClaimRev_Auto_Bill', 'ClaimRev_Auto_Post']
         );
         ServiceContainer::getLogger()->info('ClaimRev background tasks removed');
         return $currentActionStatus;
