@@ -98,10 +98,10 @@ final class ModuleSession
     {
         $factory = \OpenEMR\Common\Session\SessionWrapperFactory::getInstance();
         $previous = $factory->getActiveSession();
+        $previousStorage = $factory->getActiveStorage();
 
-        $temp = new \Symfony\Component\HttpFoundation\Session\Session(
-            new \Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage()
-        );
+        $storage = new \Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage();
+        $temp = new \Symfony\Component\HttpFoundation\Session\Session($storage);
         foreach ($previous->all() as $key => $value) {
             $temp->set($key, $value);
         }
@@ -109,12 +109,36 @@ final class ModuleSession
             $temp->set($key, $value);
         }
 
-        $factory->setActiveSession($temp);
+        // The storage must be swapped too: core's SessionUtil::withWritableSession
+        // looks at the factory's active storage, and with the real
+        // read-and-close storage still in place it would reopen (and lock)
+        // the logged-in user's PHP session for the length of the run.
+        $factory->setActiveSession($temp, $storage);
         try {
             return $fn();
         } finally {
-            $factory->setActiveSession($previous);
+            if ($previousStorage !== null) {
+                $factory->setActiveSession($previous, $previousStorage);
+            } else {
+                $factory->setActiveSession($previous);
+                self::resetFactoryStorage($factory);
+            }
         }
+    }
+
+    /**
+     * setActiveSession() ignores a null storage, so it cannot put back a
+     * factory that had no storage before the override. Leaving the mock
+     * storage behind would make later code treat a throwaway in-memory
+     * session as the real one, so clear the private property directly.
+     */
+    private static function resetFactoryStorage(object $factory): void
+    {
+        if (!property_exists($factory, 'activeStorage')) {
+            return;
+        }
+        $property = new \ReflectionProperty($factory, 'activeStorage');
+        $property->setValue($factory, null);
     }
 
     /**
