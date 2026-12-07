@@ -63,6 +63,8 @@ Module globals:
   `Paid,PartiallyPaid,PatientResponsibility,Capitation`. Matching ignores case and trims whitespace.
   It's a text field because accounts can produce custom classification names. The settings page lists
   the standard values next to the field.
+- `oe_claimrev_auto_post_max_pages`: pages of 50 read per run, default 5.
+- `oe_claimrev_auto_post_lookback_days`: where the first run starts, default 30.
 - `oe_claimrev_automation_user`: the OpenEMR user that automatic postings are recorded under
   (`ar_session` and `ar_activity`). It's shared with Part 1. See "Automation user" below.
 
@@ -79,9 +81,24 @@ around a new `AutoPostService`.
 **Each run:**
 
 1. Take the named DB lock `claimrev_auto_post` (`GET_LOCK`, timeout 0). If another run holds it, exit.
-2. Fetch the advices not marked worked through `ClaimRevApi::searchPaymentInfo` (`isWorked = false`),
-   paging through all results.
-3. **Sort each advice into post or hold.** These checks run in order, and the first one that matches
+2. **Read new advices by cursor.** Call `searchPaymentInfo` (through `PaymentAdvicePage::fetchPaymentInfo`,
+   50 per page) with `isWorked = false`, `receivedDateStart = cursor`, sorted by received date ascending.
+   Read up to `oe_claimrev_auto_post_max_pages` pages **before posting anything**. Posting removes
+   advices from the unworked list, so reading and posting in the same loop would shift the pages and skip
+   advices.
+3. **Work the pages one at a time.** For each page, sort each advice into post or hold (below), post,
+   write the exception rows, then move to the next page.
+4. **Advance the cursor** to the received date of the last advice read, and store it in a module table
+   or global. The next run starts there, inclusive. Re-reading advices from the same date is harmless:
+   posted ones are gone from the unworked list, and `isAlreadyPosted()` and the exception-row update
+   make repeats a no-op. With no cursor yet, start at today minus `oe_claimrev_auto_post_lookback_days`.
+5. **Re-check held advices by id.** Take up to 50 exception rows, oldest `last_seen_at` first, re-fetch
+   each with `PaymentAdvicePage::fetchPaymentAdviceById`, and sort it again. Held advices sit behind the
+   cursor, so they never block new ones. This catches advices that have cleared since they were held:
+   the primary posted, so a secondary is no longer out of order; the practice added a classification to
+   the list; or ClaimRev finished classifying an advice.
+
+**Sorting each advice into post or hold.** These checks run in order, and the first one that matches
    decides:
    1. The classification is empty or `Unknown` → hold, `unclassified`.
    2. CLP02 is 22 → hold, `reversal`. CLP02 is 5 → hold, `pended`.
@@ -91,9 +108,8 @@ around a new `AutoPostService`.
    5. The classification is not in `oe_claimrev_auto_post_classifications` → hold,
       `classification_not_auto` (for example `Denied`).
    6. Otherwise → post.
-4. Pass the post group to `batchPost()`.
-5. Write or update one exception row for each held advice (see below). When an advice posts, clear its
-   exception row.
+The post group goes to `batchPost()`. Each held advice gets one exception row, written or updated (see
+below). When an advice posts, its exception row is cleared.
 
 `batchPost()` stays the only posting path, so manual batch post and auto-post can't drift apart. The
 Part 1 secondary hook lives inside `post()` and fires from either path.
@@ -168,5 +184,7 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 
 ## Still open
 
-- **Fetch window.** Confirm that `SearchPaymentInfo` with `isWorked = false` and no date range performs
-  on large accounts. If not, page by received date, looking back N days.
+- **Cursor precision.** Is `receivedDate` a full timestamp or just a date? If it's date-only and more
+  than `max_pages × 50` unworked advices share one date, a run could keep re-reading that date. In
+  that case add a tiebreaker on advice id to the sort and the cursor.
+- **Sort field name.** The exact `sortField` value for received date in `SearchPaymentInfo`.
