@@ -13,8 +13,10 @@ Providers want claims to leave OpenEMR without anyone doing anything after the v
 - **Generating** the 837 is still manual: someone has to filter, select and generate in Billing Manager.
 - Core has no "this encounter is done and billable" signal. `billing.billed = 0` only means nobody has
   generated a claim yet. It does not mean the provider is finished.
-- After a primary ERA posts, nothing bills the secondary. The module's posting
-  (`PaymentAdvicePostingService`) never calls `SLEOB::arSetupSecondary()`.
+- After a primary ERA posts, the module's posting already re-queues the secondary
+  (`PaymentAdvicePostingService::postWithinLock`, `SLEOB::arSetupSecondary(..., 0)`). Two gaps remain:
+  a **crossover** is queued as a normal secondary, which bills the secondary a second time, and nothing
+  queues the **tertiary** after the secondary pays.
 
 ## Decisions made
 
@@ -117,20 +119,21 @@ this level" check and is skipped with the reason *billed manually*.
 
 ## Secondaries
 
-In `PaymentAdvicePostingService`, after a primary advice posts successfully (CLP02 = 1) and the
-patient has insurance at the next level:
+`PaymentAdvicePostingService::postWithinLock` already calls `SLEOB::arSetupSecondary($pid, $encounter,
+false, 0)` after a primary posts (not a reversal) when the patient has a secondary. Core picks the next
+payer, sets `billing.billed = 0`, and writes a new claims version with status 1 at payer type 2. Change
+that block to:
 
-- **No crossover:** call `SLEOB::arSetupSecondary($pid, $encounter, false, 0)`. Core picks the next
-  payer and re-queues the claim.
-- **Crossover:** the ERA shows the primary forwarded the claim, through CLP02 19, 20 or 21, or an
+- **Generalize the level:** after level N posts (N = 1 or 2, not a reversal), queue level N + 1 when
+  the patient has insurance at that level. That adds the tertiary.
+- **Crossover:** the ERA shows the payer forwarded the claim, through CLP02 19, 20 or 21, or an
   NM1\*TT crossover carrier. Call `arSetupSecondary(..., 1)`. Core sets status 6 (forwarded) and no
-  claim is sent. Set the flag row to `state = forwarded`.
+  claim is generated. Set the flag row to `state = forwarded`.
 
 This lives in the posting service, so manual posting and Part 2's auto-posting both use it. The
 auto-bill run picks up encounters queued for the secondary. The Ready flag and fingerprint from the
 primary still apply. Core's X12 generator builds the COB loops (2320/2430) from `ar_activity`.
 
-The same applies from secondary to tertiary.
 
 **Depends on Part 2:** `batchPost()` currently drops CLP02 19, 20 and 21. Until Part 2 lets them
 through, crossover advices never reach this hook from batch posting. See
