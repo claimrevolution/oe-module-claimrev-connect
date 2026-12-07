@@ -29,4 +29,18 @@ final class NamedLockTest extends TestCase
         NamedLock::release('x');
         self::assertStringContainsString('RELEASE_LOCK(?)', \ClaimRevStubState::$queries[0]['sql']);
     }
+
+    public function testAcquireAcceptsStringResultsBecauseAdodbReturnsStrings(): void
+    {
+        \ClaimRevStubState::$queryResults = ['1', '0'];
+        self::assertTrue(NamedLock::acquire('x'));
+        self::assertFalse(NamedLock::acquire('x'));
+    }
+
+    public function testReleaseNeverThrowsWhenTheQueryFails(): void
+    {
+        \ClaimRevStubState::$queryResults = [new \RuntimeException('connection gone')];
+        NamedLock::release('x');
+        self::assertStringContainsString('RELEASE_LOCK(?)', \ClaimRevStubState::$queries[0]['sql']);
+    }
 }

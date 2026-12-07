@@ -46,7 +46,18 @@ final class AutomationState
         );
     }
 
-    /** True when $name has never been set, or was set at least $minutes ago. */
+    /**
+     * True when $name has never been set, or was set at least $minutes ago.
+     *
+     * Compares the caller-stored `value` (a PHP-clock timestamp string, set
+     * via self::set() and expected to have been written with
+     * date('Y-m-d H:i:s')) against $now, which the caller also derives from
+     * the PHP clock. This deliberately does not look at the `updated_at`
+     * column, which MySQL stamps with NOW() on its own clock: PHP and MySQL
+     * can be in different timezones, and comparing a PHP-clock $now against
+     * a MySQL-clock column would be comparing timestamps from two different
+     * frames of reference.
+     */
     public static function isDue(string $name, int $minutes, int $now): bool
     {
         $last = self::get($name);

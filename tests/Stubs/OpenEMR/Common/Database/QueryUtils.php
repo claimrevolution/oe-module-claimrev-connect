@@ -61,7 +61,11 @@ class QueryUtils
     public static function sqlStatementThrowException(string $sql, array $binds = []): mixed
     {
         self::record($sql, $binds);
-        return \ClaimRevStubState::nextQueryResult(true);
+        $next = \ClaimRevStubState::nextQueryResult(true);
+        if ($next instanceof \Throwable) {
+            throw $next;
+        }
+        return $next;
     }
 
     /**

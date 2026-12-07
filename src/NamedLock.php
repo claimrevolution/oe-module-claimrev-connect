@@ -28,8 +28,17 @@ final class NamedLock
         return TypeCoerce::asInt(QueryUtils::fetchSingleValue('SELECT GET_LOCK(?, 0) AS l', 'l', [$name])) === 1;
     }
 
+    /**
+     * Never throws: this is called from finally blocks, where a throw here
+     * would hide the real exception, and MySQL releases the lock when the
+     * connection closes anyway, so a failed RELEASE_LOCK is not fatal.
+     */
     public static function release(string $name): void
     {
-        QueryUtils::sqlStatementThrowException('DO RELEASE_LOCK(?)', [$name]);
+        try {
+            QueryUtils::sqlStatementThrowException('DO RELEASE_LOCK(?)', [$name]);
+        } catch (\Throwable $e) {
+            error_log('oe-module-claimrev-connect: RELEASE_LOCK failed for ' . $name . ': ' . $e->getMessage());
+        }
     }
 }
