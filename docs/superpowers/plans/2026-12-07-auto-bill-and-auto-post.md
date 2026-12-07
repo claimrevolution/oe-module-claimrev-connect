@@ -757,15 +757,14 @@ use OpenEMR\Core\OEGlobalsBag;
 
 /**
  * The OpenEMR user the automation services act as. Core billing and posting
- * code reads the acting user from the session (authUserID), so a run swaps
- * the session user for the configured one and puts the original back after.
+ * code reads the acting user from the session (authUserID), so a run gives
+ * core a session where the configured user is logged in, and puts the
+ * original back after.
  * There is deliberately no fallback user: if the setting is empty or the user
  * is inactive, the services don't run.
  */
 final class AutomationUser
 {
-    private const SESSION_KEYS = ['authUserID', 'authUser'];
-
     /** @return array{id: int, username: string}|null */
     public static function resolve(): ?array
     {
@@ -815,23 +814,13 @@ final class AutomationUser
      */
     public static function runAs(array $user, callable $fn): mixed
     {
-        $saved = [];
-        foreach (self::SESSION_KEYS as $key) {
-            $saved[$key] = ModuleSession::has($key) ? ['value' => ModuleSession::get($key)] : null;
-        }
-        ModuleSession::set('authUserID', $user['id']);
-        ModuleSession::set('authUser', $user['username']);
-        try {
-            return $fn();
-        } finally {
-            foreach ($saved as $key => $entry) {
-                if ($entry === null) {
-                    ModuleSession::remove($key);
-                } else {
-                    ModuleSession::set($key, $entry['value']);
-                }
-            }
-        }
+        // ModuleSession::runWithOverrides never writes the automation user
+        // into a real user's stored session (8.x write-through sessions save
+        // on every set; see the Task 1-3 review, P1).
+        return ModuleSession::runWithOverrides(
+            ['authUserID' => $user['id'], 'authUser' => $user['username']],
+            $fn
+        );
     }
 }
 ```
@@ -2033,7 +2022,7 @@ use OpenEMR\Core\OEGlobalsBag;
  */
 final class AutoBillService
 {
-    public const LOCK = 'claimrev_auto_bill';
+    public const LOCK = 'openemr.claimrev_auto_bill';
 
     /** @var callable(int, int, int): array<string, mixed> */
     private $loadFacts;
@@ -3427,7 +3416,7 @@ use OpenEMR\Core\OEGlobalsBag;
  */
 final class AutoPostService
 {
-    public const LOCK = 'claimrev_auto_post';
+    public const LOCK = 'openemr.claimrev_auto_post';
     private const PAGE_SIZE = 50;
     private const RECHECK_LIMIT = 50;
 
@@ -4209,6 +4198,8 @@ Run every step on the local OpenEMR with the module from this branch installed a
 - [ ] **Step 9: Batch failure isolation** — mark three encounters Ready and break one (e.g., blank the rendering provider's NPI *after* marking so the check passes but… if the NPI check catches it, instead remove the patient's subscriber DOB so core's 837 generation errors). Expected: two sent, one Error with a message, attempts = 1.
 - [ ] **Step 10: No automation user** — clear Automation User. Expected: both cards show "Automation user not set"; runs log a warning and do nothing.
 - [ ] **Step 11: Fault boundary** — temporarily rename `mod_claimrev_ready_to_bill` (`RENAME TABLE`), load the encounter page and the fee sheet. Expected: both pages render normally (no panel), errors only in the PHP error log. Rename it back.
+- [ ] **Step 12a: Browser-triggered run doesn't switch the logged-in user** — as admin in one tab, trigger the auto-bill service from Admin → Background Services ("run now" / the ajax runner). While it runs and after, reload another tab: it is still admin (top-right user, and a new note's author). Then check the session table/file: no `authUserID` of the automation user saved for admin's session.
+- [ ] **Step 12b: Disable/enable the module** — Modules → disable ClaimRev Connect: `ClaimRev_Auto_Bill` and `ClaimRev_Auto_Post` become inactive. Enable: they become active again.
 - [ ] **Step 12: Supported versions** — repeat Steps 2 and 4 on each supported OpenEMR version container (fee-sheet hook check).
 
 ---
