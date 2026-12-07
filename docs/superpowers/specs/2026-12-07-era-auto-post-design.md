@@ -120,7 +120,7 @@ Part 1 secondary hook lives inside `post()` and fires from either path.
   posting, the crossover flag goes to Part 1's `arSetupSecondary(..., 1)` call. `preview()`'s
   out-of-order check already covers 20 and 21.
 - **Classification on the preview:** `preview()` also returns `eraClassification`, read from the advice,
-  so the Payment Advice page can show it and the sorting in step 3 has a single source.
+  so the Payment Advice page can show it and sorting into post or hold has a single source.
 
 ## Exceptions
 
@@ -168,7 +168,7 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 ## Testing
 
 **Unit tests:**
-- Sorting into post or hold for every path in step 3, in order.
+- Sorting into post or hold for every check in "Sorting each advice into post or hold", in order.
 - Parsing the classification list: case, whitespace, empty values.
 - Crossover CLP02 19, 20 and 21 map to levels 1–3 and set the crossover flag.
 - Exception rows are updated on repeat sightings and deleted when an advice posts or is dismissed.
