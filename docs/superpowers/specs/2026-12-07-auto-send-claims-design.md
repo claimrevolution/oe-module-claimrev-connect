@@ -86,6 +86,9 @@ It is a thin wrapper around a new `AutoBillService`.
 - `oe_claimrev_auto_bill_interval`: minutes between runs, default 60.
 - `oe_claimrev_auto_bill_unflagged_days`: days before a coded but unflagged encounter is listed on the
   dashboard, default 3.
+- `oe_claimrev_automation_user`: the OpenEMR user the background run acts as, for billing log
+  entries, claims history and anything core records against the current user. It's shared with Part 2,
+  which defines it. If it's empty or inactive, the service doesn't run.
 
 Auto-bill generates files. `oe_claimrev_config_auto_send_claim_files` still controls whether they are
 uploaded. The settings page warns when auto-bill is on and auto-send is off.

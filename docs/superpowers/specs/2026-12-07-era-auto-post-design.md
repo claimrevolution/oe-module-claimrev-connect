@@ -33,6 +33,7 @@ What's missing:
 | What never auto-posts | Reversals, pended claims, out-of-order payer levels, advices with no matching claim, and an empty or `Unknown` classification. |
 | Where denial follow-up lives | **ClaimRev's Denial Workbench.** The OE dashboard counts denials and links there. No second worklist in OE. |
 | Crossovers | **Posted.** CLP02 19, 20 and 21 post as the matching level with the crossover flag, which feeds Part 1's secondary logic. |
+| Who postings are recorded under | **A setting, `oe_claimrev_automation_user`**, shared with Part 1. |
 | Default | **Off.** |
 
 ## Classifications
@@ -62,6 +63,13 @@ Module globals:
   `Paid,PartiallyPaid,PatientResponsibility,Capitation`. Matching ignores case and trims whitespace.
   It's a text field because accounts can produce custom classification names. The settings page lists
   the standard values next to the field.
+- `oe_claimrev_automation_user`: the OpenEMR user that automatic postings are recorded under
+  (`ar_session` and `ar_activity`). It's shared with Part 1. See "Automation user" below.
+
+**Automation user.** A dropdown of active users, built when globals load using core's array-type global
+(a select). The practice picks a real person or creates a dedicated user such as *ClaimRev Auto*. If
+the setting is empty, or the user is inactive or deleted, neither background service runs, and the
+dashboard cards show *Automation user not set*. The run is not attributed to a fallback user.
 
 ## The background service
 
@@ -137,7 +145,7 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 
 | Row | Source |
 |---|---|
-| Posted today / this week | `ar_session` rows with the `ClaimRev-` reference, created by the auto-post user |
+| Posted today / this week | `ar_session` rows with the `ClaimRev-` reference, created by the automation user |
 | Held, grouped by reason | `mod_claimrev_era_exceptions` |
 | Denials to work | Exception rows with a classification of `Denied` or `PartiallyDenied`, plus posted advices with those classifications. Links to ClaimRev's Denial Workbench. |
 
@@ -160,7 +168,5 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 
 ## Still open
 
-- **Who the posts are attributed to.** `ar_session` and `ar_activity` need a user id. Use a dedicated
-  module user, or the admin who enabled auto-post? Decide in planning.
 - **Fetch window.** Confirm that `SearchPaymentInfo` with `isWorked = false` and no date range performs
   on large accounts. If not, page by received date, looking back N days.
