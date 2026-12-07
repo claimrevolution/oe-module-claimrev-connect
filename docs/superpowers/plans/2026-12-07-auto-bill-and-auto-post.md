@@ -1691,8 +1691,9 @@ final class AutoBillFacts
     public static function load(int $pid, int $encounter, int $claimRevPartnerId): array
     {
         $counts = QueryUtils::querySingleRow(
-            "SELECT COUNT(*) AS total, COALESCE(SUM(billed = 0), 0) AS unbilled FROM billing "
-            . "WHERE pid = ? AND encounter = ? AND activity = 1 AND code_type <> 'COPAY'",
+            "SELECT COUNT(*) AS total, COALESCE(SUM(b.billed = 0), 0) AS unbilled FROM billing b "
+            . "INNER JOIN code_types ct ON ct.ct_key = b.code_type "
+            . "WHERE b.pid = ? AND b.encounter = ? AND b.activity = 1 AND ct.ct_claim = 1 AND ct.ct_active = 1",
             [$pid, $encounter]
         );
 
@@ -1753,8 +1754,9 @@ final class AutoBillFacts
     public static function generatedFile(int $pid, int $encounter): ?string
     {
         $unbilled = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
-            "SELECT COUNT(*) AS n FROM billing WHERE pid = ? AND encounter = ? AND activity = 1 "
-            . "AND code_type <> 'COPAY' AND billed = 0",
+            "SELECT COUNT(*) AS n FROM billing b INNER JOIN code_types ct ON ct.ct_key = b.code_type "
+            . "WHERE b.pid = ? AND b.encounter = ? AND b.activity = 1 AND ct.ct_claim = 1 AND ct.ct_active = 1 "
+            . "AND b.billed = 0",
             'n',
             [$pid, $encounter]
         ));

@@ -49,10 +49,12 @@ New table `mod_claimrev_ready_to_bill` (in `table.sql`, with an upgrade path for
 | `last_x12_filename` | The file the most recent level was generated into. |
 | `updated_at` | |
 
-**Fingerprint input:** every `billing` row for the encounter with `activity = 1`, excluding the
-`COPAY` code type. For each row, take code type, code, modifier, units, fee and justify. Sort the rows
-by those values, then hash. Row order and row ids must not change the hash. A change to code,
-modifier, units, fee or justification must change it.
+**Fingerprint input:** every `billing` row for the encounter with `activity = 1` whose code type
+core puts on a claim (`code_types.ct_claim = 1 AND ct_active = 1`, the same filter core's `Claim`
+class uses; this drops COPAY, TAX and clinical-only codes such as CVX or LOINC). For each row, take
+code type, code, modifier, units (empty or 0 counted as 1, as `Claim` does), fee, justify, NDC info
+and line provider. Sort the rows by those values, then hash. Row order and row ids must not change
+the hash. A change to any of those fields must change it.
 
 **Marking Ready** writes or overwrites the row: it records the current fingerprint, sets
 `state = waiting`, and resets `attempts` and `state_reason`. Clearing the flag deletes the row. The
