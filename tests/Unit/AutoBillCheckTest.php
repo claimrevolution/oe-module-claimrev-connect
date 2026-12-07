@@ -28,9 +28,9 @@ final class AutoBillCheckTest extends TestCase
         ];
     }
 
-    private static function row(string $state = ReadyToBillState::WAITING): array
+    private static function row(string $state = ReadyToBillState::WAITING, int $sentLevel = 0): array
     {
-        return ['state' => $state, 'fingerprint' => self::FP];
+        return ['state' => $state, 'fingerprint' => self::FP, 'sentLevel' => $sentLevel];
     }
 
     public function testCleanEncounterIsGenerated(): void
@@ -58,8 +58,36 @@ final class AutoBillCheckTest extends TestCase
 
     public function testSentRowQueuedForSecondaryIsGenerated(): void
     {
-        $d = AutoBillCheck::evaluate(self::row(ReadyToBillState::SENT), self::facts(['level' => 2]));
+        $d = AutoBillCheck::evaluate(self::row(ReadyToBillState::SENT, 1), self::facts(['level' => 2]));
         self::assertSame(AutoBillCheck::GENERATE, $d['action']);
+    }
+
+    public function testSentRowReopenedAtTheSameLevelIsSkipped(): void
+    {
+        $d = AutoBillCheck::evaluate(self::row(ReadyToBillState::SENT, 1), self::facts(['level' => 1]));
+        self::assertSame([AutoBillCheck::SKIP, AutoBillCheck::REOPENED_REASON], [$d['action'], $d['reason']]);
+    }
+
+    public function testSentRowReopenedAtALowerLevelIsSkipped(): void
+    {
+        $d = AutoBillCheck::evaluate(self::row(ReadyToBillState::SENT, 2), self::facts(['level' => 1]));
+        self::assertSame(AutoBillCheck::SKIP, $d['action']);
+    }
+
+    public function testReflaggedRowIsSentEvenIfALevelWasSentBefore(): void
+    {
+        // Marking Ready again resets state to waiting: an explicit request to send.
+        $d = AutoBillCheck::evaluate(self::row(ReadyToBillState::WAITING, 1), self::facts(['level' => 1]));
+        self::assertSame(AutoBillCheck::GENERATE, $d['action']);
+    }
+
+    public function testHighestSentLevel(): void
+    {
+        self::assertSame(0, AutoBillCheck::highestSentLevel(['sent_level_1_at' => null]));
+        self::assertSame(1, AutoBillCheck::highestSentLevel(['sent_level_1_at' => '2026-12-07 10:00:00']));
+        self::assertSame(2, AutoBillCheck::highestSentLevel([
+            'sent_level_1_at' => '2026-12-07 10:00:00', 'sent_level_2_at' => '2026-12-20 10:00:00', 'sent_level_3_at' => '',
+        ]));
     }
 
     public function testChangedLinesAreHeld(): void
@@ -94,8 +122,11 @@ final class AutoBillCheckTest extends TestCase
 
     public function testMissingNpiIsSkippedAndNamed(): void
     {
-        $d = AutoBillCheck::evaluate(self::row(), self::facts(['missingNpi' => ['provider', 'billing facility']]));
-        self::assertSame([AutoBillCheck::SKIP, 'Missing NPI: provider, billing facility'], [$d['action'], $d['reason']]);
+        $d = AutoBillCheck::evaluate(self::row(), self::facts(['missingNpi' => ['provider', 'billing facility', 'line provider', 'supervising provider']]));
+        self::assertSame(
+            [AutoBillCheck::SKIP, 'Missing NPI: provider, billing facility, line provider, supervising provider'],
+            [$d['action'], $d['reason']]
+        );
     }
 
     public function testChangedLinesWinOverOtherProblems(): void

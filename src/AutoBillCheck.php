@@ -25,8 +25,10 @@ final class AutoBillCheck
     public const HOLD = 'hold';
     public const NONE = 'none';
 
+    public const REOPENED_REASON = 'Re-opened in Billing Manager, bill manually';
+
     /**
-     * @param array{state: string, fingerprint: string} $row
+     * @param array{state: string, fingerprint: string, sentLevel: int} $row sentLevel: highestSentLevel()
      * @param array{fingerprint: string, totalLines: int, unbilledLines: int, level: int, payerId: int,
      *              payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool} $facts
      * @return array{action: string, reason: string}
@@ -40,6 +42,12 @@ final class AutoBillCheck
             return $row['state'] === ReadyToBillState::SENT
                 ? ['action' => self::NONE, 'reason' => '']
                 : ['action' => self::SKIP, 'reason' => 'Billed manually'];
+        }
+        // A sent row only goes out again when core queued it for a later
+        // payer. Unbilled lines at a level already sent mean someone used
+        // Re-Open in Billing Manager; resending would bill that payer twice.
+        if ($row['state'] === ReadyToBillState::SENT && $facts['level'] <= $row['sentLevel']) {
+            return ['action' => self::SKIP, 'reason' => self::REOPENED_REASON];
         }
         if ($facts['fingerprint'] !== $row['fingerprint']) {
             return ['action' => self::HOLD, 'reason' => 'Billing lines changed since marked Ready'];
@@ -57,5 +65,22 @@ final class AutoBillCheck
             return ['action' => self::SKIP, 'reason' => 'Missing NPI: ' . implode(', ', $facts['missingNpi'])];
         }
         return ['action' => self::GENERATE, 'reason' => ''];
+    }
+
+    /**
+     * The highest payer level the row records as sent (sent_level_N_at), or
+     * 0 when none is.
+     *
+     * @param array<string, mixed> $row mod_claimrev_ready_to_bill row
+     */
+    public static function highestSentLevel(array $row): int
+    {
+        $highest = 0;
+        foreach ([1, 2, 3] as $level) {
+            if (TypeCoerce::asString($row['sent_level_' . $level . '_at'] ?? '') !== '') {
+                $highest = $level;
+            }
+        }
+        return $highest;
     }
 }

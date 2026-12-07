@@ -113,7 +113,11 @@ final class AutoBillService
             /** @var array{fingerprint: string, totalLines: int, unbilledLines: int, level: int, payerId: int, payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool} $facts */
             $facts = ($this->loadFacts)($pid, $encounter, $this->claimRevPartnerId);
             $decision = AutoBillCheck::evaluate(
-                ['state' => $state, 'fingerprint' => TypeCoerce::asString($row['fingerprint'] ?? '')],
+                [
+                    'state' => $state,
+                    'fingerprint' => TypeCoerce::asString($row['fingerprint'] ?? ''),
+                    'sentLevel' => AutoBillCheck::highestSentLevel($row),
+                ],
                 $facts
             );
             switch ($decision['action']) {

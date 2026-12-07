@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
 
+use OpenEMR\Modules\ClaimRevConnector\AutoBillCheck;
 use OpenEMR\Modules\ClaimRevConnector\AutoBillFacts;
 use OpenEMR\Modules\ClaimRevConnector\AutoBillService;
 use OpenEMR\Modules\ClaimRevConnector\ClaimGenerator;
@@ -252,5 +253,23 @@ final class AutoBillServiceTest extends TestCase
             'Claim was not generated (no message from core billing)',
             AutoBillService::failureReason('', [])
         );
+    }
+
+    public function testSentRowQueuedForTheNextLevelIsGenerated(): void
+    {
+        $this->facts['1-5'] = ['level' => 2];
+        $row = self::row(5, ReadyToBillState::SENT) + ['sent_level_1_at' => '2026-12-01 10:00:00'];
+        $this->service()->process([$row]);
+        self::assertCount(1, $this->generated);
+        self::assertSame(2, $this->generated[0][0]['level']);
+    }
+
+    public function testSentRowReopenedAtTheSentLevelIsSkippedNotResent(): void
+    {
+        $row = self::row(5, ReadyToBillState::SENT) + ['sent_level_1_at' => '2026-12-01 10:00:00'];
+        $summary = $this->service()->process([$row]);
+        self::assertSame([], $this->generated);
+        self::assertSame(1, $summary['skipped']);
+        self::assertSame([ReadyToBillState::SKIPPED, AutoBillCheck::REOPENED_REASON, 1, 5], self::updates()[0]['binds']);
     }
 }

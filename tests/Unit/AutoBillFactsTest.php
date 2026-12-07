@@ -89,4 +89,30 @@ final class AutoBillFactsTest extends TestCase
         \ClaimRevStubState::$queryResults = [0, ['process_file' => $name, 'x12_partner_id' => 4], $partnerDir . '/'];
         self::assertSame(AutoBillFacts::GENERATED, AutoBillFacts::generatedFile(1, 5, 'x')['outcome']);
     }
+
+    public function testQueuedLevelReadsStatusOneAtPayerTypesOneToThree(): void
+    {
+        self::assertSame(1, AutoBillFacts::queuedLevel(false));
+        self::assertSame(2, AutoBillFacts::queuedLevel(['status' => 1, 'payer_type' => 2]));
+        self::assertSame(3, AutoBillFacts::queuedLevel(['status' => '1', 'payer_type' => '3']));
+        // billed, not queued
+        self::assertSame(1, AutoBillFacts::queuedLevel(['status' => 2, 'payer_type' => 2]));
+    }
+
+    public function testPayerTypeOutsideOneToThreeIsNotQueued(): void
+    {
+        self::assertSame(1, AutoBillFacts::queuedLevel(['status' => 1, 'payer_type' => -1]));
+        self::assertSame(1, AutoBillFacts::queuedLevel(['status' => 1, 'payer_type' => 0]));
+        self::assertSame(1, AutoBillFacts::queuedLevel(['status' => 1, 'payer_type' => 4]));
+    }
+
+    public function testMissingNpiNamesEachProvider(): void
+    {
+        self::assertSame([], AutoBillFacts::missingNpi('1', '2', ['3'], null));
+        self::assertSame(
+            ['provider', 'billing facility', 'line provider', 'supervising provider'],
+            AutoBillFacts::missingNpi(' ', '', ['3', '', ''], '')
+        );
+        self::assertSame([], AutoBillFacts::missingNpi('1', '2', [], '4'));
+    }
 }
