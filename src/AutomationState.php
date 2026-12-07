@@ -1,0 +1,62 @@
+<?php
+
+/**
+ * Key/value store for the auto-bill and ERA auto-post background services.
+ *
+ * @package   OpenEMR
+ * @link      https://www.open-emr.org
+ * @author    Brad Sharp <brad.sharp@claimrev.com>
+ * @copyright Copyright (c) 2026 Brad Sharp <brad.sharp@claimrev.com>
+ * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
+ */
+
+declare(strict_types=1);
+
+namespace OpenEMR\Modules\ClaimRevConnector;
+
+use OpenEMR\Common\Database\QueryUtils;
+
+/**
+ * Small key/value store for the automation services: last-run times, the
+ * ERA auto-post day cursor, and the fetch-failure counter.
+ */
+final class AutomationState
+{
+    public const AUTO_BILL_LAST_RUN = 'auto_bill_last_run';
+    public const AUTO_POST_LAST_RUN = 'auto_post_last_run';
+    public const AUTO_POST_CURSOR = 'auto_post_cursor';
+    public const AUTO_POST_FETCH_FAILURES = 'auto_post_fetch_failures';
+
+    public static function get(string $name): ?string
+    {
+        $value = QueryUtils::fetchSingleValue(
+            'SELECT `value` FROM mod_claimrev_automation_state WHERE `name` = ?',
+            'value',
+            [$name]
+        );
+        return $value === null ? null : TypeCoerce::asString($value);
+    }
+
+    public static function set(string $name, string $value): void
+    {
+        QueryUtils::sqlStatementThrowException(
+            'INSERT INTO mod_claimrev_automation_state (`name`, `value`, `updated_at`) VALUES (?, ?, NOW()) '
+            . 'ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), `updated_at` = NOW()',
+            [$name, $value]
+        );
+    }
+
+    /** True when $name has never been set, or was set at least $minutes ago. */
+    public static function isDue(string $name, int $minutes, int $now): bool
+    {
+        $last = self::get($name);
+        if ($last === null) {
+            return true;
+        }
+        $lastTs = strtotime($last);
+        if ($lastTs === false) {
+            return true;
+        }
+        return $lastTs + ($minutes * 60) <= $now;
+    }
+}
