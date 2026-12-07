@@ -81,17 +81,20 @@ around a new `AutoPostService`.
 **Each run:**
 
 1. Take the named DB lock `claimrev_auto_post` (`GET_LOCK`, timeout 0). If another run holds it, exit.
-2. **Read new advices by cursor.** Call `searchPaymentInfo` (through `PaymentAdvicePage::fetchPaymentInfo`,
-   50 per page) with `isWorked = false`, `receivedDateStart = cursor`, sorted by received date ascending.
-   Read up to `oe_claimrev_auto_post_max_pages` pages **before posting anything**. Posting removes
-   advices from the unworked list, so reading and posting in the same loop would shift the pages and skip
-   advices.
+2. **Read one received-date day at a time.** The cursor is a date (`Y-m-d`). Call `searchPaymentInfo`
+   with `isWorked = false`, `receivedDateStart = receivedDateEnd = cursor day`, 50 per page. ClaimRev
+   ignores `sortField` and always sorts by payer name, then received date. It also filters by whole
+   days (`StartOfDay` / `EndOfDay`). So a day is the unit of work. Read all of that day's pages, up to
+   the remaining page budget (`oe_claimrev_auto_post_max_pages`), **before posting anything**. Posting
+   removes advices from the unworked list, so reading and posting in the same loop would shift the
+   pages and skip advices.
 3. **Work the pages one at a time.** For each page, sort each advice into post or hold (below), post,
    write the exception rows, then move to the next page.
-4. **Advance the cursor** to the received date of the last advice read, and store it in a module table
-   or global. The next run starts there, inclusive. Re-reading advices from the same date is harmless:
-   posted ones are gone from the unworked list, and `isAlreadyPosted()` and the exception-row update
-   make repeats a no-op. With no cursor yet, start at today minus `oe_claimrev_auto_post_lookback_days`.
+4. **Advance the cursor.** If the whole day was read and the day is before today, move the cursor to
+   the next day and continue while page budget remains. Today is never passed, so it's re-read every
+   run. If the budget ran out mid-day, the cursor stays and the next run re-reads that day; posted
+   advices are gone from the unworked list, so it makes progress. With no cursor yet, start at today
+   minus `oe_claimrev_auto_post_lookback_days`. The cursor is stored in `mod_claimrev_automation_state`.
 5. **Re-check held advices by id.** Take up to 50 exception rows, oldest `last_seen_at` first, re-fetch
    each with `PaymentAdvicePage::fetchPaymentAdviceById`, and sort it again. Held advices sit behind the
    cursor, so they never block new ones. This catches advices that have cleared since they were held:
@@ -184,7 +187,6 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 
 ## Still open
 
-- **Cursor precision.** Is `receivedDate` a full timestamp or just a date? If it's date-only and more
-  than `max_pages × 50` unworked advices share one date, a run could keep re-reading that date. In
-  that case add a tiebreaker on advice id to the sort and the cursor.
-- **Sort field name.** The exact `sortField` value for received date in `SearchPaymentInfo`.
+- **One day with more held advices than the page budget.** If more than `max_pages × 50` advices
+  received on one day are all held, a run re-reads only held advices for that day and never advances.
+  This is unlikely. The dashboard shows the cursor date so it's visible if it happens.
