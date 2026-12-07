@@ -129,6 +129,10 @@ primary still apply. Core's X12 generator builds the COB loops (2320/2430) from 
 
 The same applies from secondary to tertiary.
 
+**Depends on Part 2:** `batchPost()` currently drops CLP02 19, 20 and 21. Until Part 2 lets them
+through, crossover advices never reach this hook from batch posting. See
+`2026-12-07-era-auto-post-design.md`.
+
 ## Errors
 
 | Failure | Behavior |
