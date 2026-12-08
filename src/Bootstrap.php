@@ -193,10 +193,12 @@ class Bootstrap
                 CalendarUserGetEventsFilter::EVENT_NAME,
                 $indicator->filterCalendarEvents(...)
             );
-            $this->eventDispatcher->addListener(
-                StyleFilterEvent::EVENT_NAME,
-                $indicator->addCalendarStylesheet(...)
-            );
+            if (class_exists(StyleFilterEvent::class)) {
+                $this->eventDispatcher->addListener(
+                    StyleFilterEvent::EVENT_NAME,
+                    $indicator->addCalendarStylesheet(...)
+                );
+            }
         }
     }
     public function registerReadyToBill(): void
@@ -205,7 +207,9 @@ class Bootstrap
             return;
         }
         $ui = new ReadyToBillUi();
-        $this->eventDispatcher->addListener(ScriptFilterEvent::EVENT_NAME, $ui->addScript(...));
+        if (class_exists(ScriptFilterEvent::class)) {
+            $this->eventDispatcher->addListener(ScriptFilterEvent::EVENT_NAME, $ui->addScript(...));
+        }
         if (class_exists(EncounterFormsListRenderEvent::class)) {
             $this->eventDispatcher->addListener(
                 EncounterFormsListRenderEvent::EVENT_SECTION_RENDER_PRE,

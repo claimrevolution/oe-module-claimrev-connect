@@ -30,6 +30,7 @@ use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
 use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
 use OpenEMR\Modules\ClaimRevConnector\ModuleSession;
 use OpenEMR\Modules\ClaimRevConnector\ReadyToBillRepository;
+use OpenEMR\Modules\ClaimRevConnector\ReadyToBillState;
 use OpenEMR\Modules\ClaimRevConnector\ReadyToBillView;
 use OpenEMR\Modules\ClaimRevConnector\TypeCoerce;
 
@@ -69,6 +70,12 @@ try {
             claimrev_ready_respond(409, ['success' => false, 'message' => xl('The open encounter changed. Reload the page.')]);
         }
         $action = ModuleInput::postString('action');
+        if (in_array($action, ['mark', 'clear'], true)) {
+            $existing = ReadyToBillRepository::find($pid, $encounter);
+            if (is_array($existing) && TypeCoerce::asString($existing['state'] ?? '') === ReadyToBillState::GENERATING) {
+                claimrev_ready_respond(409, ['success' => false, 'message' => xl('A claim file is being generated for this encounter. Try again in a few minutes.')]);
+            }
+        }
         if ($action === 'mark') {
             ReadyToBillRepository::mark(
                 $pid,

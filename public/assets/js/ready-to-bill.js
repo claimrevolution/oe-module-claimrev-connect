@@ -187,7 +187,7 @@
             // "Save & mark ready": the fee sheet has just been saved, so the
             // fingerprint is taken from the saved lines. The PHP side only sets
             // the flag when core actually ran the save.
-            if (markAfterSave && ctx.saveStay && state.canEdit && String(state.encounter) === String(ctx.encounter)) {
+            if (markAfterSave && ctx.saveStay && state.canEdit && state.status !== 'generating' && String(state.encounter) === String(ctx.encounter)) {
                 render(ctx, state);
                 act(ctx, state, 'mark');
                 return;

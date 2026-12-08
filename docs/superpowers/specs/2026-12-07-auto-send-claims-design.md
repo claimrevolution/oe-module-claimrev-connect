@@ -89,7 +89,10 @@ script:
 (`ready-to-bill.js?encounter=N`; core appends its `&v=` cache buster after an existing `?`) and the script
 sends it on every request; the endpoint answers 409 when it isn't the session's. The script is not added
 when `load_form.php`/`view_form.php` is given an `?encounter=` other than the session's (core lets that
-override the encounter the fee sheet edits), nor in encounter-page review mode for another encounter.
+override the encounter the fee sheet edits), nor in encounter-page review mode for another encounter. The
+endpoint's match check compares the encounter only, not the pid, since encounter ids are unique across
+patients. The server also refuses `mark`/`clear` with a 409 while the row's state is `generating`, so a
+batch run in progress can't be stomped on by the panel.
 
 **Webroot.** `Header::createElement()` does not prefix the webroot, so module asset URLs are built at
 runtime as webroot + `/interface/modules/custom_modules/<module folder>/…`; installs served under a path
