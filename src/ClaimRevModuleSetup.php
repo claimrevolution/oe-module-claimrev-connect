@@ -285,6 +285,8 @@ class ClaimRevModuleSetup
         $eligibilityPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/Eligibility_ClaimRev_Service.php';
         $notificationPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Notification_Service.php';
         $watchdogPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Watchdog_Service.php';
+        $autoBillPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Bill_Service.php';
+        $autoPostPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Post_Service.php';
 
         $registry->register(new BackgroundServiceDefinition(
             name: 'ClaimRev_Send',
@@ -333,6 +335,28 @@ class ClaimRevModuleSetup
             requireOnce: $watchdogPath,
             executeInterval: 20,
             sortOrder: 50,
+            active: true,
+        ));
+
+        // Same values as table.sql: both tick every 5 minutes and gate
+        // themselves on their own on/off switch and interval setting.
+        $registry->register(new BackgroundServiceDefinition(
+            name: 'ClaimRev_Auto_Bill',
+            title: 'ClaimRev Auto-bill (Ready to bill)',
+            function: 'start_claimrev_auto_bill',
+            requireOnce: $autoBillPath,
+            executeInterval: 5,
+            sortOrder: 100,
+            active: true,
+        ));
+
+        $registry->register(new BackgroundServiceDefinition(
+            name: 'ClaimRev_Auto_Post',
+            title: 'ClaimRev ERA Auto-post',
+            function: 'start_claimrev_auto_post',
+            requireOnce: $autoPostPath,
+            executeInterval: 5,
+            sortOrder: 100,
             active: true,
         ));
     }
