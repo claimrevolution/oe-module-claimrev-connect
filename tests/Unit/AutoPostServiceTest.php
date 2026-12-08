@@ -333,8 +333,25 @@ final class AutoPostServiceTest extends TestCase
         [$service] = $this->service([self::page([self::advice('stuck'), self::advice('ok')], 2)], 5, '2026-12-01');
         $summary = $service->process('2026-12-01');
         self::assertSame([['ok']], $this->posted);
-        self::assertSame(1, $summary['held']);
+        // Already counted when it was held; not again on every run that sees it.
+        self::assertSame(0, $summary['held']);
         self::assertSame([], self::queriesLike('INSERT INTO mod_claimrev_era_exceptions'));
+    }
+
+    public function testHoldsRecordedBeforeAnUnexpectedFailureAreStillReported(): void
+    {
+        // exhaustedPostErrors, exists(d1), recordHold(d1), exists(d2), then
+        // recordHold(d2) fails with something that is not a ClaimRev error.
+        \ClaimRevStubState::$queryResults = [[], null, true, null, new \RuntimeException('deadlock')];
+        [$service] = $this->service([self::page([self::advice('d1', 'Denied'), self::advice('d2', 'Denied')], 2)], 5, '2026-12-01');
+        try {
+            $service->process('2026-12-01');
+            self::fail('expected the failure to propagate');
+        } catch (\RuntimeException $e) {
+            self::assertSame('deadlock', $e->getMessage());
+        }
+        self::assertCount(1, $service->newHolds());
+        self::assertStringStartsWith('ERA d1: classification_not_auto', $service->newHolds()[0]);
     }
 
     public function testRecheckSkipsAnAdviceAlreadySortedThisRun(): void

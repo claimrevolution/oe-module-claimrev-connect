@@ -51,6 +51,9 @@ final class AutoPostService
     /** @var array<string, true> Advice ids already sorted in this run. */
     private array $handled = [];
 
+    /** @var list<string> The last process() call's new holds, even if it threw. */
+    private array $newHolds = [];
+
     /**
      * @param callable(array<string, mixed>): array<string, mixed> $preview PaymentAdvicePostingService::preview
      * @param callable(list<array<string, mixed>>, bool): array<string, mixed> $batchPost PaymentAdvicePostingService::batchPost
@@ -121,10 +124,14 @@ final class AutoPostService
                     date('Y-m-d'),
                     $testMode
                 );
-                $summary = $service->process($cursor);
-                // Inside runAs so the message is authored by the automation user.
-                AutomationNotifier::send('ERAs held for review', $summary['newHolds']);
-                return $summary;
+                try {
+                    return $service->process($cursor);
+                } finally {
+                    // Inside runAs so the message is authored by the automation
+                    // user; in finally so holds recorded before an unexpected
+                    // failure are still reported.
+                    AutomationNotifier::send('ERAs held for review', $service->newHolds());
+                }
             });
             // Saved even after a fetch error: days fully read before it are done.
             AutomationState::set(AutomationState::AUTO_POST_CURSOR, $summary['cursor']);
@@ -201,41 +208,58 @@ final class AutoPostService
         // only future days and never come back to today.
         $day = (!self::isDate($cursor) || $cursor > $this->today) ? $this->today : $cursor;
         $summary = ['cursor' => $day, 'posted' => 0, 'held' => 0, 'errors' => 0, 'newHolds' => [], 'fetchError' => ''];
-        // Today and yesterday are re-read every run: ClaimRev filters by UTC
-        // day and ends a day at 23:59:59, so an advice received late in the
-        // local day can land on a day already read. Only a completed day
-        // before yesterday moves the cursor.
-        $yesterday = self::nextDay($this->today, -1);
-        $cursor = $day;
-        $budget = $this->maxPages;
-        while ($budget > 0) {
-            try {
-                [$advices, $complete, $used] = $this->readDay($day, $budget);
-            } catch (ClaimRevException $e) {
-                // Nothing of this day was posted; the next run re-reads it.
-                $summary['fetchError'] = $e->getMessage();
-                break;
+        try {
+            // Today and yesterday are re-read every run: ClaimRev filters by UTC
+            // day and ends a day at 23:59:59, so an advice received late in the
+            // local day can land on a day already read. Only a completed day
+            // before yesterday moves the cursor.
+            $yesterday = self::nextDay($this->today, -1);
+            $cursor = $day;
+            $budget = $this->maxPages;
+            while ($budget > 0) {
+                try {
+                    [$advices, $complete, $used] = $this->readDay($day, $budget);
+                } catch (ClaimRevException $e) {
+                    // Nothing of this day was posted; the next run re-reads it.
+                    $summary['fetchError'] = $e->getMessage();
+                    break;
+                }
+                $budget -= $used;
+                foreach (array_chunk($advices, self::PAGE_SIZE) as $page) {
+                    $this->workPage($page, $summary);
+                }
+                if (!$complete) {
+                    break;
+                }
+                if ($day < $yesterday) {
+                    $cursor = self::nextDay($day, 1);
+                }
+                if ($day >= $this->today) {
+                    break;
+                }
+                $day = self::nextDay($day, 1);
             }
-            $budget -= $used;
-            foreach (array_chunk($advices, self::PAGE_SIZE) as $page) {
-                $this->workPage($page, $summary);
+            $summary['cursor'] = $cursor;
+            if ($summary['fetchError'] === '') {
+                $this->recheckHeld($summary);
             }
-            if (!$complete) {
-                break;
-            }
-            if ($day < $yesterday) {
-                $cursor = self::nextDay($day, 1);
-            }
-            if ($day >= $this->today) {
-                break;
-            }
-            $day = self::nextDay($day, 1);
-        }
-        $summary['cursor'] = $cursor;
-        if ($summary['fetchError'] === '') {
-            $this->recheckHeld($summary);
+        } finally {
+            // Kept even when something unexpected ends the run part-way, so the
+            // caller can still report the holds already recorded: next run they
+            // exist and would not be reported as new.
+            $this->newHolds = $summary['newHolds'];
         }
         return $summary;
+    }
+
+    /**
+     * New holds from the last process() call, including one that threw.
+     *
+     * @return list<string>
+     */
+    public function newHolds(): array
+    {
+        return $this->newHolds;
     }
 
     /**
@@ -314,11 +338,10 @@ final class AutoPostService
             return;
         }
         // Post errors out of retries stay held until a person acts on them.
+        // Not counted in held: they were counted when held, and today and
+        // yesterday are re-read every run.
         foreach (EraExceptionRepository::exhaustedPostErrors(array_keys($byId)) as $id) {
-            if (isset($byId[$id])) {
-                unset($byId[$id]);
-                $summary['held']++;
-            }
+            unset($byId[$id]);
         }
 
         $toPost = [];
