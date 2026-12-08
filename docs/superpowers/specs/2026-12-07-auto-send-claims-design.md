@@ -196,6 +196,20 @@ that block to:
 - **Crossover:** the ERA shows the payer forwarded the claim, through CLP02 19, 20 or 21, or an
   NM1\*TT crossover carrier. Call `arSetupSecondary(..., 1)`. Core sets status 6 (forwarded) and no
   claim is generated. Set the flag row to `state = forwarded`.
+- **Raise `last_level_billed` first:** `arSetupSecondary` queues
+  `form_encounter.last_level_billed + 1`, not level N + 1 — and core only advances that column when a
+  claim is actually billed (status 2), never on a crossover forward (status 6). Left alone, a
+  crossover at level 1 would leave `last_level_billed` at 1, and when level 2's own ERA later posts,
+  `arSetupSecondary` would re-queue level 2 again instead of level 3. Before calling
+  `arSetupSecondary`, the module raises `last_level_billed` to the level that was just posted
+  (`UPDATE form_encounter SET last_level_billed = ? WHERE pid = ? AND encounter = ? AND
+  last_level_billed < ?`) — mirroring core's own crossover path in `sl_eob_process.php`, which sets
+  `last_level_billed = $level_done` in the same spot.
+
+**Known limit:** a tertiary queued by core after a *primary* crossover (status 6, `state =
+forwarded`) is not picked up by the auto-bill run — `selectDue()` only rescans `sent` rows, not
+`forwarded` ones, so a forwarded row is never re-sent even once core re-queues the next level. Bill
+that tertiary manually from Billing Manager.
 
 This lives in the posting service, so manual posting and Part 2's auto-posting both use it. The
 auto-bill run picks up encounters queued for the secondary. The Ready flag and fingerprint from the

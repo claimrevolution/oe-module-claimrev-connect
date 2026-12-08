@@ -122,6 +122,10 @@ Part 1 secondary hook lives inside `post()` and fires from either path.
 - **Crossovers:** `batchPost()` accepts CLP02 19, 20 and 21. They post as level 1, 2 and 3. After
   posting, the crossover flag goes to Part 1's `arSetupSecondary(..., 1)` call. `preview()`'s
   out-of-order check already covers 20 and 21.
+- **Manual Payment Advice UI:** `public/payment_advice.php`'s Post controls (the row checkbox's
+  `$isPostable` and the "Post All" button's JS filter) now also include 19, 20 and 21, kept in sync
+  with `isBatchPostable()`. Before this they silently dropped crossovers from the manual posting
+  screen even though `batchPost()` could already post them.
 - **Classification on the preview:** `preview()` also returns `eraClassification`, read from the advice,
   so the Payment Advice page can show it and sorting into post or hold has a single source.
 
