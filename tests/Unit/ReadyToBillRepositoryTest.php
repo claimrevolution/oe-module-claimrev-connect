@@ -48,6 +48,7 @@ final class ReadyToBillRepositoryTest extends TestCase
 
     public function testClearDeletes(): void
     {
+        \ClaimRevStubState::$queryResults = ['waiting'];
         ReadyToBillRepository::clear(3, 9);
         $q = $this->lastQuery();
         self::assertStringStartsWith('DELETE FROM mod_claimrev_ready_to_bill', $q['sql']);
@@ -56,22 +57,29 @@ final class ReadyToBillRepositoryTest extends TestCase
 
     public function testClearNeverDeletesAGeneratingRow(): void
     {
+        \ClaimRevStubState::$queryResults = ['waiting'];
         ReadyToBillRepository::clear(3, 9);
         self::assertStringContainsString("AND state <> 'generating'", $this->lastQuery()['sql']);
     }
 
     public function testClearReturnsTrueWhenARowWasDeleted(): void
     {
-        // First value is sqlStatementThrowException's own (unused) return;
-        // the second is what QueryUtils::affectedRows() hands back.
-        \ClaimRevStubState::$queryResults = [true, 1];
+        \ClaimRevStubState::$queryResults = ['waiting'];
         self::assertTrue(ReadyToBillRepository::clear(3, 9));
+        self::assertStringStartsWith('DELETE FROM mod_claimrev_ready_to_bill', $this->lastQuery()['sql']);
     }
 
     public function testClearReturnsFalseWhenNoRowMatched(): void
     {
-        \ClaimRevStubState::$queryResults = [true, 0];
         self::assertFalse(ReadyToBillRepository::clear(3, 9));
+        self::assertCount(1, \ClaimRevStubState::$queries);
+    }
+
+    public function testClearRefusesAGeneratingRowWithoutDeleting(): void
+    {
+        \ClaimRevStubState::$queryResults = [ReadyToBillState::GENERATING];
+        self::assertFalse(ReadyToBillRepository::clear(3, 9));
+        self::assertCount(1, \ClaimRevStubState::$queries);
     }
 
     public function testRecordErrorIncrementsAttempts(): void

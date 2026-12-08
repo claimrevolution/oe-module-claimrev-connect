@@ -57,11 +57,22 @@ final class ReadyToBillRepository
      */
     public static function clear(int $pid, int $encounter): bool
     {
+        // Read the state first: QueryUtils::affectedRows() only exists on
+        // OpenEMR 8.4+, and this must run on 7.x through 8.5. The DELETE keeps
+        // its own guard so a run that starts generating in between still wins.
+        $state = QueryUtils::fetchSingleValue(
+            'SELECT state FROM mod_claimrev_ready_to_bill WHERE pid = ? AND encounter = ?',
+            'state',
+            [$pid, $encounter]
+        );
+        if ($state === null || TypeCoerce::asString($state) === ReadyToBillState::GENERATING) {
+            return false;
+        }
         QueryUtils::sqlStatementThrowException(
             "DELETE FROM mod_claimrev_ready_to_bill WHERE pid = ? AND encounter = ? AND state <> 'generating'",
             [$pid, $encounter]
         );
-        return QueryUtils::affectedRows() > 0;
+        return true;
     }
 
     /** @return array<string, mixed>|null The row plus marked_by_username. */
