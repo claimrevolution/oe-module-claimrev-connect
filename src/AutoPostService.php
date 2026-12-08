@@ -43,7 +43,7 @@ final class AutoPostService
     /** @var callable(array<string, mixed>): array<string, mixed> */
     private $preview;
 
-    /** @var callable(list<array<string, mixed>>): array<string, mixed> */
+    /** @var callable(list<array<string, mixed>>, bool): array<string, mixed> */
     private $batchPost;
 
     private readonly int $maxPages;
@@ -53,9 +53,11 @@ final class AutoPostService
 
     /**
      * @param callable(array<string, mixed>): array<string, mixed> $preview PaymentAdvicePostingService::preview
-     * @param callable(list<array<string, mixed>>): array<string, mixed> $batchPost PaymentAdvicePostingService::batchPost
+     * @param callable(list<array<string, mixed>>, bool): array<string, mixed> $batchPost PaymentAdvicePostingService::batchPost
      * @param list<string> $allowed AutoPostClassifier::parseList() result
      * @param string $today Y-m-d; the cursor never moves past the day before it
+     * @param bool $skipMarkWorked The module's Test Mode: post in OpenEMR but leave
+     *     the advice unworked in ClaimRev, as the manual post endpoint does
      */
     public function __construct(
         private readonly ClaimRevApi $api,
@@ -64,6 +66,7 @@ final class AutoPostService
         private readonly array $allowed,
         int $maxPages,
         private readonly string $today,
+        private readonly bool $skipMarkWorked = false,
     ) {
         $this->preview = $preview;
         $this->batchPost = $batchPost;
@@ -104,15 +107,19 @@ final class AutoPostService
                 'Paid,PartiallyPaid,PatientResponsibility,Capitation'
             ));
             $maxPages = max(1, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_POST_MAX_PAGES) ?? 5, 5));
+            // Same rule as public/payment_advice_post.php: Test Mode skips the
+            // mark-worked call to ClaimRev.
+            $testMode = GlobalConfig::isTestModeValue($globals->get(GlobalConfig::CONFIG_ENABLE_TEST_MODE));
 
-            $summary = AutomationUser::runAs($user, function () use ($cursor, $allowed, $maxPages): array {
+            $summary = AutomationUser::runAs($user, function () use ($cursor, $allowed, $maxPages, $testMode): array {
                 $service = new self(
                     ClaimRevApi::makeFromGlobals(),
                     PaymentAdvicePostingService::preview(...),
-                    static fn (array $list): array => PaymentAdvicePostingService::batchPost($list),
+                    PaymentAdvicePostingService::batchPost(...),
                     $allowed,
                     $maxPages,
-                    date('Y-m-d')
+                    date('Y-m-d'),
+                    $testMode
                 );
                 $summary = $service->process($cursor);
                 // Inside runAs so the message is authored by the automation user.
@@ -340,7 +347,7 @@ final class AutoPostService
         }
 
         try {
-            $result = ($this->batchPost)($toPost);
+            $result = ($this->batchPost)($toPost, $this->skipMarkWorked);
         } catch (\Throwable $e) {
             foreach ($toPost as $advice) {
                 $this->postError($advice, 'Batch post failed: ' . $e->getMessage(), $summary);

@@ -257,7 +257,16 @@ class GlobalConfig
 
     public function isTestModeEnabled(): bool
     {
-        $value = $this->getGlobalSetting(self::CONFIG_ENABLE_TEST_MODE);
+        return self::isTestModeValue($this->getGlobalSetting(self::CONFIG_ENABLE_TEST_MODE));
+    }
+
+    /**
+     * Whether a raw CONFIG_ENABLE_TEST_MODE value means test mode is on. For
+     * callers that read the global without a GlobalConfig (the background
+     * auto-post run).
+     */
+    public static function isTestModeValue(mixed $value): bool
+    {
         return $value !== null && $value !== '' && $value !== '0' && $value !== false;
     }
 

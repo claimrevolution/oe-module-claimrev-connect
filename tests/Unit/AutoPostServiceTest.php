@@ -296,6 +296,36 @@ final class AutoPostServiceTest extends TestCase
         self::assertStringStartsWith('Skipped', $hold['binds'][4]);
     }
 
+    public function testTestModeIsPassedToBatchPostAsSkipMarkWorked(): void
+    {
+        foreach ([true, false] as $testMode) {
+            \ClaimRevStubState::reset();
+            $factory = new MockApiFactory([self::page([self::advice('a')], 1)]);
+            $flags = [];
+            $service = new AutoPostService(
+                $factory->api,
+                fn (array $a): array => self::OK_PREVIEW,
+                function (array $list, bool $skipMarkWorked) use (&$flags): array {
+                    $flags[] = $skipMarkWorked;
+                    return self::allPosted($list);
+                },
+                ['paid'],
+                5,
+                '2026-12-01',
+                $testMode
+            );
+            $service->process('2026-12-01');
+            self::assertSame([$testMode], $flags);
+        }
+    }
+
+    public function testTestModeSettingIsReadLikeThePostEndpoint(): void
+    {
+        foreach ([[null, false], ['', false], ['0', false], [false, false], ['1', true], [1, true], [true, true]] as [$value, $expected]) {
+            self::assertSame($expected, \OpenEMR\Modules\ClaimRevConnector\GlobalConfig::isTestModeValue($value), var_export($value, true));
+        }
+    }
+
     public function testExhaustedPostErrorsAreNotPostedAgain(): void
     {
         // exhaustedPostErrors() is the first query for the page.
