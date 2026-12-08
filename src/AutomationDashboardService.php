@@ -1,0 +1,126 @@
+<?php
+
+/**
+ * Numbers for the Auto-billing and ERA auto-post dashboard cards.
+ *
+ * @package   OpenEMR
+ * @link      https://www.open-emr.org
+ * @author    Brad Sharp <brad.sharp@claimrev.com>
+ * @copyright Copyright (c) 2026 Brad Sharp <brad.sharp@claimrev.com>
+ * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
+ */
+
+declare(strict_types=1);
+
+namespace OpenEMR\Modules\ClaimRevConnector;
+
+use OpenEMR\Common\Database\QueryUtils;
+use OpenEMR\Core\OEGlobalsBag;
+
+/** Numbers for the Auto-billing and ERA auto-post dashboard cards. */
+final class AutomationDashboardService
+{
+    /**
+     * @return array{enabled: bool, userSet: bool, autoSendOff: bool, states: array<string, int>,
+     *               sentByLevel: array{1: int, 2: int, 3: int}, notFlagged: int}
+     */
+    public static function autoBill(): array
+    {
+        $globals = OEGlobalsBag::getInstance();
+        $states = [];
+        foreach (QueryUtils::fetchRecords('SELECT state, COUNT(*) AS n FROM mod_claimrev_ready_to_bill GROUP BY state') as $row) {
+            $states[TypeCoerce::asString($row['state'] ?? '')] = TypeCoerce::asInt($row['n'] ?? 0);
+        }
+        $sent = QueryUtils::querySingleRow(
+            'SELECT COUNT(sent_level_1_at) AS l1, COUNT(sent_level_2_at) AS l2, COUNT(sent_level_3_at) AS l3 FROM mod_claimrev_ready_to_bill'
+        );
+        $days = max(1, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_BILL_UNFLAGGED_DAYS) ?? 3, 3));
+        // Billable-line definition matches BillingFingerprint::loadRows(): the
+        // code_types join, not a hard-coded exclusion list.
+        $notFlagged = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
+            "SELECT COUNT(DISTINCT b.pid, b.encounter) AS n FROM billing b "
+            . "INNER JOIN code_types ct ON ct.ct_key = b.code_type AND ct.ct_claim = 1 AND ct.ct_active = 1 "
+            . "JOIN form_encounter fe ON fe.pid = b.pid AND fe.encounter = b.encounter "
+            . "LEFT JOIN mod_claimrev_ready_to_bill r ON r.pid = b.pid AND r.encounter = b.encounter "
+            . "WHERE b.activity = 1 AND b.billed = 0 AND r.id IS NULL "
+            . "AND fe.date < DATE_SUB(NOW(), INTERVAL ? DAY)",
+            'n',
+            [$days]
+        ));
+        return [
+            'enabled' => TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_BILL)),
+            'userSet' => AutomationUser::resolve() !== null,
+            'autoSendOff' => !TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_AUTO_SEND_CLAIM_FILES)),
+            'states' => $states,
+            'sentByLevel' => [
+                1 => TypeCoerce::asInt($sent === false ? 0 : ($sent['l1'] ?? 0)),
+                2 => TypeCoerce::asInt($sent === false ? 0 : ($sent['l2'] ?? 0)),
+                3 => TypeCoerce::asInt($sent === false ? 0 : ($sent['l3'] ?? 0)),
+            ],
+            'notFlagged' => $notFlagged,
+        ];
+    }
+
+    /**
+     * @return array{enabled: bool, userSet: bool, postedToday: int, postedWeek: int, held: array<string, int>,
+     *               deniedHeld: int, cursor: string, workbenchUrl: string}
+     */
+    public static function autoPost(GlobalConfig $config): array
+    {
+        $globals = OEGlobalsBag::getInstance();
+        $user = AutomationUser::resolve();
+        $posted = ['today' => 0, 'week' => 0];
+        if ($user !== null) {
+            $row = QueryUtils::querySingleRow(
+                "SELECT COALESCE(SUM(created_time >= CURDATE()), 0) AS today, COUNT(*) AS week FROM ar_session "
+                . "WHERE reference LIKE 'ClaimRev-%' AND user_id = ? AND created_time >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)",
+                [$user['id']]
+            );
+            $posted = [
+                'today' => TypeCoerce::asInt($row === false ? 0 : ($row['today'] ?? 0)),
+                'week' => TypeCoerce::asInt($row === false ? 0 : ($row['week'] ?? 0)),
+            ];
+        }
+        $held = [];
+        foreach (QueryUtils::fetchRecords('SELECT reason, COUNT(*) AS n FROM mod_claimrev_era_exceptions GROUP BY reason') as $r) {
+            $held[TypeCoerce::asString($r['reason'] ?? '')] = TypeCoerce::asInt($r['n'] ?? 0);
+        }
+        $deniedHeld = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
+            "SELECT COUNT(*) AS n FROM mod_claimrev_era_exceptions WHERE era_classification IN ('Denied', 'PartiallyDenied')",
+            'n'
+        ));
+        return [
+            'enabled' => TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_POST)),
+            'userSet' => $user !== null,
+            'postedToday' => $posted['today'],
+            'postedWeek' => $posted['week'],
+            'held' => $held,
+            'deniedHeld' => $deniedHeld,
+            'cursor' => AutomationState::get(AutomationState::AUTO_POST_CURSOR) ?? '',
+            'workbenchUrl' => $config->getPortalUrl() . '/denialworkbench',
+        ];
+    }
+
+    /**
+     * Human label for a `mod_claimrev_era_exceptions.reason` code, for the
+     * dashboard's held-ERA breakdown. Falls back to the raw code for anything
+     * not in AutoPostClassifier's known set (keeps this list from going stale
+     * silently if a new reason is ever added there).
+     */
+    public static function reasonLabel(string $reason): string
+    {
+        return match ($reason) {
+            'unclassified' => xl('Not yet classified by ClaimRev'),
+            'reversal' => xl('Payment reversal'),
+            'pended' => xl('Pended by the payer'),
+            'unsupported_status' => xl('Unsupported claim status'),
+            'secondary_before_primary' => xl('Secondary received before primary'),
+            'tertiary_before_secondary' => xl('Tertiary received before secondary'),
+            'requires_approval' => xl('Requires approval'),
+            'unmatched' => xl('Could not match to a claim'),
+            'classification_not_auto' => xl('Classification not eligible for auto-post'),
+            'post_error' => xl('Posting error'),
+            default => $reason,
+        };
+    }
+}
