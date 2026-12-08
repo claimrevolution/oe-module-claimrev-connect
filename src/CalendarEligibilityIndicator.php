@@ -121,10 +121,15 @@ class CalendarEligibilityIndicator
 
     public function addCalendarStylesheet(StyleFilterEvent $event): void
     {
-        if ($event->getPageName() === 'pnuserapi.php' || $event->getPageName() === 'pnadmin.php') {
-            $styles = $event->getStyles();
-            $styles[] = $this->getAssetPath() . 'css/calendar-eligibility.css';
-            $event->setStyles($styles);
+        try {
+            if ($event->getPageName() === 'pnuserapi.php' || $event->getPageName() === 'pnadmin.php') {
+                $styles = $event->getStyles();
+                $styles[] = $this->getAssetPath() . 'css/calendar-eligibility.css';
+                $event->setStyles($styles);
+            }
+        } catch (\Throwable $e) {
+            // Runs inside core's Header::setupHeader(); never break the calendar.
+            error_log('oe-module-claimrev-connect: calendar stylesheet skipped: ' . $e->getMessage());
         }
     }
 
@@ -239,6 +244,7 @@ class CalendarEligibilityIndicator
 
     private function getAssetPath(): string
     {
-        return '/interface/modules/custom_modules/oe-module-claimrev-connect/public/assets/';
+        // Header::createElement() does not prefix the webroot, so include it here.
+        return ModuleWeb::baseUrl(ModuleWeb::webroot(), ModuleWeb::moduleDir()) . '/public/assets/';
     }
 }
