@@ -1,0 +1,328 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
+
+use GuzzleHttp\Psr7\Response;
+use OpenEMR\Modules\ClaimRevConnector\AutoPostService;
+use OpenEMR\Modules\ClaimRevConnector\Tests\Support\MockApiFactory;
+use PHPUnit\Framework\TestCase;
+
+final class AutoPostServiceTest extends TestCase
+{
+    /** @var list<list<string>> ids per batchPost call */
+    private array $posted = [];
+
+    protected function setUp(): void
+    {
+        \ClaimRevStubState::reset();
+    }
+
+    private static function advice(string $id, string $classification = 'Paid'): array
+    {
+        return ['paymentAdviceId' => $id, 'eraClassification' => $classification,
+            'paymentInfo' => ['claimStatusCode' => '1', 'patientControlNumber' => '1-5', 'isWorked' => false]];
+    }
+
+    /** @param list<array<string, mixed>> $results */
+    private static function page(array $results, int $total): Response
+    {
+        return new Response(200, ['Content-Type' => 'application/json'], json_encode(['results' => $results, 'totalRecords' => $total], JSON_THROW_ON_ERROR));
+    }
+
+    /** @param list<Response> $responses */
+    private function service(array $responses, int $maxPages = 5, string $today = '2026-12-07'): array
+    {
+        $factory = new MockApiFactory($responses);
+        $service = new AutoPostService(
+            $factory->api,
+            fn (array $advice): array => ['alreadyPosted' => false, 'requiresApproval' => false, 'approvalReason' => '', 'canPost' => true, 'errors' => []],
+            function (array $list): array {
+                $this->posted[] = array_map(fn ($a) => $a['paymentAdviceId'], $list);
+                return ['results' => array_map(fn ($a) => ['paymentAdviceId' => $a['paymentAdviceId'], 'success' => true, 'message' => 'Posted 1 service line(s)', 'skipped' => false], $list)];
+            },
+            ['paid'],
+            $maxPages,
+            $today
+        );
+        return [$service, $factory];
+    }
+
+    public function testReadsAWholeDayBeforePostingThenPostsPageByPage(): void
+    {
+        $page1 = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
+        [$service, $factory] = $this->service([
+            self::page($page1, 51),
+            self::page([self::advice('a51')], 51),
+            self::page([], 0), // recheck has nothing; this response is unused if forRecheck is empty
+        ], 5, '2026-12-01');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(2, $factory->requestCount());
+        self::assertCount(2, $this->posted);
+        self::assertCount(50, $this->posted[0]);
+        self::assertSame(['a51'], $this->posted[1]);
+        self::assertSame(51, $summary['posted']);
+        self::assertSame('2026-12-01', $summary['cursor']);
+        self::assertSame('2026-12-01', $factory->requestBody(0)['receivedDateStart']);
+        self::assertSame('2026-12-01', $factory->requestBody(0)['receivedDateEnd']);
+        self::assertFalse($factory->requestBody(0)['isWorked']);
+        self::assertSame(1, $factory->requestBody(1)['pagingSearch']['pageIndex']);
+    }
+
+    public function testCompletedPastDaysAdvanceTheCursorUpToToday(): void
+    {
+        [$service] = $this->service([
+            self::page([self::advice('d1')], 1),
+            self::page([], 0),
+            self::page([self::advice('d3')], 1),
+        ], 5, '2026-12-03');
+        $summary = $service->process('2026-12-01');
+        self::assertSame('2026-12-03', $summary['cursor']);
+        self::assertSame([['d1'], ['d3']], $this->posted);
+    }
+
+    public function testBudgetRunningOutMidDayKeepsTheCursor(): void
+    {
+        $full = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
+        [$service] = $this->service([self::page($full, 120)], 1, '2026-12-07');
+        $summary = $service->process('2026-12-01');
+        self::assertSame('2026-12-01', $summary['cursor']);
+    }
+
+    public function testHeldAdvicesAreRecordedNotPosted(): void
+    {
+        [$service] = $this->service([self::page([self::advice('ok'), self::advice('den', 'Denied')], 2)], 5, '2026-12-01');
+        $summary = $service->process('2026-12-01');
+        self::assertSame([['ok']], $this->posted);
+        self::assertSame(1, $summary['held']);
+        $holds = array_values(array_filter(\ClaimRevStubState::$queries, fn ($q) => str_contains($q['sql'], 'INSERT INTO mod_claimrev_era_exceptions')));
+        self::assertSame('den', $holds[0]['binds'][0]);
+        self::assertSame('classification_not_auto', $holds[0]['binds'][3]);
+        self::assertCount(1, $summary['newHolds']);
+    }
+
+    public function testPostFailureBecomesAPostError(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('bad')], 1)]);
+        $service = new AutoPostService(
+            $factory->api,
+            fn (array $a): array => ['alreadyPosted' => false, 'requiresApproval' => false, 'approvalReason' => '', 'canPost' => true, 'errors' => []],
+            fn (array $list): array => ['results' => [['paymentAdviceId' => 'bad', 'success' => false, 'message' => 'Cannot post: no lines', 'skipped' => false]]],
+            ['paid'],
+            5,
+            '2026-12-01'
+        );
+        $summary = $service->process('2026-12-01');
+        self::assertSame(1, $summary['errors']);
+        $err = array_values(array_filter(\ClaimRevStubState::$queries, fn ($q) => str_contains($q['sql'], 'attempts = attempts + 1')));
+        self::assertCount(1, $err);
+    }
+
+    public function testSuccessfulAndAlreadyPostedClearTheExceptionRow(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('p1'), self::advice('p2')], 2)]);
+        $service = new AutoPostService(
+            $factory->api,
+            fn (array $a): array => ['alreadyPosted' => false, 'requiresApproval' => false, 'approvalReason' => '', 'canPost' => true, 'errors' => []],
+            fn (array $list): array => ['results' => [
+                ['paymentAdviceId' => 'p1', 'success' => true, 'message' => 'Posted', 'skipped' => false],
+                ['paymentAdviceId' => 'p2', 'success' => false, 'message' => 'Already posted: duplicate detected', 'skipped' => true],
+            ]],
+            ['paid'],
+            5,
+            '2026-12-01'
+        );
+        $service->process('2026-12-01');
+        $clears = array_values(array_filter(\ClaimRevStubState::$queries, fn ($q) => str_starts_with($q['sql'], 'DELETE FROM mod_claimrev_era_exceptions')));
+        self::assertSame([['p1'], ['p2']], array_column($clears, 'binds'));
+    }
+
+    private const OK_PREVIEW = ['alreadyPosted' => false, 'requiresApproval' => false, 'approvalReason' => '', 'canPost' => true, 'errors' => []];
+
+    /** @return list<array<string, mixed>> */
+    private static function queriesLike(string $needle): array
+    {
+        return array_values(array_filter(\ClaimRevStubState::$queries, fn ($q) => str_contains($q['sql'], $needle)));
+    }
+
+    /** @param list<array<string, mixed>> $list */
+    private static function allPosted(array $list): array
+    {
+        return ['results' => array_map(fn ($a) => ['paymentAdviceId' => $a['paymentAdviceId'], 'success' => true, 'message' => 'Posted', 'skipped' => false], $list)];
+    }
+
+    public function testAPreviewThatThrowsIsHeldAsUnmatchedAndTheRunContinues(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('boom'), self::advice('ok')], 2)]);
+        $posted = [];
+        $service = new AutoPostService(
+            $factory->api,
+            function (array $a): array {
+                if ($a['paymentAdviceId'] === 'boom') {
+                    throw new \RuntimeException('DB went away');
+                }
+                return self::OK_PREVIEW;
+            },
+            function (array $list) use (&$posted): array {
+                $posted[] = array_column($list, 'paymentAdviceId');
+                return self::allPosted($list);
+            },
+            ['paid'],
+            5,
+            '2026-12-01'
+        );
+        $summary = $service->process('2026-12-01');
+        self::assertSame([['ok']], $posted);
+        self::assertSame([1, 1], [$summary['posted'], $summary['held']]);
+        $hold = self::queriesLike('INSERT INTO mod_claimrev_era_exceptions')[0];
+        self::assertSame(['boom', 'unmatched'], [$hold['binds'][0], $hold['binds'][3]]);
+        self::assertStringContainsString('DB went away', $hold['binds'][4]);
+    }
+
+    public function testAPreviewThatThrowsStillGetsTheEarlierChecks(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('u', 'Unknown')], 1)]);
+        $service = new AutoPostService($factory->api, fn (array $a): array => throw new \RuntimeException('x'), fn (array $l): array => self::allPosted($l), ['paid'], 5, '2026-12-01');
+        $service->process('2026-12-01');
+        self::assertSame('unclassified', self::queriesLike('INSERT INTO mod_claimrev_era_exceptions')[0]['binds'][3]);
+    }
+
+    public function testAnAdviceMissingFromTheBatchResultsIsAPostError(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('p1'), self::advice('lost')], 2)]);
+        $service = new AutoPostService(
+            $factory->api,
+            fn (array $a): array => self::OK_PREVIEW,
+            fn (array $list): array => ['results' => [['paymentAdviceId' => 'p1', 'success' => true, 'message' => 'Posted']]],
+            ['paid'],
+            5,
+            '2026-12-01'
+        );
+        $summary = $service->process('2026-12-01');
+        self::assertSame([1, 1], [$summary['posted'], $summary['errors']]);
+        $err = self::queriesLike('attempts = attempts + 1');
+        self::assertCount(1, $err);
+        self::assertSame('lost', $err[0]['binds'][0]);
+        self::assertCount(1, $summary['newHolds']);
+    }
+
+    public function testABatchPostThatThrowsRecordsAPostErrorForEachAdvice(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('a'), self::advice('b')], 2)]);
+        $service = new AutoPostService($factory->api, fn (array $a): array => self::OK_PREVIEW, fn (array $l): array => throw new \RuntimeException('lock wait timeout'), ['paid'], 5, '2026-12-01');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(2, $summary['errors']);
+        self::assertSame(['a', 'b'], array_map(fn ($q) => $q['binds'][0], self::queriesLike('attempts = attempts + 1')));
+    }
+
+    public function testExhaustedPostErrorsAreNotPostedAgain(): void
+    {
+        // exhaustedPostErrors() is the first query for the page.
+        \ClaimRevStubState::$queryResults = [[['payment_advice_id' => 'stuck']]];
+        [$service] = $this->service([self::page([self::advice('stuck'), self::advice('ok')], 2)], 5, '2026-12-01');
+        $summary = $service->process('2026-12-01');
+        self::assertSame([['ok']], $this->posted);
+        self::assertSame(1, $summary['held']);
+        self::assertSame([], self::queriesLike('INSERT INTO mod_claimrev_era_exceptions'));
+    }
+
+    public function testRecheckSkipsAnAdviceAlreadySortedThisRun(): void
+    {
+        // exhaustedPostErrors, exists, recordHold, then forRecheck.
+        \ClaimRevStubState::$queryResults = [[], null, true, [['payment_advice_id' => 'den']]];
+        [$service, $factory] = $this->service([self::page([self::advice('den', 'Denied')], 1)], 5, '2026-12-01');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(1, $factory->requestCount());
+        self::assertSame(1, $summary['held']);
+        self::assertCount(1, self::queriesLike('INSERT INTO mod_claimrev_era_exceptions'));
+    }
+
+    public function testRecheckPostsClearedAdvicesAndClearsGoneOnes(): void
+    {
+        $worked = self::advice('worked');
+        $worked['paymentInfo']['isWorked'] = true;
+        \ClaimRevStubState::$queryResults = [[['payment_advice_id' => 'old'], ['payment_advice_id' => 'gone'], ['payment_advice_id' => 'worked']]];
+        [$service, $factory] = $this->service([
+            self::page([], 0),
+            self::page([self::advice('old')], 1),
+            self::page([], 0),
+            self::page([$worked], 1),
+        ], 5, '2026-12-01');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(4, $factory->requestCount());
+        self::assertSame('old', $factory->requestBody(1)['paymentAdviceId']);
+        self::assertSame([['old']], $this->posted);
+        self::assertSame(1, $summary['posted']);
+        $clears = array_values(array_filter(\ClaimRevStubState::$queries, fn ($q) => str_starts_with($q['sql'], 'DELETE FROM mod_claimrev_era_exceptions')));
+        self::assertSame([['old'], ['gone'], ['worked']], array_column($clears, 'binds'));
+    }
+
+    public function testRecheckStopsAfterRepeatedFetchFailures(): void
+    {
+        \ClaimRevStubState::$queryResults = [[['payment_advice_id' => 'h1'], ['payment_advice_id' => 'h2'], ['payment_advice_id' => 'h3'], ['payment_advice_id' => 'h4']]];
+        [$service, $factory] = $this->service([self::page([], 0), new Response(500), new Response(500), new Response(500), new Response(500)], 5, '2026-12-01');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(4, $factory->requestCount());
+        self::assertSame('', $summary['fetchError']);
+    }
+
+    public function testAFetchErrorEndsTheRunKeepingTheFailingDay(): void
+    {
+        [$service, $factory] = $this->service([self::page([self::advice('d1')], 1), new Response(500)], 5, '2026-12-05');
+        $summary = $service->process('2026-12-01');
+        self::assertSame('2026-12-02', $summary['cursor']);
+        self::assertStringContainsString('500', $summary['fetchError']);
+        self::assertSame([['d1']], $this->posted);
+        self::assertSame(2, $factory->requestCount());
+        self::assertSame([], self::queriesLike('ORDER BY last_seen_at'), 'no recheck after a fetch error');
+    }
+
+    public function testACursorAfterTodayIsPulledBackToToday(): void
+    {
+        [$service, $factory] = $this->service([self::page([], 0)], 5, '2026-12-07');
+        $summary = $service->process('2027-01-15');
+        self::assertSame('2026-12-07', $summary['cursor']);
+        self::assertSame('2026-12-07', $factory->requestBody(0)['receivedDateStart']);
+    }
+
+    public function testABudgetOfZeroStillReadsOnePage(): void
+    {
+        [$service, $factory] = $this->service([self::page([self::advice('a')], 1)], 0, '2026-12-01');
+        $service->process('2026-12-01');
+        self::assertSame(1, $factory->requestCount());
+        self::assertSame([['a']], $this->posted);
+    }
+
+    public function testAPageOfAlreadyReadAdvicesStopsTheDayWithoutCompletingIt(): void
+    {
+        $full = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
+        [$service, $factory] = $this->service([self::page($full, 120), self::page($full, 120)], 5, '2026-12-07');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(2, $factory->requestCount());
+        self::assertSame('2026-12-01', $summary['cursor']);
+        self::assertCount(1, $this->posted);
+        self::assertSame(50, $summary['posted']);
+    }
+
+    public function testAFullPageWithoutATotalIsNotTakenAsTheWholeDay(): void
+    {
+        $full = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
+        [$service, $factory] = $this->service([
+            new Response(200, ['Content-Type' => 'application/json'], json_encode(['results' => $full], JSON_THROW_ON_ERROR)),
+            self::page([], 0),
+        ], 5, '2026-12-01');
+        $service->process('2026-12-01');
+        self::assertSame(2, $factory->requestCount());
+    }
+
+    public function testStartCursor(): void
+    {
+        $now = strtotime('2026-12-07 10:00:00');
+        self::assertSame('2026-11-07', AutoPostService::startCursor(null, 30, $now));
+        self::assertSame('2026-11-07', AutoPostService::startCursor('garbage', 30, $now));
+        self::assertSame('2026-11-07', AutoPostService::startCursor('2026-02-30', 30, $now));
+        self::assertSame('2026-12-01', AutoPostService::startCursor('2026-12-01', 30, $now));
+        self::assertSame('2026-12-07', AutoPostService::startCursor('2027-03-01', 30, $now));
+    }
+}

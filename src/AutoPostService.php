@@ -1,0 +1,414 @@
+<?php
+
+/**
+ * The ERA auto-post run: post unworked payment advices from ClaimRev.
+ *
+ * @package   OpenEMR
+ * @link      https://www.open-emr.org
+ * @author    Brad Sharp <brad.sharp@claimrev.com>
+ * @copyright Copyright (c) 2026 Brad Sharp <brad.sharp@claimrev.com>
+ * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
+ */
+
+declare(strict_types=1);
+
+namespace OpenEMR\Modules\ClaimRevConnector;
+
+use OpenEMR\BC\ServiceContainer;
+use OpenEMR\Core\OEGlobalsBag;
+
+/**
+ * The ERA auto-post run. Works one received-date day at a time: ClaimRev's
+ * SearchPaymentInfo sorts by payer name then received date (sortField is
+ * ignored) and filters by whole days, so a day is the stable unit to page
+ * through. A day is read in full (up to the page budget) before anything is
+ * posted, because posting removes advices from the unworked list and would
+ * shift the pages under a read-while-posting loop.
+ * See docs/superpowers/specs/2026-12-07-era-auto-post-design.md.
+ *
+ * @phpstan-type Summary array{cursor: string, posted: int, held: int, errors: int, newHolds: list<string>, fetchError: string}
+ */
+final class AutoPostService
+{
+    public const LOCK = 'openemr.claimrev_auto_post';
+    private const PAGE_SIZE = 50;
+    private const RECHECK_LIMIT = 50;
+    /** Consecutive recheck fetch failures after which the recheck stops for this run. */
+    private const RECHECK_MAX_FAILURES = 3;
+    /** Consecutive failed runs that send one "cannot reach ClaimRev" notice. */
+    private const FETCH_FAILURE_NOTICE_AT = 3;
+
+    /** @var callable(array<string, mixed>): array<string, mixed> */
+    private $preview;
+
+    /** @var callable(list<array<string, mixed>>): array<string, mixed> */
+    private $batchPost;
+
+    private readonly int $maxPages;
+
+    /** @var array<string, true> Advice ids already sorted in this run. */
+    private array $handled = [];
+
+    /**
+     * @param callable(array<string, mixed>): array<string, mixed> $preview PaymentAdvicePostingService::preview
+     * @param callable(list<array<string, mixed>>): array<string, mixed> $batchPost PaymentAdvicePostingService::batchPost
+     * @param list<string> $allowed AutoPostClassifier::parseList() result
+     * @param string $today Y-m-d; the cursor never moves past it
+     */
+    public function __construct(
+        private readonly ClaimRevApi $api,
+        callable $preview,
+        callable $batchPost,
+        private readonly array $allowed,
+        int $maxPages,
+        private readonly string $today,
+    ) {
+        $this->preview = $preview;
+        $this->batchPost = $batchPost;
+        // A budget of 0 would read nothing and leave the cursor stuck forever.
+        $this->maxPages = max(1, $maxPages);
+    }
+
+    public static function run(): void
+    {
+        $globals = OEGlobalsBag::getInstance();
+        $logger = ServiceContainer::getLogger();
+        if (!TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_POST))) {
+            return;
+        }
+        $interval = max(5, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_POST_INTERVAL) ?? 60, 60));
+        if (!AutomationState::isDue(AutomationState::AUTO_POST_LAST_RUN, $interval, time())) {
+            return;
+        }
+        $user = AutomationUser::resolve();
+        if ($user === null) {
+            $logger->warning('ClaimRev auto-post skipped: Automation User is not set or inactive');
+            return;
+        }
+        if (!NamedLock::acquire(self::LOCK)) {
+            return;
+        }
+        try {
+            // Another process may have finished a run between the check above
+            // and taking the lock.
+            if (!AutomationState::isDue(AutomationState::AUTO_POST_LAST_RUN, $interval, time())) {
+                return;
+            }
+            AutomationState::set(AutomationState::AUTO_POST_LAST_RUN, date('Y-m-d H:i:s'));
+            $lookback = max(1, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_POST_LOOKBACK_DAYS) ?? 30, 30));
+            $cursor = self::startCursor(AutomationState::get(AutomationState::AUTO_POST_CURSOR), $lookback, time());
+            $allowed = AutoPostClassifier::parseList($globals->getString(
+                GlobalConfig::CONFIG_AUTO_POST_CLASSIFICATIONS,
+                'Paid,PartiallyPaid,PatientResponsibility,Capitation'
+            ));
+            $maxPages = max(1, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_POST_MAX_PAGES) ?? 5, 5));
+
+            $summary = AutomationUser::runAs($user, function () use ($cursor, $allowed, $maxPages): array {
+                $service = new self(
+                    ClaimRevApi::makeFromGlobals(),
+                    PaymentAdvicePostingService::preview(...),
+                    static fn (array $list): array => PaymentAdvicePostingService::batchPost($list),
+                    $allowed,
+                    $maxPages,
+                    date('Y-m-d')
+                );
+                $summary = $service->process($cursor);
+                // Inside runAs so the message is authored by the automation user.
+                AutomationNotifier::send('ERAs held for review', $summary['newHolds']);
+                return $summary;
+            });
+            // Saved even after a fetch error: days fully read before it are done.
+            AutomationState::set(AutomationState::AUTO_POST_CURSOR, $summary['cursor']);
+            if ($summary['fetchError'] !== '') {
+                self::recordFetchFailure($user, $summary['fetchError']);
+            } else {
+                AutomationState::set(AutomationState::AUTO_POST_FETCH_FAILURES, '0');
+            }
+            if ($summary['posted'] + $summary['held'] + $summary['errors'] > 0) {
+                $logger->info('ClaimRev auto-post run', $summary);
+            }
+        } catch (ClaimRevException $e) {
+            // Authentication / configuration failures from makeFromGlobals().
+            self::recordFetchFailure($user, $e->getMessage(), $e);
+        } catch (\Throwable $e) {
+            $logger->error('ClaimRev auto-post run failed', ['exception' => $e]);
+        } finally {
+            NamedLock::release(self::LOCK);
+        }
+    }
+
+    /**
+     * Where this run starts: the stored cursor, clamped to today, or today
+     * minus the lookback when there is none (or it is not a valid date).
+     */
+    public static function startCursor(?string $stored, int $lookbackDays, int $now): string
+    {
+        $today = date('Y-m-d', $now);
+        if ($stored === null || !self::isDate($stored)) {
+            return date('Y-m-d', strtotime('-' . max(1, $lookbackDays) . ' days', $now) ?: $now);
+        }
+        return $stored > $today ? $today : $stored;
+    }
+
+    /**
+     * @param array{id: int, username: string, authorized: int, group: string} $user
+     */
+    private static function recordFetchFailure(array $user, string $message, ?\Throwable $e = null): void
+    {
+        $failures = TypeCoerce::asInt(AutomationState::get(AutomationState::AUTO_POST_FETCH_FAILURES) ?? 0) + 1;
+        AutomationState::set(AutomationState::AUTO_POST_FETCH_FAILURES, (string) $failures);
+        ServiceContainer::getLogger()->error(
+            'ClaimRev auto-post could not reach ClaimRev',
+            ['error' => $message, 'exception' => $e, 'consecutiveFailures' => $failures]
+        );
+        if ($failures === self::FETCH_FAILURE_NOTICE_AT) {
+            AutomationUser::runAs($user, static function () use ($message): void {
+                AutomationNotifier::send(
+                    'ERA auto-post cannot reach ClaimRev',
+                    [self::FETCH_FAILURE_NOTICE_AT . ' runs in a row failed: ' . $message]
+                );
+            });
+        }
+    }
+
+    private static function isDate(string $value): bool
+    {
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $value);
+        return $parsed !== false && $parsed->format('Y-m-d') === $value;
+    }
+
+    /**
+     * @return Summary
+     */
+    public function process(string $cursor): array
+    {
+        $this->handled = [];
+        // A cursor after today (clock moved back, bad stored value) would read
+        // only future days and never come back to today.
+        $day = (!self::isDate($cursor) || $cursor > $this->today) ? $this->today : $cursor;
+        $summary = ['cursor' => $day, 'posted' => 0, 'held' => 0, 'errors' => 0, 'newHolds' => [], 'fetchError' => ''];
+        $budget = $this->maxPages;
+        while ($budget > 0) {
+            try {
+                [$advices, $complete, $used] = $this->readDay($day, $budget);
+            } catch (ClaimRevException $e) {
+                // Nothing of this day was posted; the next run re-reads it.
+                $summary['fetchError'] = $e->getMessage();
+                break;
+            }
+            $budget -= $used;
+            foreach (array_chunk($advices, self::PAGE_SIZE) as $page) {
+                $this->workPage($page, $summary);
+            }
+            if (!$complete || $day >= $this->today) {
+                break;
+            }
+            $day = date('Y-m-d', (strtotime($day . ' +1 day') ?: time()));
+        }
+        $summary['cursor'] = $day;
+        if ($summary['fetchError'] === '') {
+            $this->recheckHeld($summary);
+        }
+        return $summary;
+    }
+
+    /**
+     * @return array{0: list<array<string, mixed>>, 1: bool, 2: int} advices, whole day read, pages used
+     */
+    private function readDay(string $day, int $budget): array
+    {
+        /** @var array<string, array<string, mixed>> $all */
+        $all = [];
+        $page = 0;
+        while ($page < $budget) {
+            $model = new PaymentAdviceSearchModel();
+            $model->isWorked = false;
+            $model->receivedDateStart = $day;
+            $model->receivedDateEnd = $day;
+            $model->pagingSearch->pageIndex = $page;
+            $model->pagingSearch->pageSize = self::PAGE_SIZE;
+            $raw = $this->api->searchPaymentInfo($model);
+            $results = [];
+            foreach (is_array($raw['results'] ?? null) ? $raw['results'] : [] as $entry) {
+                if (is_array($entry)) {
+                    /** @var array<string, mixed> $entry */
+                    $results[] = $entry;
+                }
+            }
+            $total = TypeCoerce::asInt($raw['totalRecords'] ?? 0);
+            $page++;
+            $new = 0;
+            foreach ($results as $entry) {
+                $id = TypeCoerce::asString($entry['paymentAdviceId'] ?? '');
+                if ($id !== '' && !isset($all[$id])) {
+                    $all[$id] = $entry;
+                    $new++;
+                }
+            }
+            if (count($results) < self::PAGE_SIZE || ($total > 0 && count($all) >= $total)) {
+                return [array_values($all), true, $page];
+            }
+            if ($new === 0) {
+                // A full page of advices already read: the pages shifted or
+                // paging isn't honored. Stop without calling the day complete;
+                // the next run re-reads it after this run's posts drop out.
+                return [array_values($all), false, $page];
+            }
+        }
+        return [array_values($all), false, $page];
+    }
+
+    /**
+     * @param list<array<string, mixed>> $page
+     * @param Summary $summary
+     */
+    private function workPage(array $page, array &$summary): void
+    {
+        /** @var array<string, array<string, mixed>> $byId */
+        $byId = [];
+        foreach ($page as $advice) {
+            $id = TypeCoerce::asString($advice['paymentAdviceId'] ?? '');
+            if ($id === '' || isset($this->handled[$id])) {
+                continue;
+            }
+            $this->handled[$id] = true;
+            $byId[$id] = $advice;
+        }
+        if ($byId === []) {
+            return;
+        }
+        // Post errors out of retries stay held until a person acts on them.
+        foreach (EraExceptionRepository::exhaustedPostErrors(array_keys($byId)) as $id) {
+            if (isset($byId[$id])) {
+                unset($byId[$id]);
+                $summary['held']++;
+            }
+        }
+
+        $toPost = [];
+        foreach ($byId as $id => $advice) {
+            try {
+                $preview = ($this->preview)($advice);
+            } catch (\Throwable $e) {
+                // One advice that can't be checked must not end the run. The
+                // classifier still applies its own checks (unclassified,
+                // reversal, pended) first; otherwise it is held as unmatched.
+                $preview = ['canPost' => false, 'errors' => ['Could not check this ERA against OpenEMR: ' . $e->getMessage()]];
+            }
+            $decision = AutoPostClassifier::decide($advice, $preview, $this->allowed);
+            if ($decision['action'] === AutoPostClassifier::POST) {
+                $toPost[] = $advice;
+                continue;
+            }
+            $this->hold($advice, $id, $decision['reason'], $decision['detail'], $summary);
+        }
+        if ($toPost === []) {
+            return;
+        }
+
+        try {
+            $result = ($this->batchPost)($toPost);
+        } catch (\Throwable $e) {
+            foreach ($toPost as $advice) {
+                $this->postError($advice, 'Batch post failed: ' . $e->getMessage(), $summary);
+            }
+            return;
+        }
+        $reported = [];
+        foreach (is_array($result['results'] ?? null) ? $result['results'] : [] as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $id = TypeCoerce::asString($row['paymentAdviceId'] ?? '');
+            if ($id === '') {
+                continue;
+            }
+            $reported[$id] = true;
+            $message = TypeCoerce::asString($row['message'] ?? '');
+            if (TypeCoerce::asBool($row['success'] ?? false)) {
+                EraExceptionRepository::clear($id);
+                $summary['posted']++;
+            } elseif (str_starts_with($message, 'Already posted')) {
+                EraExceptionRepository::clear($id);
+            } elseif (isset($byId[$id])) {
+                $this->postError($byId[$id], $message !== '' ? $message : 'Post failed with no message', $summary);
+            }
+        }
+        foreach ($toPost as $advice) {
+            $id = TypeCoerce::asString($advice['paymentAdviceId'] ?? '');
+            if (!isset($reported[$id])) {
+                $this->postError($advice, 'Batch post returned no result for this ERA', $summary);
+            }
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $advice
+     * @param Summary $summary
+     */
+    private function hold(array $advice, string $id, string $reason, string $detail, array &$summary): void
+    {
+        $isNew = !EraExceptionRepository::exists($id);
+        EraExceptionRepository::recordHold($advice, $reason, $detail);
+        $summary['held']++;
+        if ($isNew) {
+            $summary['newHolds'][] = "ERA $id: " . $reason . ($detail !== '' ? ' (' . $detail . ')' : '');
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $advice
+     * @param Summary $summary
+     */
+    private function postError(array $advice, string $message, array &$summary): void
+    {
+        $id = TypeCoerce::asString($advice['paymentAdviceId'] ?? '');
+        $isNew = !EraExceptionRepository::exists($id);
+        EraExceptionRepository::recordPostError($advice, $message);
+        $summary['errors']++;
+        if ($isNew) {
+            $summary['newHolds'][] = "ERA $id: post_error ($message)";
+        }
+    }
+
+    /**
+     * Held advices sit behind the cursor; re-fetch and re-sort them by id so
+     * ones that have cleared (primary posted, list changed, now classified) post.
+     * Advices already sorted earlier in this run are skipped.
+     *
+     * @param Summary $summary
+     */
+    private function recheckHeld(array &$summary): void
+    {
+        $page = new PaymentAdvicePage($this->api);
+        $failures = 0;
+        foreach (EraExceptionRepository::forRecheck(self::RECHECK_LIMIT) as $id) {
+            if ($id === '' || isset($this->handled[$id])) {
+                continue;
+            }
+            try {
+                $advice = $page->fetchPaymentAdviceById($id);
+            } catch (ClaimRevException $e) {
+                // Leave the row for the next run. Several in a row means
+                // ClaimRev is down; stop instead of making 50 failing calls.
+                ServiceContainer::getLogger()->warning(
+                    'ClaimRev auto-post could not re-check a held ERA',
+                    ['paymentAdviceId' => $id, 'error' => $e->getMessage()]
+                );
+                if (++$failures >= self::RECHECK_MAX_FAILURES) {
+                    return;
+                }
+                continue;
+            }
+            $failures = 0;
+            $info = $advice !== null && is_array($advice['paymentInfo'] ?? null) ? $advice['paymentInfo'] : [];
+            if ($advice === null || TypeCoerce::asBool($info['isWorked'] ?? false)) {
+                // Gone, or worked elsewhere (posted by hand, dismissed in ClaimRev).
+                EraExceptionRepository::clear($id);
+                $this->handled[$id] = true;
+                continue;
+            }
+            $this->workPage([$advice], $summary);
+        }
+    }
+}
