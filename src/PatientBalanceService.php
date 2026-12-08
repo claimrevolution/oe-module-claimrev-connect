@@ -311,7 +311,7 @@ class PatientBalanceService
             return 0;
         }
 
-        $user = $_SESSION['authUser'] ?? 'system';
+        $user = TypeCoerce::asString(ModuleSession::get('authUser') ?? 'system', 'system');
         $sql = "INSERT INTO mod_claimrev_patient_statements " .
             "(pid, encounter, statement_date, statement_method, amount_due, status, claimrev_statement_id, notes, created_by, created_date) " .
             "VALUES (?, ?, CURDATE(), ?, ?, 'generated', ?, ?, ?, NOW())";

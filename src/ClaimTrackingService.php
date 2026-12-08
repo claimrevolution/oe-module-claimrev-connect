@@ -186,7 +186,7 @@ class ClaimTrackingService
         ?string $createdBy = null
     ): int {
         if ($createdBy === null) {
-            $createdBy = TypeCoerce::asString($_SESSION['authUser'] ?? 'system', 'system');
+            $createdBy = TypeCoerce::asString(ModuleSession::get('authUser') ?? 'system', 'system');
         }
 
         QueryUtils::sqlStatementThrowException(

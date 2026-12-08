@@ -76,4 +76,40 @@ final class ModuleSessionFactoryTest extends TestCase
         self::assertSame($real, $factory->getActiveSession());
         self::assertNull($factory->getActiveStorage());
     }
+
+    /** An active 8.x session holding authUser, with $_SESSION left empty. */
+    private static function activeSessionAs(string $user): void
+    {
+        self::declareDoubles();
+        $storage = new \Symfony\Component\HttpFoundation\Session\Storage\MockArraySessionStorage();
+        $session = new \Symfony\Component\HttpFoundation\Session\Session($storage);
+        $session->set('authUser', $user);
+        \OpenEMR\Common\Session\SessionWrapperFactory::getInstance()->setActiveSession($session, $storage);
+        $_SESSION = [];
+        \ClaimRevStubState::reset();
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testClaimEventsAreAttributedToTheSessionUser(): void
+    {
+        self::activeSessionAs('biller1');
+        \OpenEMR\Modules\ClaimRevConnector\ClaimTrackingService::logEvent(1, 5, 1, 'posted', 'era');
+        $insert = \ClaimRevStubState::$queries[0];
+        self::assertStringContainsString('INSERT INTO mod_claimrev_claim_events', $insert['sql']);
+        self::assertSame('biller1', $insert['binds'][9]);
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testPatientStatementsAreAttributedToTheSessionUser(): void
+    {
+        self::activeSessionAs('biller1');
+        // statementsTableExists() finds the table.
+        \ClaimRevStubState::$queryResults = [1];
+        \OpenEMR\Modules\ClaimRevConnector\PatientBalanceService::logStatement(1, 5, 'mail', 10.0);
+        $insert = \ClaimRevStubState::$queries[1];
+        self::assertStringContainsString('INSERT INTO mod_claimrev_patient_statements', $insert['sql']);
+        self::assertSame('biller1', $insert['binds'][6]);
+    }
 }
