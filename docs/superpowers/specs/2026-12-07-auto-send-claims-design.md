@@ -29,7 +29,7 @@ Providers want claims to leave OpenEMR without anyone doing anything after the v
 | How claims are built | **Core's `BillingProcessor`** with the same X12 task Billing Manager uses. The module writes no 837 code. |
 | Secondaries | **In scope.** Queued after the primary ERA posts, with crossover detection. |
 | Visibility | **An Auto-billing card on the module dashboard.** |
-| Rejections | **Display only.** When the claim status sync (2026-10-20 spec) marks a sent claim denied, the flag row moves to `rejected` with the reason. Nothing is re-sent automatically: a person fixes the claim and re-flags it. Only a transient payer or system error could safely be retried unchanged (see "Later"). |
+| Rejections | **Display only.** When the claim status sync (2026-10-20 spec) marks a sent claim denied, the flag row moves to `rejected` with the reason. Nothing is re-sent automatically: a person uses **Re-Open** in Billing Manager, fixes the claim and re-flags it. Core's denied status (`claims.status` 7) leaves `billing.billed = 1`, so re-flagging *without* Re-Open is skipped as *Claim is marked denied — re-open it in Billing Manager, then mark ready again*. Only a transient payer or system error could safely be retried unchanged (see "Later"). |
 | Claim types | **837P only.** Core's 837I path needs UB04 data the fee sheet never captures (type of bill, revenue codes, admission and discharge fields), and its generator pulls in UI-side code (`interface/billing/ub04_dispose.php`). An encounter that would bill on a UB04 is skipped with the reason *institutional (837I), bill manually*. No customer bills institutional through the module today. |
 | Default | **Off.** Each practice opts in. |
 | One file per generate call | **Each call to core starts in a later second than the previous call ended.** Core names batch files `Y-m-d-His-batch.txt` and appends to them, and every call queues an `x12_remote_tracker` row for its filename. Two calls in one second (the batch and a one-claim retry) would merge into one file that is uploaded twice. |
@@ -115,8 +115,10 @@ v2.1.5 and v2.1.7).
 
 ## The background service
 
-New background service `ClaimRev_Auto_Bill`, registered by `ClaimRevModuleSetup` next to X12_SFTP.
-It is a thin wrapper around a new `AutoBillService`.
+New background service `ClaimRev_Auto_Bill` (5-minute tick, `start_claimrev_auto_bill` in
+`src/ClaimRev_Auto_Bill_Service.php`), registered by `table.sql` (`#IfNotRow`) and by
+`ClaimRevModuleSetup::createBackGroundServices()` with the same values, and switched on/off with the module
+by `ModuleManagerListener`. It is a thin wrapper around a new `AutoBillService`.
 
 **Settings** (module globals):
 
@@ -129,17 +131,24 @@ It is a thin wrapper around a new `AutoBillService`.
   which defines it. If it's empty or inactive, the service doesn't run.
 
 Auto-bill generates files. `oe_claimrev_config_auto_send_claim_files` still controls whether they are
-uploaded. The settings page warns when auto-bill is on and auto-send is off.
+uploaded. The dashboard's Auto-billing card warns (*Auto Send Claim Files is off — generated claims wait in
+the queue*) when auto-bill is on and auto-send is off.
 
 **Each run:**
 
-1. Take the named DB lock `claimrev_auto_bill` (`GET_LOCK`, timeout 0). If another run holds it, exit.
+1. Take the named DB lock `openemr.claimrev_auto_bill` (`GET_LOCK`, timeout 0). If another run holds it,
+   exit. **Reap interrupted rows** straight away: holding the lock proves no run is live (MySQL frees
+   `GET_LOCK` when a dead process's connection closes), so any row still `generating` was left by a run
+   that died mid-generation. `ReadyToBillRepository::reapGenerating()` sets those rows to `error`,
+   `attempts = 3`, reason *Claim generation was interrupted — check Billing Manager; if the claim was not
+   sent, mark the encounter ready again*. This runs before the due re-check and the configuration check,
+   so stuck rows are released even while the settings are broken.
    Re-check that the run is due once the lock is held (another process may have just finished one).
-   Then check the configuration before touching any row: the ClaimRev X12 partner must exist and core's
+   Then check the configuration before touching any other row: the ClaimRev X12 partner must exist and core's
    *Automatically SFTP Claims To X12 Partner* (`auto_sftp_claims_to_x12_partner`) must be on (without it
    core writes the file but never queues it for upload). If either is wrong, log a warning, send at most
-   one notice a day (`mod_claimrev_automation_state` key `auto_bill_config_notice`), and stop. No row
-   changes, so nothing has to be re-flagged once the setting is fixed.
+   one notice a day (`mod_claimrev_automation_state` key `auto_bill_config_notice`), and stop. No other
+   row changes, so nothing has to be re-flagged once the setting is fixed.
 2. Select rows with `state IN ('waiting','error')` and `attempts < 3`, plus encounters that core has
    queued for a higher payer level (see Secondaries).
 3. **Check each encounter** before generating. On failure, set `skipped` or `held_changed` with a
@@ -151,7 +160,8 @@ uploaded. The settings page warns when auto-bill is on and auto-send is off.
      `payer_type` when its status is 1 and the type is 1 to 3; any other `payer_type` (core writes -1 or 0
      when it re-queues without a payer) is not a queue at any level and counts as primary. At or below the
      highest sent level, someone used **Re-Open** in Billing Manager, which writes a status 1 version at the
-     same payer type. That row is skipped as *Re-opened in Billing Manager, bill manually* instead of billing
+     same payer type (or someone added charges after the claim went out). That row is skipped as *New or
+     re-opened charges after the claim was sent — bill manually* instead of billing
      the same payer twice. Marking the encounter Ready again (state `waiting`) is an explicit request to
      send, so the rule applies to `sent` rows only. A Re-Open at a payer level *above* the highest sent
      (e.g. selecting secondary after only primary was sent) is not caught by this skip — it is the normal
@@ -167,8 +177,10 @@ uploaded. The settings page warns when auto-bill is on and auto-send is off.
    - the claim is professional (837P), otherwise skipped as *institutional (837I), bill manually*.
      Institutional means any `claims` version for the encounter has a saved UB04 form (`submitted_claim`)
      or any active billing line has `target = 'ub04'`.
-4. Mark the batch `generating` (reason *Claim generation in progress, or interrupted — check Billing Manager if this persists*), read
-   the database clock (`SELECT NOW()`), then pass the encounters to `BillingProcessor` as a single batch,
+4. Read the database clock (`SELECT NOW()`), mark the batch `generating` (reason *Claim generation in
+   progress, or interrupted — check Billing Manager if this persists*; only rows still `waiting`, `error`
+   or `sent`, so a Clear that raced in wins), re-select which batch rows are now `generating` and drop the
+   rest, then pass the encounters to `BillingProcessor` as a single batch,
    which produces one 837 per run. Core marks the billing rows billed, updates `last_level_billed`, writes
    claims history and queues the file in `x12_remote_tracker`. Core's billing log is written
    (`onLogComplete`) and its messages (`bill_info`) are kept for error reasons.
@@ -182,7 +194,8 @@ uploaded. The settings page warns when auto-bill is on and auto-send is off.
 6. The existing X12_SFTP uploader sends the file. No change is needed there.
 
 Billing Manager keeps working. An encounter someone bills by hand fails the "not already billed at
-this level" check and is skipped with the reason *billed manually*.
+this level" check and is skipped with the reason *billed manually* — unless the latest claims version is
+denied (status 7), when the reason is the Re-Open hint above.
 
 ## Secondaries
 
@@ -230,12 +243,14 @@ through, crossover advices never reach this hook from batch posting. See
 | An encounter still has unbilled lines after generation (core threw, or skipped it and said why in `bill_info`) | Retry the failed encounters one at a time in the same run, each verified against its own clock reading. Successful ones become `sent`. Failed ones become `error` with the exception message, or else the last few lines core reported, and `attempts + 1`. At 3 attempts the row stays `error` and is not retried until it is re-flagged. A batch of one is not retried. |
 | An encounter is marked billed but no file was written for it (nothing stamped since the run started, the file is not on disk, or no `x12_remote_tracker` row) | `error` with *Marked billed but the claim file could not be confirmed — review in Billing Manager*, `attempts` set to 3. **Never retried**: generating again would bill it twice. |
 | `BillingProcessor` throws but every encounter verifies | All `sent`. The exception is still logged. |
-| Core calls `die()`, or the process is killed, mid-generation | The batch stays `generating` with *Claim generation in progress, or interrupted — check Billing Manager if this persists*. The run never picks `generating` rows up again; someone checks Billing Manager and re-flags. |
+| Core calls `die()`, or the process is killed, mid-generation | The batch stays `generating` with *Claim generation in progress, or interrupted — check Billing Manager if this persists* until the next run takes the lock and reaps it to `error` (`attempts` = 3, *Claim generation was interrupted — check Billing Manager; if the claim was not sent, mark the encounter ready again*). Never retried automatically: core may already have billed it. Someone checks Billing Manager and, if it was not sent, re-flags (mark accepts `error` rows). |
 | Upload fails | Unchanged. The existing `x12_remote_tracker` retry and `x12_retry.php` handle it. |
-| Any unexpected `Throwable` in the service | Logged, the run ends, and the lock is released. Rows keep their current state. |
+| Any unexpected `Throwable` in the service (including the checks before the lock) | Logged, the run ends, and the lock is released if this run took it. Rows keep their current state. |
 
 **Notification:** a run that ends with new `error` or `held_changed` rows sends a single summary
-through `ClaimRev_Notification_Service`. It does not send one notice per claim.
+through `AutomationNotifier`: a patient-less message (`addPnote`, pid 0, title *ClaimRev*,
+`background_user` `claimrev-automation`) to each user in the notification-recipient setting (default
+`admin`), authored by the Automation User, capped at 50 lines. It does not send one notice per claim.
 
 ## Dashboard: Auto-billing card
 
@@ -245,12 +260,12 @@ Counts that link to lists, all read from `mod_claimrev_ready_to_bill`, except *N
 |---|---|
 | Waiting | Flagged. Goes out on the next run. |
 | Changed since Ready | Fingerprint mismatch. Needs re-flagging. |
-| Skipped | Shown with the reason: payer not routed to ClaimRev, no insurance, billed manually, re-opened in Billing Manager, missing NPI, institutional. |
+| Skipped | Shown with the reason: payer not routed to ClaimRev, no insurance, billed manually, claim marked denied (re-open first), new or re-opened charges after sending, missing NPI, institutional. |
 | Error | Generation failed. Shows the message and attempt count. |
-| Interrupted | Left in `generating` by a run that died mid-generation. Check Billing Manager, then re-flag. |
+| Interrupted | Left in `generating` by a run that died mid-generation; the next run reaps it to *Error* with the interrupted reason. Check Billing Manager, then re-flag if it was not sent. |
 | Sent (primary / secondary / tertiary) | Shows the date and file name. |
 | Forwarded | Crossover. The primary payer handles the secondary. |
-| Rejected | ClaimRev or the payer rejected it (from the claim status sync). Shows the reason. Fix it and re-flag. |
+| Rejected | ClaimRev or the payer rejected it (from the claim status sync). Shows the reason. Re-Open it in Billing Manager, fix it, then re-flag. |
 | Not flagged | Encounters with active billing lines, no flag row, not billed, and older than `oe_claimrev_auto_bill_unflagged_days`. |
 
 The card shows only when `oe_claimrev_enable_auto_bill` is on.
@@ -274,6 +289,18 @@ The card shows only when `oe_claimrev_enable_auto_bill` is on.
 6. Force a generation failure on one encounter in a batch. Confirm the others still send.
 
 **Version check:** the fee-sheet button on every supported OE version.
+
+## Known limits
+
+- **Minimum OpenEMR 7.0.2.** Earlier versions are not supported.
+- **Browser-triggered runs on 7.x / 8.0.0.x record billing under the logged-in user.** On those versions
+  core's `SessionUtil` re-reads the stored session mid-billing, so the Automation User identity only
+  survives in a CLI (cron) run, where the module persists it into the throwaway session. In a browser
+  request it is deliberately not persisted (that would write it into the user's login). 8.1+ is
+  unaffected.
+- **`AccessDeniedHelper` is absent before 8.0.0.3.** On older versions a user who fails a module page's
+  ACL check gets a fatal error instead of core's access-denied page: still denied (fails closed), just
+  not pretty. Pre-existing, not specific to this feature.
 
 ## Still open
 

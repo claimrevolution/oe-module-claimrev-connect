@@ -75,12 +75,14 @@ dashboard cards show *Automation user not set*. The run is not attributed to a f
 
 ## The background service
 
-New background service `ClaimRev_Auto_Post`, registered by `ClaimRevModuleSetup`. It's a thin wrapper
-around a new `AutoPostService`.
+New background service `ClaimRev_Auto_Post` (5-minute tick, `start_claimrev_auto_post` in
+`src/ClaimRev_Auto_Post_Service.php`), registered by `table.sql` (`#IfNotRow`) and by
+`ClaimRevModuleSetup::createBackGroundServices()` with the same values, and switched on/off with the module
+by `ModuleManagerListener`. It's a thin wrapper around a new `AutoPostService`.
 
 **Each run:**
 
-1. Take the named DB lock `claimrev_auto_post` (`GET_LOCK`, timeout 0). If another run holds it, exit.
+1. Take the named DB lock `openemr.claimrev_auto_post` (`GET_LOCK`, timeout 0). If another run holds it, exit.
 2. **Read one received-date day at a time.** The cursor is a date (`Y-m-d`). Call `searchPaymentInfo`
    with `isWorked = false`, `receivedDateStart = receivedDateEnd = cursor day`, 50 per page. ClaimRev
    ignores `sortField` and always sorts by payer name, then received date. It also filters by whole
@@ -181,10 +183,12 @@ can be posted.
 | `post()` returns a failure that isn't "Already posted" | Exception row `post_error` with the message, `attempts + 1`. Retried on later runs. At 3 attempts it stays held until someone acts on it. |
 | "Already posted" | Not an error. Clear any exception row. |
 | Marking the advice worked on ClaimRev fails | Unchanged. It's already best-effort, and the next fetch's `isAlreadyPosted()` check skips the advice. |
-| Any unexpected `Throwable` | Logged, the run ends, and the lock is released. New holds recorded before it are still sent in the summary. |
+| Any unexpected `Throwable` (including the checks before the lock) | Logged, the run ends, and the lock is released if this run took it. New holds recorded before it are still sent in the summary. |
 
 **Notification:** a run that creates new exception rows sends one summary through
-`ClaimRev_Notification_Service`, capped at 50 lines plus "…and N more". Post errors out of retries are
+`AutomationNotifier` (a patient-less `addPnote` message, title *ClaimRev*, `background_user`
+`claimrev-automation`, to each user in the notification-recipient setting, authored by the Automation
+User), capped at 50 lines plus "…and N more". Post errors out of retries are
 not added to the run's `held` total each time their day is re-read.
 
 ## Dashboard: ERA auto-post card
