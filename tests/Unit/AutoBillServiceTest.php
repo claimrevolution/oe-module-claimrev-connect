@@ -31,6 +31,8 @@ final class AutoBillServiceTest extends TestCase
     /** @var list<string> the "since" each verification was asked about */
     private array $verifiedSince = [];
     private int $clock = 0;
+    /** @var list<int> encounters a Clear raced away between selectDue and markGenerating */
+    private array $raced = [];
 
     protected function setUp(): void
     {
@@ -62,7 +64,11 @@ final class AutoBillServiceTest extends TestCase
                 return $this->files["$pid-$enc"] ?? ['outcome' => AutoBillFacts::NOT_BILLED, 'file' => ''];
             },
             fn (): string => 'now-' . ++$this->clock,
-            4
+            4,
+            fn (array $claims): array => array_values(array_filter(
+                $claims,
+                fn (array $c): bool => !in_array($c['encounter'], $this->raced, true)
+            ))
         );
     }
 
@@ -396,5 +402,29 @@ final class AutoBillServiceTest extends TestCase
         self::assertStringContainsString('RELEASE_LOCK', self::sqlLog()[array_key_last(self::sqlLog())]);
         $errors = array_values(array_filter(\ClaimRevStubState::$logs, fn ($l) => $l['level'] === 'error'));
         self::assertCount(1, $errors);
+    }
+
+    public function testClaimsRacedAwayBeforeMarkGeneratingAreNotGenerated(): void
+    {
+        $this->raced = [6];
+        $summary = $this->service()->process([self::row(5), self::row(6), self::row(7)]);
+        self::assertCount(1, $this->generated);
+        self::assertSame([5, 7], array_column($this->generated[0], 'encounter'));
+        self::assertSame(2, $summary['sent']);
+        self::assertSame(0, $summary['errors']);
+        foreach (self::updates() as $u) {
+            if ($u['binds'][0] === ReadyToBillState::GENERATING) {
+                continue;
+            }
+            self::assertNotSame(6, $u['binds'][array_key_last($u['binds'])], 'no outcome is written for the raced row');
+        }
+    }
+
+    public function testNothingIsGeneratedWhenEveryClaimRacedAway(): void
+    {
+        $this->raced = [5];
+        $summary = $this->service()->process([self::row(5)]);
+        self::assertSame([], $this->generated);
+        self::assertSame(0, $summary['sent'] + $summary['errors']);
     }
 }

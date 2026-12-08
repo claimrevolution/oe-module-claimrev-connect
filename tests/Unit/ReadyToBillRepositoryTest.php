@@ -192,6 +192,34 @@ final class ReadyToBillRepositoryTest extends TestCase
         self::assertSame([ReadyToBillState::GENERATING, ReadyToBillState::GENERATING_REASON, 3, 9, 4, 10], $q['binds']);
     }
 
+    public function testMarkGeneratingOnlyClaimsRowsAnotherRequestHasNotChanged(): void
+    {
+        // A Clear (DELETE) or a state change can land between selectDue()
+        // and here; only rows still in a state the run selected are claimed.
+        ReadyToBillRepository::markGenerating([['pid' => 3, 'encounter' => 9]]);
+        self::assertStringEndsWith("AND state IN ('waiting', 'error', 'sent')", $this->lastQuery()['sql']);
+    }
+
+    public function testFilterGeneratingKeepsOnlyTheClaimsNowGenerating(): void
+    {
+        \ClaimRevStubState::$queryResults = [[['pid' => '4', 'encounter' => '10']]];
+        $kept = ReadyToBillRepository::filterGenerating([
+            ['pid' => 3, 'encounter' => 9, 'level' => 1],
+            ['pid' => 4, 'encounter' => 10, 'level' => 2],
+        ]);
+        self::assertSame([['pid' => 4, 'encounter' => 10, 'level' => 2]], $kept);
+        $q = $this->lastQuery();
+        self::assertStringStartsWith('SELECT pid, encounter FROM mod_claimrev_ready_to_bill', $q['sql']);
+        self::assertStringContainsString('WHERE state = ? AND (pid, encounter) IN ((?, ?), (?, ?))', $q['sql']);
+        self::assertSame([ReadyToBillState::GENERATING, 3, 9, 4, 10], $q['binds']);
+    }
+
+    public function testFilterGeneratingWithNoClaimsRunsNoQuery(): void
+    {
+        self::assertSame([], ReadyToBillRepository::filterGenerating([]));
+        self::assertSame([], \ClaimRevStubState::$queries);
+    }
+
     public function testMarkGeneratingWithNoClaimsRunsNoQuery(): void
     {
         ReadyToBillRepository::markGenerating([]);

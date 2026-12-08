@@ -100,6 +100,10 @@ final class ReadyToBillRepository
      * malformed claims). selectDue() never picks these rows up; the next
      * run's reapGenerating() turns a left-behind one into an error.
      *
+     * Only rows still in a state selectDue() returns are claimed: a Clear
+     * (or anything else) that landed since then wins. Follow with
+     * filterGenerating() to drop the claims this did not take.
+     *
      * @param list<array{pid: int, encounter: int}> $claims
      */
     public static function markGenerating(array $claims): void
@@ -114,9 +118,49 @@ final class ReadyToBillRepository
         }
         QueryUtils::sqlStatementThrowException(
             'UPDATE mod_claimrev_ready_to_bill SET state = ?, state_reason = ?, updated_at = NOW() '
-            . 'WHERE (pid, encounter) IN (' . implode(', ', array_fill(0, count($claims), '(?, ?)')) . ')',
+            . 'WHERE (pid, encounter) IN (' . self::pairPlaceholders(count($claims)) . ') '
+            . "AND state IN ('waiting', 'error', 'sent')",
             $binds
         );
+    }
+
+    /**
+     * The claims whose rows are generating now, i.e. the ones markGenerating()
+     * actually took, in their original order.
+     *
+     * @template T of array{pid: int, encounter: int}
+     * @param list<T> $claims
+     * @return list<T>
+     */
+    public static function filterGenerating(array $claims): array
+    {
+        if ($claims === []) {
+            return [];
+        }
+        $binds = [ReadyToBillState::GENERATING];
+        foreach ($claims as $claim) {
+            $binds[] = $claim['pid'];
+            $binds[] = $claim['encounter'];
+        }
+        $taken = [];
+        foreach (
+            QueryUtils::fetchRecords(
+                'SELECT pid, encounter FROM mod_claimrev_ready_to_bill '
+                . 'WHERE state = ? AND (pid, encounter) IN (' . self::pairPlaceholders(count($claims)) . ')',
+                $binds
+            ) as $row
+        ) {
+            $taken[TypeCoerce::asInt($row['pid'] ?? 0) . '-' . TypeCoerce::asInt($row['encounter'] ?? 0)] = true;
+        }
+        return array_values(array_filter(
+            $claims,
+            static fn (array $c): bool => isset($taken[$c['pid'] . '-' . $c['encounter']])
+        ));
+    }
+
+    private static function pairPlaceholders(int $count): string
+    {
+        return implode(', ', array_fill(0, $count, '(?, ?)'));
     }
 
     /**

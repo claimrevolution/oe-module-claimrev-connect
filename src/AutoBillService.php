@@ -39,10 +39,14 @@ final class AutoBillService
     /** @var callable(): string */
     private $dbNow;
 
+    /** @var callable(list<array{pid: int, encounter: int, partnerId: int, payerId: int, level: int}>): list<array{pid: int, encounter: int, partnerId: int, payerId: int, level: int}> */
+    private $filterGenerating;
+
     /**
      * @param callable(int, int, int): array<string, mixed> $loadFacts AutoBillFacts::load
      * @param callable(int, int, string): array{outcome: string, file: string} $generatedFile AutoBillFacts::generatedFile
      * @param callable(): string $dbNow AutoBillFacts::dbNow (database clock, compared with billing.process_date)
+     * @param ?callable $filterGenerating ReadyToBillRepository::filterGenerating (the default)
      */
     public function __construct(
         private readonly ClaimGenerator $generator,
@@ -50,10 +54,12 @@ final class AutoBillService
         callable $generatedFile,
         callable $dbNow,
         private readonly int $claimRevPartnerId,
+        ?callable $filterGenerating = null,
     ) {
         $this->loadFacts = $loadFacts;
         $this->generatedFile = $generatedFile;
         $this->dbNow = $dbNow;
+        $this->filterGenerating = $filterGenerating ?? ReadyToBillRepository::filterGenerating(...);
     }
 
     public static function run(): void
@@ -210,12 +216,18 @@ final class AutoBillService
         // Read before markGenerating() so a DB error here can't strand the
         // batch marked generating with no attempt ever made on it.
         $since = ($this->dbNow)();
-        // Visible (and never picked up again) if core die()s or the process is
-        // killed mid-generation; every outcome below overwrites it.
+        // Visible if core die()s or the process is killed mid-generation (the
+        // next run reaps it to an error); every outcome below overwrites it.
         ReadyToBillRepository::markGenerating(array_map(
             static fn (array $c): array => ['pid' => $c['pid'], 'encounter' => $c['encounter']],
             $batch
         ));
+        // markGenerating() leaves alone a row someone cleared (or otherwise
+        // changed) since selectDue(); generate only the ones it took.
+        $batch = ($this->filterGenerating)($batch);
+        if ($batch === []) {
+            return $summary;
+        }
         [$batchRun, $batchMessages] = $this->attempt($batch, $since);
         $failed = [];
         foreach ($batch as $claim) {
