@@ -126,7 +126,9 @@ docker exec <oe> php /tmp/spike-billing.php 1 5 2 3
 ```
 Expected: `OK: 837 generated` and no fatal error. If it fails on the session (`getActiveSession`, `SessionUtil`), record the exact error: Task 9's `CoreClaimGenerator` must then start a session before calling core, and that becomes the first step of Task 9.
 
-- [ ] **Step 4: Spike — does `SearchPaymentInfo` page with `pageIndex`?**
+- [x] **Step 4: Spike — does `SearchPaymentInfo` page with `pageIndex`?**
+
+> **Answered (2026-12-07, from the ClaimRev server source):** yes. The server derives `Skip = PageIndex * PageSize`, so `pageIndex` pages; no `skip` property is needed. Caveat found at the same time: it sorts only by `{PayerName, ReceivedDate}`, so advices from one 835 tie and pages can overlap or omit rows. Task 18 therefore treats a day as complete only when the unique advices read reach `totalRecords` (see the spec's "Advance the cursor" and "Server-side follow-ups").
 
 On the module's Payment Advice page, search a date range with more than 50 results, open the browser dev tools Network tab, and compare the results of page 1 and page 2 (the page's own pager sends `pageIndex`). Expected: different advices on each page. If page 2 repeats page 1, ClaimRev expects `skip` instead; record it, and in Task 18 set `$model->pagingSearch` so the request carries `skip = pageIndex * 50` (add a `public int $skip = 0;` property to `PagingSearchModel`).
 
@@ -3964,10 +3966,19 @@ try {
     } elseif ($action === 'dismiss_era') {
         $id = ModuleInput::postString('paymentAdviceId');
         $api = ClaimRevApi::makeFromGlobals();
-        $advice = (new PaymentAdvicePage($api))->fetchPaymentAdviceById($id);
-        if ($advice !== null && PaymentAdvicePostingService::shouldNotifyClaimRevWorked($advice)) {
+        // 2000-01-01: without a start date ClaimRev searches only ~90 days back.
+        $advice = (new PaymentAdvicePage($api))->fetchPaymentAdviceById($id, '2000-01-01');
+        if ($advice === null) {
+            // Can't mark it worked, so clearing the row would only bring it back
+            // (or hide it with ClaimRev still unworked). Leave it held.
+            echo json_encode(['success' => false, 'message' => 'Payment advice not found in ClaimRev']);
+            exit;
+        }
+        if (PaymentAdvicePostingService::shouldNotifyClaimRevWorked($advice)) {
+            // Throws on failure: the catch below answers 500 and the row stays.
             (new PaymentAdvicePostingService($api))->notifyClaimRevWorked($advice);
         }
+        // Only after the worked toggle succeeded (or it was already worked).
         EraExceptionRepository::clear($id);
     } else {
         http_response_code(400);
@@ -4203,6 +4214,7 @@ Run every step on the local OpenEMR with the module from this branch installed a
 - [ ] **Step 4e: Re-mark a sent encounter** — on an encounter showing *Sent*, click **Ready to bill**. Expected: a confirm ("already sent … send again?"); Cancel does nothing, OK marks it Ready.
 - [ ] **Step 5: Skips** — an encounter with a self-pay/no-insurance patient and one whose payer routes to another partner. Expected: dashboard Skipped shows both with the right reasons; nothing sent.
 - [ ] **Step 6: ERA auto-post** — in Test Mode / TEST01, produce: a paid primary ERA, a denied ERA, a reversal, an ERA with an unknown PCN. Expected after a run: paid posted (ar_session under claimrev-auto, advice marked worked), denied held as `classification_not_auto`, reversal held, unknown held `unmatched`; dashboard counts match. Add `Denied` to the classifications setting → next run posts the denial (via recheck) and clears its row.
+- [ ] **Step 6a: More than 50 ERAs from one 835** — in TEST01, produce one 835 with more than 50 claims (e.g. 60) for patients that all match, received on one day before yesterday, with that day as the cursor. Expected after runs: all 60 posted (none left unworked in ClaimRev for that day), the cursor moves past the day only once every advice was read (unique count reached `totalRecords`), and no advice posted twice. All advices from one 835 tie on the server's sort, so this is the case where pages can overlap.
 - [ ] **Step 7: Secondary** — patient with primary + secondary: post the primary ERA (auto). Expected: a new claims version at payer type 2; next auto-bill run sends the secondary 837 with COB loops; panel "Sent (secondary)".
 - [ ] **Step 8: Crossover** — post an ERA with CLP02 19 for a patient with a secondary. Expected: claim status 6 (forwarded), panel "Forwarded", no secondary 837 generated.
 - [ ] **Step 9: Batch failure isolation** — mark three encounters Ready and break one (e.g., blank the rendering provider's NPI *after* marking so the check passes but… if the NPI check catches it, instead remove the patient's subscriber DOB so core's 837 generation errors). Expected: two sent, one Error with a message, attempts = 1.

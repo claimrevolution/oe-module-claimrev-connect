@@ -90,29 +90,49 @@ around a new `AutoPostService`.
    pages and skip advices.
 3. **Work the pages one at a time.** For each page, sort each advice into post or hold (below), post,
    write the exception rows, then move to the next page.
-4. **Advance the cursor.** If the whole day was read and the day is before today, move the cursor to
-   the next day and continue while page budget remains. Today is never passed, so it's re-read every
-   run. If the budget ran out mid-day, the cursor stays and the next run re-reads that day; posted
-   advices are gone from the unworked list, so it makes progress. With no cursor yet, start at today
-   minus `oe_claimrev_auto_post_lookback_days`. The cursor is stored in `mod_claimrev_automation_state`.
+4. **Advance the cursor.** A day is read in full only when the number of *unique* advices read reaches
+   the response's `totalRecords`. With no total, a page shorter than 50 ends the day. All advices from
+   one 835 tie on ClaimRev's sort, and Mongo's sort with `$skip` doesn't keep ties in a stable order,
+   so pages can overlap or skip rows; a short last page with fewer unique advices than the total is
+   therefore *not* complete. If the whole day was read and the day is **before yesterday**, move the
+   cursor to the next day; keep reading days, through today, while page budget remains. The cursor
+   never passes yesterday, so today and yesterday are re-read every run: ClaimRev filters by UTC day
+   and ends a day at 23:59:59, so an advice received late in the local day can land on a day already
+   read. If the day was not read in full (budget ran out, a short page under the total, a page of only
+   repeats), the cursor stays and the next run re-reads that day; posted advices are gone from the
+   unworked list, so it makes progress. With no cursor yet, start at today minus
+   `oe_claimrev_auto_post_lookback_days`. The cursor is stored in `mod_claimrev_automation_state`.
 5. **Re-check held advices by id.** Take up to 50 exception rows, oldest `last_seen_at` first, re-fetch
-   each with `PaymentAdvicePage::fetchPaymentAdviceById`, and sort it again. Held advices sit behind the
-   cursor, so they never block new ones. This catches advices that have cleared since they were held:
-   the primary posted, so a secondary is no longer out of order; the practice added a classification to
-   the list; or ClaimRev finished classifying an advice.
+   each with `PaymentAdvicePage::fetchPaymentAdviceById` (with `receivedDateStart = 2000-01-01`:
+   without a start date ClaimRev searches only from about 90 days back, the first of that month), and
+   sort it again. Held advices sit behind the cursor, so they never block new ones. This catches
+   advices that have cleared since they were held: the primary posted, so a secondary is no longer out
+   of order; the practice added a classification to the list; or ClaimRev finished classifying an
+   advice. Only an advice that comes back `isWorked` has its row cleared. One ClaimRev doesn't return
+   is left held (logged once per run) and its `last_seen_at` is touched so it doesn't hold a recheck
+   slot ahead of every other row.
 
 **Sorting each advice into post or hold.** These checks run in order, and the first one that matches
    decides:
-   1. The classification is empty or `Unknown` → hold, `unclassified`.
-   2. CLP02 is 22 → hold, `reversal`. CLP02 is 5 → hold, `pended`.
-   3. `preview()` reports `requiresApproval`, for an out-of-order level → hold, with the approval reason.
-   4. `preview()` reports it can't post: no matching encounter or claim → hold, `unmatched`, with the
+   1. `preview()` reports `alreadyPosted` → **clear**: delete any exception row and don't send it to
+      `batchPost()`. OpenEMR already has it, so nothing that would hold it matters.
+   2. The classification is empty or `Unknown` → hold, `unclassified`.
+   3. CLP02 is 22 → hold, `reversal`. CLP02 is 5 → hold, `pended`.
+   4. CLP02 is not one `batchPost()` posts (`isBatchPostable()`: 1–4, 19–21) → hold,
+      `unsupported_status`, detail `CLP02 <code>` (or `CLP02 (none)`).
+   5. `preview()` reports `requiresApproval`, for an out-of-order level → hold, with the approval reason.
+   6. `preview()` reports it can't post: no matching encounter or claim → hold, `unmatched`, with the
       preview error.
-   5. The classification is not in `oe_claimrev_auto_post_classifications` → hold,
+   7. The classification is not in `oe_claimrev_auto_post_classifications` → hold,
       `classification_not_auto` (for example `Denied`).
-   6. Otherwise → post.
+   8. Otherwise → post.
 The post group goes to `batchPost()`. Each held advice gets one exception row, written or updated (see
-below). When an advice posts, its exception row is cleared.
+below). When an advice posts, its exception row is cleared. A `batchPost()` result whose message starts
+with `Skipped` is recorded as an `unsupported_status` hold, not a `post_error`.
+
+**Test Mode.** When the module's Test Mode (`oe_claimrev_enable_test_mode`) is on, the run passes
+`skipMarkWorked = true` to `batchPost()`, exactly as the manual post endpoint does: advices post in
+OpenEMR but stay unworked in ClaimRev.
 
 `batchPost()` stays the only posting path, so manual batch post and auto-post can't drift apart. The
 Part 1 secondary hook lives inside `post()` and fires from either path.
@@ -137,16 +157,18 @@ New table `mod_claimrev_era_exceptions`:
 |---|---|
 | `payment_advice_id` | Unique key |
 | `pid`, `encounter` | When they can be matched |
-| `reason` | `unclassified`, `reversal`, `pended`, `secondary_before_primary`, `tertiary_before_secondary`, `unmatched`, `classification_not_auto`, `post_error` |
+| `reason` | `unclassified`, `reversal`, `pended`, `unsupported_status`, `secondary_before_primary`, `tertiary_before_secondary`, `unmatched`, `classification_not_auto`, `post_error` |
 | `detail` | Preview or error message |
 | `era_classification`, `claim_status_code`, `amount` | Shown on the dashboard |
 | `attempts` | For `post_error` only |
 | `first_seen_at`, `last_seen_at` | |
 
 A held advice is not marked worked, so every fetch returns it again. The row is updated, never
-duplicated. The row is deleted when the advice posts (by auto-post or by hand), or when someone
-dismisses it from Payment Advice. Dismissing marks the advice worked on ClaimRev, so it stops coming
-back.
+duplicated. The row is deleted when the advice posts (by auto-post or by hand: `post()` clears it after
+a success or an "Already posted" result, ignoring a missing table before the upgrade), when the run
+finds it already posted, or when someone dismisses it from Payment Advice. Dismissing marks the advice
+worked on ClaimRev, so it stops coming back. The manual post endpoint also re-fetches by id with
+`receivedDateStart = 2000-01-01`, so advices older than ClaimRev's ~90-day default can be posted.
 
 ## Errors
 
@@ -157,10 +179,11 @@ back.
 | `post()` returns a failure that isn't "Already posted" | Exception row `post_error` with the message, `attempts + 1`. Retried on later runs. At 3 attempts it stays held until someone acts on it. |
 | "Already posted" | Not an error. Clear any exception row. |
 | Marking the advice worked on ClaimRev fails | Unchanged. It's already best-effort, and the next fetch's `isAlreadyPosted()` check skips the advice. |
-| Any unexpected `Throwable` | Logged, the run ends, and the lock is released. |
+| Any unexpected `Throwable` | Logged, the run ends, and the lock is released. New holds recorded before it are still sent in the summary. |
 
 **Notification:** a run that creates new exception rows sends one summary through
-`ClaimRev_Notification_Service`.
+`ClaimRev_Notification_Service`, capped at 50 lines plus "…and N more". Post errors out of retries are
+not added to the run's `held` total each time their day is re-read.
 
 ## Dashboard: ERA auto-post card
 
@@ -192,5 +215,17 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 ## Still open
 
 - **One day with more held advices than the page budget.** If more than `max_pages × 50` advices
-  received on one day are all held, a run re-reads only held advices for that day and never advances.
-  This is unlikely. The dashboard shows the cursor date so it's visible if it happens.
+  received on one past day are all held, the cursor stops on that day and auto-post posts nothing
+  newer until someone works those holds or raises `oe_claimrev_auto_post_max_pages`. This is unlikely.
+  The dashboard shows the cursor date so it's visible if it happens.
+
+## Server-side follow-ups (ClaimRev API)
+
+Found while reviewing auto-post against ClaimProcessingSystem. The module works around both; fixing
+them server-side makes paging exact.
+
+- **Stable sort.** `SearchClaimPaymentsInfos` sorts only by `{PayerName, ReceivedDate}`. Every advice
+  from one 835 ties, and Mongo's top-k sort with `$skip` doesn't guarantee a stable order for ties, so
+  pages can overlap or omit rows. Add `_id` as a final sort key.
+- **End of day.** `EndOfDay` is 23:59:59, which drops anything in the last second of the day. It should
+  be `Date.AddDays(1).AddTicks(-1)`.
