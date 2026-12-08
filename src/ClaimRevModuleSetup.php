@@ -117,7 +117,8 @@ class ClaimRevModuleSetup
         QueryUtils::sqlStatementThrowException(
             "UPDATE globals SET gl_value = '1' "
             . "WHERE gl_name = 'auto_sftp_claims_to_x12_partner' "
-            . "AND (gl_value IS NULL OR gl_value = '')"
+            . "AND (gl_value IS NULL OR gl_value = '')",
+            []
         );
         // Activate X12_SFTP on module enable. Earlier code tried to gate this
         // on `last_run IS NULL` to avoid re-flipping a service an admin had
@@ -129,7 +130,8 @@ class ClaimRevModuleSetup
         // checking a different column) once we agree on the right one.
         QueryUtils::sqlStatementThrowException(
             "UPDATE background_services SET active = 1, execute_interval = 1 "
-            . "WHERE name = 'X12_SFTP' AND active = 0"
+            . "WHERE name = 'X12_SFTP' AND active = 0",
+            []
         );
     }
 
@@ -173,7 +175,8 @@ class ClaimRevModuleSetup
     public static function resetStuckServices(): void
     {
         QueryUtils::sqlStatementThrowException(
-            "UPDATE background_services SET running = 0 WHERE running = 1 AND next_run < (NOW() - INTERVAL 10 MINUTE) AND name LIKE '%ClaimRev%' AND name != 'ClaimRev_Watchdog'"
+            "UPDATE background_services SET running = 0 WHERE running = 1 AND next_run < (NOW() - INTERVAL 10 MINUTE) AND name LIKE '%ClaimRev%' AND name != 'ClaimRev_Watchdog'",
+            []
         );
     }
 

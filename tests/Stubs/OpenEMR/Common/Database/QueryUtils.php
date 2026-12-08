@@ -11,6 +11,10 @@ namespace OpenEMR\Common\Database;
  * returns the next value from ClaimRevStubState::$queryResults, falling back
  * to an empty default when the queue is dry. Tests seed the queue in call
  * order; a test that does not care about a read can leave the queue empty.
+ *
+ * Signatures follow the strictest supported core (v7_0_2): querySingleRow()
+ * and sqlStatementThrowException() have no default for their binds there, so
+ * a module call that omits them fails here too instead of in production.
  */
 class QueryUtils
 {
@@ -28,7 +32,7 @@ class QueryUtils
      * @param array<int|string, mixed> $binds
      * @return array<string, mixed>|false
      */
-    public static function querySingleRow(string $sql, array $binds = []): array|false
+    public static function querySingleRow(string $sql, array $binds): array|false
     {
         self::record($sql, $binds);
         /** @var array<string, mixed>|false */
@@ -66,7 +70,7 @@ class QueryUtils
     }
 
     /** @param array<int|string, mixed> $binds */
-    public static function sqlStatementThrowException(string $sql, array $binds = []): mixed
+    public static function sqlStatementThrowException(string $sql, array $binds): mixed
     {
         self::record($sql, $binds);
         $next = \ClaimRevStubState::nextQueryResult(true);

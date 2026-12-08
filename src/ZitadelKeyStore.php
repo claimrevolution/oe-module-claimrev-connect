@@ -82,7 +82,8 @@ final class ZitadelKeyStore
         try {
             $row = QueryUtils::querySingleRow(
                 "SELECT zitadel_key_id, zitadel_user_id, zitadel_key_expires, updated_at FROM `" . self::TABLE . "` "
-                . "WHERE id = 1 AND zitadel_key IS NOT NULL AND zitadel_key <> ''"
+                . "WHERE id = 1 AND zitadel_key IS NOT NULL AND zitadel_key <> ''",
+                []
             );
         } catch (\Throwable) {
             return null;
@@ -152,7 +153,8 @@ final class ZitadelKeyStore
     {
         QueryUtils::sqlStatementThrowException(
             "UPDATE `" . self::TABLE . "` SET zitadel_key = NULL, zitadel_key_id = '', zitadel_user_id = '', "
-            . "zitadel_key_expires = '', access_token = NULL, access_token_expires_at = NULL, updated_at = NOW() WHERE id = 1"
+            . "zitadel_key_expires = '', access_token = NULL, access_token_expires_at = NULL, updated_at = NOW() WHERE id = 1",
+            []
         );
         self::$hasKeyMemo = false;
     }
@@ -163,7 +165,8 @@ final class ZitadelKeyStore
         try {
             $row = QueryUtils::querySingleRow(
                 "SELECT access_token FROM `" . self::TABLE . "` WHERE id = 1 AND access_token IS NOT NULL "
-                . "AND access_token_expires_at > DATE_ADD(NOW(), INTERVAL " . self::TOKEN_REFRESH_MARGIN_SECONDS . " SECOND)"
+                . "AND access_token_expires_at > DATE_ADD(NOW(), INTERVAL " . self::TOKEN_REFRESH_MARGIN_SECONDS . " SECOND)",
+                []
             );
             if (!is_array($row) || !is_string($row['access_token'] ?? null) || $row['access_token'] === '') {
                 return null;

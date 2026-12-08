@@ -33,7 +33,8 @@ final class AutomationDashboardService
         }
         $sent = QueryUtils::querySingleRow(
             "SELECT COUNT(sent_level_1_at) AS l1, COUNT(sent_level_2_at) AS l2, COUNT(sent_level_3_at) AS l3 "
-            . "FROM mod_claimrev_ready_to_bill WHERE state = 'sent'"
+            . "FROM mod_claimrev_ready_to_bill WHERE state = 'sent'",
+            []
         );
         $days = max(1, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_BILL_UNFLAGGED_DAYS) ?? 3, 3));
         // Driven from form_encounter (one row per pid/encounter) rather than
