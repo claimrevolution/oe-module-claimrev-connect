@@ -22,6 +22,8 @@ final class AutoPostClassifier
 {
     public const POST = 'post';
     public const HOLD = 'hold';
+    /** OpenEMR already has this advice: nothing to post, clear any exception row. */
+    public const CLEAR = 'clear';
 
     /** @return list<string> lower-cased, trimmed, unique, non-empty */
     public static function parseList(string $raw): array
@@ -48,6 +50,11 @@ final class AutoPostClassifier
         $paymentInfo = is_array($advice['paymentInfo'] ?? null) ? $advice['paymentInfo'] : [];
         $csc = trim(TypeCoerce::asString($paymentInfo['claimStatusCode'] ?? ''));
 
+        if (TypeCoerce::asBool($preview['alreadyPosted'] ?? false)) {
+            // Posted already (by hand, or an earlier run that could not mark it
+            // worked); whatever would have held it no longer matters.
+            return ['action' => self::CLEAR, 'reason' => '', 'detail' => ''];
+        }
         if ($classification === '' || strcasecmp($classification, 'Unknown') === 0) {
             return self::hold('unclassified', 'ClaimRev has not classified this ERA yet');
         }
@@ -57,9 +64,10 @@ final class AutoPostClassifier
         if ($csc === '5') {
             return self::hold('pended', 'Pended by the payer');
         }
-        if (TypeCoerce::asBool($preview['alreadyPosted'] ?? false)) {
-            // batchPost reports "Already posted", which clears any exception row.
-            return ['action' => self::POST, 'reason' => '', 'detail' => ''];
+        if (!PaymentAdvicePostingService::isBatchPostable($csc)) {
+            // batchPost would skip it; hold it for a person instead of
+            // retrying it as a post error.
+            return self::hold('unsupported_status', 'CLP02 ' . ($csc !== '' ? $csc : '(none)'));
         }
         if (TypeCoerce::asBool($preview['requiresApproval'] ?? false)) {
             $reason = TypeCoerce::asString($preview['approvalReason'] ?? '');

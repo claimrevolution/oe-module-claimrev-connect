@@ -79,10 +79,32 @@ final class AutoPostClassifierTest extends TestCase
         self::assertSame(AutoPostClassifier::POST, AutoPostClassifier::decide(self::advice('Denied'), self::preview(), ['denied'])['action']);
     }
 
-    public function testAlreadyPostedGoesToBatchPostSoTheExceptionClears(): void
+    public function testAlreadyPostedClearsBeforeAnyOtherCheck(): void
     {
         $d = AutoPostClassifier::decide(self::advice(), self::preview(['alreadyPosted' => true, 'canPost' => false]), self::ALLOWED);
-        self::assertSame(AutoPostClassifier::POST, $d['action']);
+        self::assertSame(AutoPostClassifier::CLEAR, $d['action']);
+        // Even an advice that would otherwise be held (unclassified, reversal,
+        // pended) is done once OpenEMR already has it.
+        foreach ([self::advice('Unknown'), self::advice('Paid', ['claimStatusCode' => '22']), self::advice('Paid', ['claimStatusCode' => '5'])] as $advice) {
+            self::assertSame(AutoPostClassifier::CLEAR, AutoPostClassifier::decide($advice, self::preview(['alreadyPosted' => true]), self::ALLOWED)['action']);
+        }
+    }
+
+    public function testStatusesBatchPostCannotHandleAreHeld(): void
+    {
+        $d = AutoPostClassifier::decide(self::advice('Paid', ['claimStatusCode' => '23']), self::preview(), self::ALLOWED);
+        self::assertSame([AutoPostClassifier::HOLD, 'unsupported_status', 'CLP02 23'], [$d['action'], $d['reason'], $d['detail']]);
+        $d = AutoPostClassifier::decide(self::advice('Paid', ['claimStatusCode' => '']), self::preview(), self::ALLOWED);
+        self::assertSame(['unsupported_status', 'CLP02 (none)'], [$d['reason'], $d['detail']]);
+        foreach (['1', '2', '3', '4', '19', '20', '21'] as $csc) {
+            self::assertSame(AutoPostClassifier::POST, AutoPostClassifier::decide(self::advice('Paid', ['claimStatusCode' => $csc]), self::preview(), self::ALLOWED)['action'], $csc);
+        }
+    }
+
+    public function testUnsupportedStatusComesBeforeThePreviewChecks(): void
+    {
+        $d = AutoPostClassifier::decide(self::advice('Paid', ['claimStatusCode' => '23']), self::preview(['canPost' => false, 'errors' => ['x']]), self::ALLOWED);
+        self::assertSame('unsupported_status', $d['reason']);
     }
 
     public function testChecksRunInOrder(): void

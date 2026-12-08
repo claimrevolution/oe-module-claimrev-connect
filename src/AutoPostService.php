@@ -329,6 +329,10 @@ final class AutoPostService
                 $toPost[] = $advice;
                 continue;
             }
+            if ($decision['action'] === AutoPostClassifier::CLEAR) {
+                EraExceptionRepository::clear($id);
+                continue;
+            }
             $this->hold($advice, $id, $decision['reason'], $decision['detail'], $summary);
         }
         if ($toPost === []) {
@@ -359,6 +363,9 @@ final class AutoPostService
                 $summary['posted']++;
             } elseif (str_starts_with($message, 'Already posted')) {
                 EraExceptionRepository::clear($id);
+            } elseif (str_starts_with($message, 'Skipped') && isset($byId[$id])) {
+                // A status batchPost does not handle; retrying won't change it.
+                $this->hold($byId[$id], $id, 'unsupported_status', $message, $summary);
             } elseif (isset($byId[$id])) {
                 $this->postError($byId[$id], $message !== '' ? $message : 'Post failed with no message', $summary);
             }

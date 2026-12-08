@@ -255,6 +255,47 @@ final class AutoPostServiceTest extends TestCase
         self::assertSame(['a', 'b'], array_map(fn ($q) => $q['binds'][0], self::queriesLike('attempts = attempts + 1')));
     }
 
+    public function testAnAlreadyPostedAdviceClearsItsRowWithoutGoingToBatchPost(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('done'), self::advice('ok')], 2)]);
+        $posted = [];
+        $service = new AutoPostService(
+            $factory->api,
+            fn (array $a): array => $a['paymentAdviceId'] === 'done' ? ['alreadyPosted' => true, 'canPost' => false, 'errors' => ['dup']] + self::OK_PREVIEW : self::OK_PREVIEW,
+            function (array $list) use (&$posted): array {
+                $posted[] = array_column($list, 'paymentAdviceId');
+                return self::allPosted($list);
+            },
+            ['paid'],
+            5,
+            '2026-12-01'
+        );
+        $summary = $service->process('2026-12-01');
+        self::assertSame([['ok']], $posted);
+        self::assertSame([1, 0, 0], [$summary['posted'], $summary['held'], $summary['errors']]);
+        $clears = array_column(self::queriesLike('DELETE FROM mod_claimrev_era_exceptions'), 'binds');
+        self::assertSame([['done'], ['ok']], $clears);
+    }
+
+    public function testABatchPostSkipIsHeldAsUnsupportedStatusNotAPostError(): void
+    {
+        $factory = new MockApiFactory([self::page([self::advice('odd')], 1)]);
+        $service = new AutoPostService(
+            $factory->api,
+            fn (array $a): array => self::OK_PREVIEW,
+            fn (array $list): array => ['results' => [['paymentAdviceId' => 'odd', 'success' => false, 'message' => 'Skipped: claim status 23 is not a processed claim', 'skipped' => true]]],
+            ['paid'],
+            5,
+            '2026-12-01'
+        );
+        $summary = $service->process('2026-12-01');
+        self::assertSame([0, 1], [$summary['errors'], $summary['held']]);
+        self::assertSame([], self::queriesLike('attempts = attempts + 1'));
+        $hold = self::queriesLike('INSERT INTO mod_claimrev_era_exceptions')[0];
+        self::assertSame(['odd', 'unsupported_status'], [$hold['binds'][0], $hold['binds'][3]]);
+        self::assertStringStartsWith('Skipped', $hold['binds'][4]);
+    }
+
     public function testExhaustedPostErrorsAreNotPostedAgain(): void
     {
         // exhaustedPostErrors() is the first query for the page.
