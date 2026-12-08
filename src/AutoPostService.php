@@ -79,24 +79,31 @@ final class AutoPostService
 
     public static function run(): void
     {
-        $globals = OEGlobalsBag::getInstance();
-        $logger = ServiceContainer::getLogger();
-        if (!TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_POST))) {
-            return;
-        }
-        $interval = max(5, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_POST_INTERVAL) ?? 60, 60));
-        if (!AutomationState::isDue(AutomationState::AUTO_POST_LAST_RUN, $interval, time())) {
-            return;
-        }
-        $user = AutomationUser::resolve();
-        if ($user === null) {
-            $logger->warning('ClaimRev auto-post skipped: Automation User is not set or inactive');
-            return;
-        }
-        if (!NamedLock::acquire(self::LOCK)) {
-            return;
-        }
+        // Everything is inside the try, the cheap checks before the lock
+        // included: this runs from the background-service runner on any page
+        // load, and nothing here may throw into it. The lock is released only
+        // when this call took it.
+        $acquired = false;
+        $user = null;
         try {
+            $globals = OEGlobalsBag::getInstance();
+            $logger = ServiceContainer::getLogger();
+            if (!TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_POST))) {
+                return;
+            }
+            $interval = max(5, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_POST_INTERVAL) ?? 60, 60));
+            if (!AutomationState::isDue(AutomationState::AUTO_POST_LAST_RUN, $interval, time())) {
+                return;
+            }
+            $user = AutomationUser::resolve();
+            if ($user === null) {
+                $logger->warning('ClaimRev auto-post skipped: Automation User is not set or inactive');
+                return;
+            }
+            if (!NamedLock::acquire(self::LOCK)) {
+                return;
+            }
+            $acquired = true;
             // Another process may have finished a run between the check above
             // and taking the lock.
             if (!AutomationState::isDue(AutomationState::AUTO_POST_LAST_RUN, $interval, time())) {
@@ -145,11 +152,20 @@ final class AutoPostService
             }
         } catch (ClaimRevException $e) {
             // Authentication / configuration failures from makeFromGlobals().
-            self::recordFetchFailure($user, $e->getMessage(), $e);
+            try {
+                if ($user === null) {
+                    throw $e;
+                }
+                self::recordFetchFailure($user, $e->getMessage(), $e);
+            } catch (\Throwable $inner) {
+                ServiceContainer::getLogger()->error('ClaimRev auto-post run failed', ['exception' => $inner]);
+            }
         } catch (\Throwable $e) {
-            $logger->error('ClaimRev auto-post run failed', ['exception' => $e]);
+            ServiceContainer::getLogger()->error('ClaimRev auto-post run failed', ['exception' => $e]);
         } finally {
-            NamedLock::release(self::LOCK);
+            if ($acquired) {
+                NamedLock::release(self::LOCK);
+            }
         }
     }
 

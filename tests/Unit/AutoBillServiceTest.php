@@ -312,4 +312,88 @@ final class AutoBillServiceTest extends TestCase
         self::assertTrue(AutoBillService::configNoticeDue('2026-12-06', '2026-12-07'));
         self::assertFalse(AutoBillService::configNoticeDue('2026-12-07', '2026-12-07'));
     }
+
+    /** Globals and query results that take run() past the cheap checks and the lock. */
+    private static function primeRunUpToTheLock(): void
+    {
+        \ClaimRevStubState::$globals[\OpenEMR\Modules\ClaimRevConnector\GlobalConfig::CONFIG_ENABLE_AUTO_BILL] = '1';
+        \ClaimRevStubState::$globals[\OpenEMR\Modules\ClaimRevConnector\GlobalConfig::CONFIG_AUTOMATION_USER] = '7';
+        \ClaimRevStubState::$queryResults = [
+            null, // isDue: never run
+            ['id' => 7, 'username' => 'auto', 'authorized' => 1, 'group_name' => 'Default'], // AutomationUser::resolve
+            1, // GET_LOCK
+        ];
+    }
+
+    /** @return list<string> */
+    private static function sqlLog(): array
+    {
+        return array_column(\ClaimRevStubState::$queries, 'sql');
+    }
+
+    private static function indexOf(string $needle): int
+    {
+        foreach (self::sqlLog() as $i => $sql) {
+            if (str_contains($sql, $needle)) {
+                return $i;
+            }
+        }
+        return -1;
+    }
+
+    public function testRunReapsGeneratingRowsRightAfterTakingTheLockEvenWhenConfigIsBroken(): void
+    {
+        self::primeRunUpToTheLock();
+        array_push(
+            \ClaimRevStubState::$queryResults,
+            true, // reapGenerating
+            null, // isDue again, under the lock
+            true, // AutomationState::set last run
+            0, // claimRevPartnerId: not found, a config problem
+            date('Y-m-d') // config notice already sent today
+        );
+        AutoBillService::run();
+
+        $lock = self::indexOf('GET_LOCK');
+        $reap = self::indexOf("WHERE state = ?");
+        $partner = self::indexOf('FROM x12_partners');
+        self::assertGreaterThan(-1, $lock);
+        self::assertSame($lock + 1, $reap, 'reaper runs straight after the lock');
+        self::assertGreaterThan($reap, $partner, 'reaper runs before the config check');
+        self::assertSame(
+            [ReadyToBillState::ERROR, ReadyToBillState::MAX_ATTEMPTS, ReadyToBillState::INTERRUPTED_REASON, ReadyToBillState::GENERATING],
+            \ClaimRevStubState::$queries[$reap]['binds']
+        );
+        self::assertStringContainsString('RELEASE_LOCK', self::sqlLog()[array_key_last(self::sqlLog())]);
+    }
+
+    public function testRunNeverReapsWithoutTheLock(): void
+    {
+        self::primeRunUpToTheLock();
+        \ClaimRevStubState::$queryResults[2] = 0; // GET_LOCK refused: another run is live
+        AutoBillService::run();
+        self::assertSame(-1, self::indexOf('WHERE state = ?'));
+        self::assertSame(-1, self::indexOf('RELEASE_LOCK'), 'a lock this call never took is not released');
+    }
+
+    public function testRunSwallowsAFailureBeforeTheLockAndReleasesNothing(): void
+    {
+        \ClaimRevStubState::$globals[\OpenEMR\Modules\ClaimRevConnector\GlobalConfig::CONFIG_ENABLE_AUTO_BILL] = '1';
+        \ClaimRevStubState::$queryResults = [new \RuntimeException('db down')]; // isDue
+        AutoBillService::run();
+        self::assertSame(-1, self::indexOf('RELEASE_LOCK'));
+        $errors = array_values(array_filter(\ClaimRevStubState::$logs, fn ($l) => $l['level'] === 'error'));
+        self::assertCount(1, $errors);
+        self::assertSame('ClaimRev auto-bill run failed', $errors[0]['message']);
+    }
+
+    public function testRunReleasesTheLockWhenTheReaperFails(): void
+    {
+        self::primeRunUpToTheLock();
+        \ClaimRevStubState::$queryResults[] = new \RuntimeException('reap failed');
+        AutoBillService::run();
+        self::assertStringContainsString('RELEASE_LOCK', self::sqlLog()[array_key_last(self::sqlLog())]);
+        $errors = array_values(array_filter(\ClaimRevStubState::$logs, fn ($l) => $l['level'] === 'error'));
+        self::assertCount(1, $errors);
+    }
 }

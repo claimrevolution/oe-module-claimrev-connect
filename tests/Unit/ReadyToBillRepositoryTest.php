@@ -203,4 +203,29 @@ final class ReadyToBillRepositoryTest extends TestCase
         ReadyToBillRepository::selectDue();
         self::assertStringNotContainsString('generating', $this->lastQuery()['sql']);
     }
+
+    public function testReapGeneratingReleasesInterruptedRowsAsNonRetryableErrors(): void
+    {
+        ReadyToBillRepository::reapGenerating();
+        self::assertCount(1, \ClaimRevStubState::$queries);
+        $q = $this->lastQuery();
+        self::assertStringStartsWith('UPDATE mod_claimrev_ready_to_bill SET state = ?, attempts = ?, state_reason = ?', $q['sql']);
+        self::assertStringContainsString('updated_at = NOW()', $q['sql']);
+        self::assertStringEndsWith('WHERE state = ?', $q['sql']);
+        self::assertSame(
+            [
+                ReadyToBillState::ERROR,
+                ReadyToBillState::MAX_ATTEMPTS,
+                ReadyToBillState::INTERRUPTED_REASON,
+                ReadyToBillState::GENERATING,
+            ],
+            $q['binds']
+        );
+    }
+
+    public function testInterruptedReasonTellsTheUserToCheckBeforeReFlagging(): void
+    {
+        self::assertStringContainsString('Billing Manager', ReadyToBillState::INTERRUPTED_REASON);
+        self::assertStringContainsString('mark the encounter ready again', ReadyToBillState::INTERRUPTED_REASON);
+    }
 }

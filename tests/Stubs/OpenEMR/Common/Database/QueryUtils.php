@@ -9,7 +9,8 @@ namespace OpenEMR\Common\Database;
  *
  * Every method records its SQL and binds to ClaimRevStubState::$queries and
  * returns the next value from ClaimRevStubState::$queryResults, falling back
- * to an empty default when the queue is dry. Tests seed the queue in call
+ * to an empty default when the queue is dry. A queued \Throwable is thrown
+ * instead of returned (except by sqlInsert and the table helpers). Tests seed the queue in call
  * order; a test that does not care about a read can leave the queue empty.
  *
  * Signatures follow the strictest supported core (v7_0_2): querySingleRow()
@@ -35,8 +36,12 @@ class QueryUtils
     public static function querySingleRow(string $sql, array $binds): array|false
     {
         self::record($sql, $binds);
+        $next = \ClaimRevStubState::nextQueryResult(false);
+        if ($next instanceof \Throwable) {
+            throw $next;
+        }
         /** @var array<string, mixed>|false */
-        return \ClaimRevStubState::nextQueryResult(false);
+        return $next;
     }
 
     /**
@@ -58,7 +63,11 @@ class QueryUtils
     public static function fetchSingleValue(string $sql, string $column, array $binds = []): mixed
     {
         self::record($sql, $binds);
-        return \ClaimRevStubState::nextQueryResult(null);
+        $next = \ClaimRevStubState::nextQueryResult(null);
+        if ($next instanceof \Throwable) {
+            throw $next;
+        }
+        return $next;
     }
 
     /** @param array<int|string, mixed> $binds */

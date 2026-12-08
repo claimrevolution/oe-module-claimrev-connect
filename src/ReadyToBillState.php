@@ -20,7 +20,7 @@ final class ReadyToBillState
     public const HELD_CHANGED = 'held_changed';
     public const SKIPPED = 'skipped';
     public const ERROR = 'error';
-    /** Set on a batch just before generation; never picked up again if left behind. */
+    /** Set on a batch just before generation; a later run reaps a left-behind one to error. */
     public const GENERATING = 'generating';
     public const SENT = 'sent';
     public const FORWARDED = 'forwarded';
@@ -31,4 +31,12 @@ final class ReadyToBillState
 
     /** state_reason of a generating row: what stays visible if the run dies mid-generation. */
     public const GENERATING_REASON = 'Claim generation in progress, or interrupted — check Billing Manager if this persists';
+
+    /**
+     * state_reason of a row the next run found still generating: the run that
+     * set it died (ReadyToBillRepository::reapGenerating()). Core may or may
+     * not have billed it, so it is never retried automatically.
+     */
+    public const INTERRUPTED_REASON = 'Claim generation was interrupted — check Billing Manager; '
+        . 'if the claim was not sent, mark the encounter ready again';
 }

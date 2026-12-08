@@ -97,7 +97,8 @@ final class ReadyToBillRepository
     /**
      * Mark a batch as being generated. The reason is what stays visible if
      * the run dies before recording an outcome (core calls die() on some
-     * malformed claims). selectDue() never picks these rows up again.
+     * malformed claims). selectDue() never picks these rows up; the next
+     * run's reapGenerating() turns a left-behind one into an error.
      *
      * @param list<array{pid: int, encounter: int}> $claims
      */
@@ -115,6 +116,30 @@ final class ReadyToBillRepository
             'UPDATE mod_claimrev_ready_to_bill SET state = ?, state_reason = ?, updated_at = NOW() '
             . 'WHERE (pid, encounter) IN (' . implode(', ', array_fill(0, count($claims), '(?, ?)')) . ')',
             $binds
+        );
+    }
+
+    /**
+     * Release rows a dead run left in generating. Only call while holding the
+     * auto-bill lock: GET_LOCK is freed when the holder's connection closes,
+     * so holding it proves no live run is generating right now.
+     *
+     * Core may have billed (and even written the file for) an interrupted
+     * claim, so the row becomes a non-retryable error (attempts at
+     * MAX_ATTEMPTS) for someone to check; mark() accepts error rows, so
+     * re-flagging works once they have.
+     */
+    public static function reapGenerating(): void
+    {
+        QueryUtils::sqlStatementThrowException(
+            'UPDATE mod_claimrev_ready_to_bill SET state = ?, attempts = ?, state_reason = ?, updated_at = NOW() '
+            . 'WHERE state = ?',
+            [
+                ReadyToBillState::ERROR,
+                ReadyToBillState::MAX_ATTEMPTS,
+                ReadyToBillState::INTERRUPTED_REASON,
+                ReadyToBillState::GENERATING,
+            ]
         );
     }
 
@@ -185,7 +210,7 @@ final class ReadyToBillRepository
      * rows with unbilled billable lines again (core re-queued them for the
      * next payer level, or someone re-opened them; AutoBillCheck tells the
      * two apart). A sent row with nothing left to bill is never rescanned,
-     * and neither is a row left in `generating` by an interrupted run.
+     * and neither is a generating row (reapGenerating() handles those).
      *
      * @return list<array<string, mixed>>
      */

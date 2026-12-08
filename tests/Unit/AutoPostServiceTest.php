@@ -458,4 +458,32 @@ final class AutoPostServiceTest extends TestCase
         self::assertSame('2026-12-01', AutoPostService::startCursor('2026-12-01', 30, $now));
         self::assertSame('2026-12-07', AutoPostService::startCursor('2027-03-01', 30, $now));
     }
+
+    public function testRunSwallowsAFailureBeforeTheLockAndReleasesNothing(): void
+    {
+        \ClaimRevStubState::$globals[\OpenEMR\Modules\ClaimRevConnector\GlobalConfig::CONFIG_ENABLE_AUTO_POST] = '1';
+        \ClaimRevStubState::$queryResults = [new \RuntimeException('db down')]; // isDue
+        AutoPostService::run();
+        foreach (\ClaimRevStubState::$queries as $q) {
+            self::assertStringNotContainsString('RELEASE_LOCK', $q['sql']);
+        }
+        $errors = array_values(array_filter(\ClaimRevStubState::$logs, fn ($l) => $l['level'] === 'error'));
+        self::assertCount(1, $errors);
+        self::assertSame('ClaimRev auto-post run failed', $errors[0]['message']);
+    }
+
+    public function testRunNeverReleasesALockItDidNotTake(): void
+    {
+        \ClaimRevStubState::$globals[\OpenEMR\Modules\ClaimRevConnector\GlobalConfig::CONFIG_ENABLE_AUTO_POST] = '1';
+        \ClaimRevStubState::$globals[\OpenEMR\Modules\ClaimRevConnector\GlobalConfig::CONFIG_AUTOMATION_USER] = '7';
+        \ClaimRevStubState::$queryResults = [
+            null, // isDue
+            ['id' => 7, 'username' => 'auto', 'authorized' => 1, 'group_name' => 'Default'],
+            0, // GET_LOCK refused
+        ];
+        AutoPostService::run();
+        foreach (\ClaimRevStubState::$queries as $q) {
+            self::assertStringNotContainsString('RELEASE_LOCK', $q['sql']);
+        }
+    }
 }

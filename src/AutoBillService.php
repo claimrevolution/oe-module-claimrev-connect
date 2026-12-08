@@ -58,24 +58,36 @@ final class AutoBillService
 
     public static function run(): void
     {
-        $globals = OEGlobalsBag::getInstance();
-        $logger = ServiceContainer::getLogger();
-        if (!TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_BILL))) {
-            return;
-        }
-        $interval = max(5, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_BILL_INTERVAL) ?? 60, 60));
-        if (!AutomationState::isDue(AutomationState::AUTO_BILL_LAST_RUN, $interval, time())) {
-            return;
-        }
-        $user = AutomationUser::resolve();
-        if ($user === null) {
-            $logger->warning('ClaimRev auto-bill skipped: Automation User is not set or inactive');
-            return;
-        }
-        if (!NamedLock::acquire(self::LOCK)) {
-            return;
-        }
+        // Everything is inside the try, the cheap checks before the lock
+        // included: this runs from the background-service runner on any page
+        // load, and nothing here may throw into it. The lock is released only
+        // when this call took it.
+        $acquired = false;
         try {
+            $globals = OEGlobalsBag::getInstance();
+            $logger = ServiceContainer::getLogger();
+            if (!TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_BILL))) {
+                return;
+            }
+            $interval = max(5, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_BILL_INTERVAL) ?? 60, 60));
+            if (!AutomationState::isDue(AutomationState::AUTO_BILL_LAST_RUN, $interval, time())) {
+                return;
+            }
+            $user = AutomationUser::resolve();
+            if ($user === null) {
+                $logger->warning('ClaimRev auto-bill skipped: Automation User is not set or inactive');
+                return;
+            }
+            if (!NamedLock::acquire(self::LOCK)) {
+                return;
+            }
+            $acquired = true;
+            // Holding the lock proves no run is live (MySQL frees it when a
+            // dead process's connection closes), so any generating row is left
+            // over from a run that died mid-generation. Release those first,
+            // before the due check and the config check, so they surface even
+            // while the settings are broken.
+            ReadyToBillRepository::reapGenerating();
             // Another process may have finished a run between the check above
             // and taking the lock.
             if (!AutomationState::isDue(AutomationState::AUTO_BILL_LAST_RUN, $interval, time())) {
@@ -114,9 +126,11 @@ final class AutoBillService
                 $logger->info('ClaimRev auto-bill run', $summary);
             }
         } catch (\Throwable $e) {
-            $logger->error('ClaimRev auto-bill run failed', ['exception' => $e]);
+            ServiceContainer::getLogger()->error('ClaimRev auto-bill run failed', ['exception' => $e]);
         } finally {
-            NamedLock::release(self::LOCK);
+            if ($acquired) {
+                NamedLock::release(self::LOCK);
+            }
         }
     }
 
