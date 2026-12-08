@@ -83,6 +83,15 @@ events, no posting endpoints) — pages that try to load show
 | `oe_claimrev_sweep_days`                         | Comma-separated day-of-week numbers (`0` = Sunday … `6` = Saturday). Default `1,4` (Mon + Thu).                             |
 | `oe_claimrev_sweep_lookahead`                    | Days ahead to sweep. Default `7`.                                                                                            |
 | `oe_claimrev_enable_calendar_indicators`         | Color-code OpenEMR calendar events by eligibility status. May impact calendar performance on busy schedules.                |
+| `oe_claimrev_automation_user`                    | OpenEMR user automatic billing and ERA posting are recorded under. Required for auto-bill and auto-post; global-only, no per-user override. |
+| `oe_claimrev_enable_auto_bill`                   | Generate 837P claims automatically for encounters marked Ready to bill.                                                     |
+| `oe_claimrev_auto_bill_interval`                 | Minutes between auto-bill runs (default 60, minimum 5).                                                                     |
+| `oe_claimrev_auto_bill_unflagged_days`           | Days before a coded, unbilled, unflagged encounter is listed on the dashboard (default 3).                                  |
+| `oe_claimrev_enable_auto_post`                   | Post ERAs automatically by ClaimRev ERA classification.                                                                     |
+| `oe_claimrev_auto_post_interval`                 | Minutes between auto-post runs (default 60, minimum 5).                                                                     |
+| `oe_claimrev_auto_post_classifications`          | Comma-separated classifications that auto-post (default Paid,PartiallyPaid,PatientResponsibility,Capitation).              |
+| `oe_claimrev_auto_post_max_pages`                | Pages of 50 ERAs read per run (default 5).                                                                                  |
+| `oe_claimrev_auto_post_lookback_days`             | How far back the first auto-post run starts (default 30).                                                                   |
 
 ### Identity-provider overrides
 
@@ -131,6 +140,9 @@ OpenEMR `#IfNotRow / #IfNotColumnType / #IfNotTable / #EndIf` directives.
 | `mod_claimrev_claim_events`          | Append-only event log per claim (submitted, rejected, accepted, denied, status_check_276, era_received, payment_posted, requeued, corrected, manual_note, claimrev_sync). |
 | `mod_claimrev_patient_statements`    | Statement history for the patient balance queue (date, method, amount, status, notes). |
 | `mod_claimrev_auth`                  | Singleton row: the encrypted ZITADEL service-user key file and the cached access token. A stored key switches the module from B2C client credentials to ZITADEL. |
+| `mod_claimrev_ready_to_bill`         | One row per encounter marked Ready to bill: state (waiting/held_changed/skipped/error/generating/sent/forwarded/rejected), billing-line fingerprint, sent-by-level timestamps, last file name. |
+| `mod_claimrev_era_exceptions`        | ERAs auto-post held for a person to review: reason, classification, amount, attempts (for retried post errors). |
+| `mod_claimrev_automation_state`      | Key/value store for the auto-bill and auto-post background services: last-run times, the auto-post day cursor, fetch-failure counts. |
 
 ---
 

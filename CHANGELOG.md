@@ -1,3 +1,26 @@
+# 2.3.0
+**Auto-billing.** Mark an encounter **Ready to bill** from the encounter page or from the fee sheet opened either from it — the panel shows on the fee sheet whether it is opened from the encounter's form menu (`load_form.php`) or its form list (`view_form.php`), not only the fee sheet reached directly from the encounter. **Save & mark ready** saves the fee sheet and marks it in one click, and is blocked by core's own save validation and checksum-conflict checks exactly as plain Save is. A new background service (`ClaimRev_Auto_Bill`, every 5 minutes) generates the 837P through core's own claim generation and the existing uploader sends it. Off by default (`Enable Auto-bill`).
+- If the billing lines change after an encounter is marked Ready, the claim is held (`Changed since Ready`) until someone marks it again.
+- **Secondary and tertiary claims queue automatically.** Once the primary (or secondary) ERA posts and core re-opens the claim for the next payer level, the row goes back out on the next run. A crossover (the payer forwarded the claim to the next payer) is recorded as `Forwarded` and is never billed again — core's batch poster now posts crossover ERAs (CLP02 19/20/21) instead of skipping them, same as the single-row poster.
+- **Automation User** setting: the OpenEMR user automatic billing and ERA posting are recorded under (billing lines, ERA posting sessions, pnotes). Both services stay off until it is set, and it can only be set globally — there is no per-user override, so every site admin sees the same automation identity.
+- **ERA auto-post.** ERAs post automatically when their ClaimRev ERA classification is in `ERA Classifications to Auto-post` (default: Paid, PartiallyPaid, PatientResponsibility, Capitation). Everything else — reversals, pended claims, an unsupported claim status, out-of-order payer levels, unmatched ERAs — is held for review, along with anything auto-post's own posting attempt failed on. Off by default (`Enable ERA Auto-post`); a new background service (`ClaimRev_Auto_Post`, every 5 minutes) does the posting. Auto-post honors **Test Mode**: it never marks an advice worked on ClaimRev while Test Mode is on.
+- Held ERAs are listed from the dashboard (grouped by why they're held) with a **Dismiss** action that marks the advice worked on ClaimRev and drops the row.
+- Dashboard cards for auto-billing (waiting, changed, skipped, error, interrupted, sent by payer level, forwarded, rejected, not flagged in the last 12 months) and ERA auto-post (posted today/this week, held by reason, denials to work). Each card degrades to a small warning instead of a fatal if its query fails — most likely right after an upgrade, before the module's SQL upgrade has been run.
+
+### Fixed
+- OpenEMR 8.0.0.x: the automation user's run-as session now falls back correctly where that version's session handling differs from later releases.
+- Module asset URLs (including the calendar eligibility stylesheet) now include the site's webroot, so they resolve correctly on an OpenEMR served under a sub-path (e.g. `/openemr`).
+- The Payment Advice page's manual Post controls now include crossover ERAs (CLP02 19/20/21); they previously silently dropped them even though batch posting already supported them.
+- Posting manually now clears a held ERA exception row the same way auto-post does, instead of leaving a stale hold behind after the advice is posted by hand.
+- Claim events and patient statements now record the authenticated user through `ModuleSession` rather than reading it directly, so they credit the right user during an automation run (and everywhere else).
+
+### Upgrade notes
+- Three new tables (`mod_claimrev_ready_to_bill`, `mod_claimrev_era_exceptions`, `mod_claimrev_automation_state`) and two background services (`ClaimRev_Auto_Bill`, `ClaimRev_Auto_Post`) are created on upgrade.
+- Auto-bill generates 837P (professional) claims only. An encounter with a saved UB04 is skipped with "Institutional (837I), bill manually".
+- `Auto Send Claim Files` must also be on for generated claims to upload; otherwise they sit in the queue.
+- Core's own `Automatically SFTP Claims To X12 Partner` (Administration → Globals → Billing) must be on too — without it, core writes the claim file but never queues it for upload, so auto-bill stops with a notice (at most one per day) rather than silently stranding files.
+- A ClaimRev X12 partner record must exist (created by the module's setup, named by `oe_claimrev_x12_partner_name`); auto-bill stops with a notice if it can't find one.
+
 # 2.2.1
 **The eligibility card now shows the patient's primary care provider.**
 - Quick Info, on both the Eligibility and Coverage Discovery tabs, adds Primary Care Provider, PCP NPI, PCP Address and PCP Phone directly below Coverage Status. Each line appears only when the payer returned that value, so responses without a PCP look exactly as before.
