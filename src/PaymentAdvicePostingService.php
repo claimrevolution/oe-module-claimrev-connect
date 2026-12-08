@@ -941,7 +941,7 @@ class PaymentAdvicePostingService
 
             // Only auto-post processed claims (1=primary, 2=secondary, 3=tertiary)
             // Denials (4) are also auto-postable since they just record reason codes
-            if (!in_array($csc, ['1', '2', '3', '4'], true)) {
+            if (!self::isBatchPostable($csc)) {
                 $summary['totalSkipped']++;
                 $summary['results'][] = [
                     'paymentAdviceId' => $paymentAdviceId,
@@ -995,6 +995,17 @@ class PaymentAdvicePostingService
         } catch (ClaimRevException) {
             // Best-effort: OpenEMR posting already succeeded, don't fail over this
         }
+    }
+
+    /**
+     * Claim status codes batch post handles: processed as primary/secondary/
+     * tertiary (1-3), denied (4), and the same three when the payer also
+     * forwarded the claim (19-21, crossover). Pended (5) and reversals (22)
+     * are deferred for individual approval before this check.
+     */
+    public static function isBatchPostable(string $claimStatusCode): bool
+    {
+        return in_array($claimStatusCode, ['1', '2', '3', '4', '19', '20', '21'], true);
     }
 
     /**

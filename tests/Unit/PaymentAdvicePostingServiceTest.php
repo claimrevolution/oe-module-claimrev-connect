@@ -177,4 +177,14 @@ final class PaymentAdvicePostingServiceTest extends TestCase
     {
         self::assertSame(1, PaymentAdvicePostingService::closedLevelAfterPosting('22', 2, 1, 1));
     }
+
+    public function testBatchPostableStatusCodesIncludeCrossovers(): void
+    {
+        foreach (['1', '2', '3', '4', '19', '20', '21'] as $csc) {
+            self::assertTrue(PaymentAdvicePostingService::isBatchPostable($csc), $csc);
+        }
+        foreach (['5', '22', '', '0', '25'] as $csc) {
+            self::assertFalse(PaymentAdvicePostingService::isBatchPostable($csc), $csc);
+        }
+    }
 }
