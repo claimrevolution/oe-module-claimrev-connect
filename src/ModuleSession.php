@@ -25,11 +25,13 @@ final class ModuleSession
      * True only when the active SessionWrapperFactory exposes the methods
      * this class (and CsrfHelper/PatientContext) call on it.
      *
-     * OpenEMR 8.0.0 through 8.0.0.3 define SessionWrapperFactory with only
-     * getWrapper() -- no getInstance(), getActiveSession(), getActiveStorage()
-     * or setActiveSession(). A plain class_exists() check lets those calls
-     * through and fatals on that range, so every factory use is gated on
-     * this check instead and falls back to the legacy $_SESSION path.
+     * OpenEMR 8.0.0 through 8.0.0.3 define SessionWrapperFactory with
+     * getInstance() (from SingletonTrait) and getWrapper(), but no
+     * getActiveSession(), getActiveStorage() or setActiveSession(). A plain
+     * class_exists() (or getInstance) check lets those calls through and
+     * fatals on that range, so every factory use is gated on
+     * getActiveStorage() existing and otherwise falls back to the legacy
+     * $_SESSION path.
      */
     public static function hasModernFactory(): bool
     {
@@ -159,29 +161,67 @@ final class ModuleSession
     }
 
     /**
-     * Legacy ($_SESSION) path for 7.x and unit tests.
+     * Legacy ($_SESSION) path for 7.x, 8.0.0.x and unit tests.
+     *
+     * On those versions core's SessionUtil::setSession()/unsetSession()
+     * session_start() the stored session, which replaces $_SESSION and
+     * would wipe in-memory overrides; BillingProcessor does exactly that
+     * mid-run (bn_x12). In a CLI run, where the session is throwaway, the
+     * overrides are therefore also persisted through SessionUtil so core's
+     * reload brings them back, and the stored values are restored after.
+     *
+     * In a browser request they are NOT persisted: that would write the
+     * automation identity into the logged-in user's session. Known limit: on
+     * 7.x/8.0.0.x a browser-triggered auto-bill run records billing under the
+     * logged-in user.
      *
      * Note: a fatal error mid-run here could leave the override values in
-     * $_SESSION, because PHP writes the session back out at shutdown even
-     * though the finally block below never got to run its restore. That is
-     * an accepted limitation on this path (7.x has no equivalent of the 8.x
-     * in-memory swap).
+     * $_SESSION (and, in CLI, the stored session), because the finally block
+     * below never gets to restore them. That is an accepted limitation on
+     * this path (it has no equivalent of the 8.1+ in-memory swap).
      *
      * @param array<string, mixed> $values
      */
     private static function runWithOverridesLegacy(array $values, callable $fn): mixed
     {
+        $persist = self::persistsLegacyOverrides(PHP_SAPI);
         $previous = [];
         $existed = [];
         foreach ($values as $key => $value) {
             $existed[$key] = isset($_SESSION) && array_key_exists($key, $_SESSION);
             $previous[$key] = $existed[$key] ? $_SESSION[$key] : null;
+        }
+        if ($persist) {
+            // Everything currently in memory, not just the overrides: the
+            // runner may have set keys it never stored, and core's reload
+            // would drop those too.
+            $current = isset($_SESSION) && is_array($_SESSION) ? $_SESSION : [];
+            \OpenEMR\Common\Session\SessionUtil::setUnsetSession(array_merge($current, $values), []);
+        }
+        foreach ($values as $key => $value) {
             $_SESSION[$key] = $value;
         }
 
         try {
             return $fn();
         } finally {
+            if ($persist) {
+                $restore = [];
+                $remove = [];
+                foreach ($values as $key => $value) {
+                    if ($existed[$key]) {
+                        $restore[$key] = $previous[$key];
+                    } else {
+                        $remove[] = $key;
+                    }
+                }
+                try {
+                    \OpenEMR\Common\Session\SessionUtil::setUnsetSession($restore, $remove);
+                } catch (\Throwable $e) {
+                    // Throwaway CLI session; never mask $fn's own outcome.
+                    error_log('oe-module-claimrev-connect: could not restore the stored session: ' . $e->getMessage());
+                }
+            }
             foreach ($values as $key => $value) {
                 if ($existed[$key]) {
                     $_SESSION[$key] = $previous[$key];
@@ -190,5 +230,17 @@ final class ModuleSession
                 }
             }
         }
+    }
+
+    /**
+     * Whether the legacy path persists overrides through core's SessionUtil:
+     * only in a CLI run (the session is throwaway there) and only when core
+     * has SessionUtil::setUnsetSession() (7.x and 8.x both do).
+     */
+    public static function persistsLegacyOverrides(string $sapi): bool
+    {
+        return $sapi === 'cli'
+            && class_exists(\OpenEMR\Common\Session\SessionUtil::class)
+            && method_exists(\OpenEMR\Common\Session\SessionUtil::class, 'setUnsetSession');
     }
 }
