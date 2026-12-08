@@ -131,6 +131,10 @@ class ClaimStatusSyncService
                 detailText: $processFile,
             );
 
+            // Show the rejection on the auto-bill dashboard. Display only:
+            // nothing is re-sent until someone fixes the claim and re-flags it.
+            ReadyToBillRepository::markRejected($pid, $encounter, trim($statusName . ' ' . $processFile));
+
             return [
                 'success' => true,
                 'message' => 'Claim marked as denied: ' . $processFile,
