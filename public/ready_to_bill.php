@@ -7,8 +7,11 @@
  * POST action=mark  -> mark Ready (stores the billing-line fingerprint)
  * POST action=clear -> remove the flag
  *
- * Always acts on the session's pid/encounter; a posted encounter that doesn't
- * match (another tab switched encounters) is refused.
+ * Always acts on the session's pid/encounter; a GET or POST encounter that
+ * doesn't match (another tab switched encounters, review mode, a fee sheet
+ * opened for another encounter) is refused with 409.
+ *
+ * Viewing needs the fee sheet's form ACL (or acct/bill); changing needs acct/bill.
  *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
@@ -36,7 +39,7 @@ header('Content-Type: application/json');
 function claimrev_ready_respond(int $status, array $body): never
 {
     http_response_code($status);
-    echo json_encode($body);
+    echo json_encode($body, JSON_INVALID_UTF8_SUBSTITUTE);
     exit;
 }
 
@@ -46,7 +49,14 @@ try {
     if ($pid <= 0 || $encounter <= 0) {
         claimrev_ready_respond(400, ['success' => false, 'message' => xl('No active encounter')]);
     }
-    $canEdit = AclMain::aclCheckCore('acct', 'bill');
+    $canEdit = (bool) AclMain::aclCheckCore('acct', 'bill');
+    if (!$canEdit && !AclMain::aclCheckForm('fee_sheet')) {
+        claimrev_ready_respond(403, ['success' => false, 'message' => xl('Not authorized')]);
+    }
+
+    if (!ModuleInput::isPostRequest() && ModuleInput::getExists('encounter') && ModuleInput::getInt('encounter') !== $encounter) {
+        claimrev_ready_respond(409, ['success' => false, 'message' => xl('The open encounter changed. Reload the page.')]);
+    }
 
     if (ModuleInput::isPostRequest()) {
         if (!$canEdit) {
