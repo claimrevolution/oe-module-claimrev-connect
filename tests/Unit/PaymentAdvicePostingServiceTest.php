@@ -187,4 +187,114 @@ final class PaymentAdvicePostingServiceTest extends TestCase
             self::assertFalse(PaymentAdvicePostingService::isBatchPostable($csc), $csc);
         }
     }
+
+    // --- getClaimStatusLabel(): crossover codes ------------------------------
+
+    public function testCrossoverCodesHaveForwardedLabels(): void
+    {
+        self::assertSame('Processed as Primary, Forwarded to Additional Payer(s)', PaymentAdvicePostingService::getClaimStatusLabel('19'));
+        self::assertSame('Processed as Secondary, Forwarded to Additional Payer(s)', PaymentAdvicePostingService::getClaimStatusLabel('20'));
+        self::assertSame('Processed as Tertiary, Forwarded to Additional Payer(s)', PaymentAdvicePostingService::getClaimStatusLabel('21'));
+    }
+
+    // --- queueNextLevel(): raising last_level_billed before arSetupSecondary ---
+
+    private function lastQuery(): array
+    {
+        return \ClaimRevStubState::$queries[array_key_last(\ClaimRevStubState::$queries)];
+    }
+
+    /** @param list<array{method: string, args: list<mixed>, seq: int}> $calls */
+    private function sleobCall(array $calls, string $method): ?array
+    {
+        foreach ($calls as $call) {
+            if ($call['method'] === $method) {
+                return $call;
+            }
+        }
+        return null;
+    }
+
+    public function testCrossoverAtLevelOneRaisesLastLevelBilledBeforeQueueingLevelTwo(): void
+    {
+        \ClaimRevStubState::reset();
+        \ClaimRevStubState::$sleobPayerId = 4321; // secondary insurance exists
+
+        PaymentAdvicePostingService::queueNextLevel(
+            3,
+            9,
+            1,
+            false,
+            ['claimStatusCode' => '19'],
+            '2026-01-01'
+        );
+
+        $update = \ClaimRevStubState::$queries[0];
+        self::assertStringContainsString('UPDATE form_encounter SET last_level_billed = ?', $update['sql']);
+        self::assertStringContainsString('last_level_billed < ?', $update['sql']);
+        self::assertSame([1, 3, 9, 1], $update['binds']);
+
+        $setup = $this->sleobCall(\ClaimRevStubState::$sleobCalls, 'arSetupSecondary');
+        self::assertNotNull($setup);
+        self::assertSame([3, 9, false, 1], $setup['args']);
+
+        // The UPDATE must happen before arSetupSecondary, or core would
+        // still see the stale last_level_billed when it ran for real.
+        self::assertLessThan($setup['seq'], $update['seq']);
+
+        // Crossover: the forwarded-row marker was also written.
+        $forwarded = end(\ClaimRevStubState::$queries);
+        self::assertStringContainsString("state <> 'generating'", $forwarded['sql']);
+    }
+
+    public function testSecondaryPostedWithTertiaryOnFileQueuesLevelThreeNotTwo(): void
+    {
+        \ClaimRevStubState::reset();
+        \ClaimRevStubState::$sleobPayerId = 7777; // tertiary insurance exists
+
+        PaymentAdvicePostingService::queueNextLevel(
+            3,
+            9,
+            2,
+            false,
+            ['claimStatusCode' => '2'],
+            '2026-01-01'
+        );
+
+        $update = \ClaimRevStubState::$queries[0];
+        self::assertStringContainsString('UPDATE form_encounter SET last_level_billed = ?', $update['sql']);
+        self::assertSame([2, 3, 9, 2], $update['binds']);
+
+        $setup = $this->sleobCall(\ClaimRevStubState::$sleobCalls, 'arSetupSecondary');
+        self::assertNotNull($setup);
+        // Not a crossover itself, so arSetupSecondary gets crossover=0 and
+        // core computes last_level_billed(2) + 1 = 3.
+        self::assertSame([3, 9, false, 0], $setup['args']);
+        self::assertLessThan($setup['seq'], $update['seq']);
+
+        // Not a crossover: nothing else should have been written.
+        self::assertCount(1, \ClaimRevStubState::$queries);
+    }
+
+    public function testReversalQueuesNothing(): void
+    {
+        \ClaimRevStubState::reset();
+        \ClaimRevStubState::$sleobPayerId = 1;
+
+        PaymentAdvicePostingService::queueNextLevel(3, 9, 1, true, ['claimStatusCode' => '22'], '2026-01-01');
+
+        self::assertSame([], \ClaimRevStubState::$queries);
+        self::assertSame([], \ClaimRevStubState::$sleobCalls);
+    }
+
+    public function testNoNextPayerQueuesNothing(): void
+    {
+        \ClaimRevStubState::reset();
+        // $sleobPayerId defaults to 0: no insurance at the next level.
+
+        PaymentAdvicePostingService::queueNextLevel(3, 9, 1, false, ['claimStatusCode' => '1'], '2026-01-01');
+
+        self::assertSame([], \ClaimRevStubState::$queries);
+        self::assertNull($this->sleobCall(\ClaimRevStubState::$sleobCalls, 'arSetupSecondary'));
+    }
 }

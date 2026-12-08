@@ -45,6 +45,9 @@ class PaymentAdvicePostingService
         3 => 'Processed as Tertiary',
         4 => 'Denied',
         5 => 'Pended',
+        19 => 'Processed as Primary, Forwarded to Additional Payer(s)',
+        20 => 'Processed as Secondary, Forwarded to Additional Payer(s)',
+        21 => 'Processed as Tertiary, Forwarded to Additional Payer(s)',
         22 => 'Reversal of Previous Payment',
     ];
 
@@ -148,6 +151,59 @@ class PaymentAdvicePostingService
             return $payerType;
         }
         return $paymentsPosted > $reversalsPosted ? $payerType : $payerType - 1;
+    }
+
+    /**
+     * After payer level $payerType posts (not a reversal), queue the next
+     * level when the patient has insurance there.
+     *
+     * `SLEOB::arSetupSecondary` queues `form_encounter.last_level_billed + 1`,
+     * not `$payerType + 1`. That column is only advanced by core when a claim
+     * is actually billed (status 2) — a crossover forward is status 6, so it
+     * never gets bumped. Left alone, a crossover at level 1 (never billed
+     * level 2 directly) would leave `last_level_billed` at 1, and when level
+     * 2's own ERA later posts, `arSetupSecondary` would re-queue level 2
+     * instead of level 3.
+     *
+     * Raise `last_level_billed` to the level that was just posted before
+     * calling `arSetupSecondary` — that payer had the claim either way,
+     * whether billed directly or forwarded to it. This mirrors core's own
+     * crossover path in `sl_eob_process.php`, which sets
+     * `last_level_billed = $level_done` in the same spot. The `<` guard
+     * only ever raises the value, never lowers it.
+     *
+     * @param array<string, mixed> $paymentInfo
+     */
+    public static function queueNextLevel(
+        int $pid,
+        int $encounter,
+        int $payerType,
+        bool $isReversal,
+        array $paymentInfo,
+        string $serviceDate
+    ): void {
+        $nextLevel = CrossoverDetector::nextLevelToQueue($payerType, $isReversal);
+        if ($nextLevel === null || !SLEOB::arGetPayerID($pid, $serviceDate, $nextLevel)) {
+            return;
+        }
+
+        QueryUtils::sqlStatementThrowException(
+            "UPDATE form_encounter SET last_level_billed = ? WHERE pid = ? AND encounter = ? AND last_level_billed < ?",
+            [$payerType, $pid, $encounter, $payerType]
+        );
+
+        $crossover = CrossoverDetector::isCrossover($paymentInfo);
+        SLEOB::arSetupSecondary($pid, $encounter, false, $crossover ? 1 : 0);
+        if ($crossover) {
+            // Display-only: the real work (queueing the next level) already
+            // happened. Never let this table failing (e.g. not yet created
+            // by the upgrade) block the ERA posting that just succeeded.
+            try {
+                ReadyToBillRepository::markForwarded($pid, $encounter);
+            } catch (\Throwable $e) {
+                error_log('oe-module-claimrev-connect: markForwarded failed after crossover queue: ' . $e->getMessage());
+            }
+        }
     }
 
     /**
@@ -869,14 +925,7 @@ class PaymentAdvicePostingService
         // there. Never on a reversal: money was taken back, there is nothing
         // new to forward. On a crossover the payer already forwarded the
         // claim, so core marks it forwarded (status 6) instead of billing it.
-        $nextLevel = CrossoverDetector::nextLevelToQueue($payerType, $isReversal);
-        if ($nextLevel !== null && SLEOB::arGetPayerID($pid, $serviceDate, $nextLevel)) {
-            $crossover = CrossoverDetector::isCrossover($paymentInfo);
-            SLEOB::arSetupSecondary($pid, $encounter, false, $crossover ? 1 : 0);
-            if ($crossover) {
-                ReadyToBillRepository::markForwarded($pid, $encounter);
-            }
-        }
+        self::queueNextLevel($pid, $encounter, $payerType, $isReversal, $paymentInfo, $serviceDate);
 
         // Mark as worked on the ClaimRev side
         if (!$skipMarkWorked) {

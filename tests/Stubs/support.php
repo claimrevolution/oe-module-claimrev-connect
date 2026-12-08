@@ -41,6 +41,22 @@ final class ClaimRevStubState
     /** @var list<string> Tables QueryUtils::existsTable() reports as missing. */
     public static array $missingTables = [];
 
+    /**
+     * Calls the SLEOB stub recorded, in order, each stamped with
+     * nextSequence() — the same counter QueryUtils stamps its own $queries
+     * entries with, so a test can order a QueryUtils write against a SLEOB
+     * call.
+     *
+     * @var list<array{method: string, args: list<mixed>, seq: int}>
+     */
+    public static array $sleobCalls = [];
+
+    /** Configurable return value for the SLEOB::arGetPayerID stub. */
+    public static int $sleobPayerId = 0;
+
+    /** Shared ordering counter for $queries and $sleobCalls entries. */
+    private static int $sequence = 0;
+
     public static function reset(): void
     {
         self::$globals = [];
@@ -51,6 +67,15 @@ final class ClaimRevStubState
         self::$x12Updates = [];
         self::$pnotes = [];
         self::$missingTables = [];
+        self::$sleobCalls = [];
+        self::$sleobPayerId = 0;
+        self::$sequence = 0;
+    }
+
+    /** The next value in the shared ordering counter. */
+    public static function nextSequence(): int
+    {
+        return self::$sequence++;
     }
 
     /** Take the next queued query result, or the given default when the queue is dry. */

@@ -13,6 +13,7 @@ require_once __DIR__ . '/OpenEMR/Core/OEGlobalsBag.php';
 require_once __DIR__ . '/OpenEMR/Common/Crypto/CryptoGen.php';
 require_once __DIR__ . '/OpenEMR/BC/ServiceContainer.php';
 require_once __DIR__ . '/OpenEMR/Common/Database/QueryUtils.php';
+require_once __DIR__ . '/OpenEMR/Billing/SLEOB.php';
 require_once __DIR__ . '/OpenEMR/Billing/BillingProcessor/X12RemoteTracker.php';
 require_once __DIR__ . '/OpenEMR/Services/Globals/GlobalSetting.php';
 // Event doubles for ReadyToBillUiTest. No other test or module code under test

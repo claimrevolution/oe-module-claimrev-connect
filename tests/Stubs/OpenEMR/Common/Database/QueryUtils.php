@@ -17,7 +17,11 @@ class QueryUtils
     /** @param array<int|string, mixed> $binds */
     private static function record(string $sql, array $binds): void
     {
-        \ClaimRevStubState::$queries[] = ['sql' => $sql, 'binds' => $binds];
+        \ClaimRevStubState::$queries[] = [
+            'sql' => $sql,
+            'binds' => $binds,
+            'seq' => \ClaimRevStubState::nextSequence(),
+        ];
     }
 
     /**
