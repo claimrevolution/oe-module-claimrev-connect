@@ -146,8 +146,9 @@ Part 1 secondary hook lives inside `post()` and fires from either path.
   `$isPostable` and the "Post All" button's JS filter) now also include 19, 20 and 21, kept in sync
   with `isBatchPostable()`. Before this they silently dropped crossovers from the manual posting
   screen even though `batchPost()` could already post them.
-- **Classification on the preview:** `preview()` also returns `eraClassification`, read from the advice,
-  so the Payment Advice page can show it and sorting into post or hold has a single source.
+- **Classification on the preview:** the classification is read from the advice (`eraClassification`, top
+  level of `ClaimPaymentAggregation`); `PaymentAdvicePage::normalizeAdvice()` already passes it to the
+  Payment Advice page, so `preview()` is unchanged.
 
 ## Exceptions
 
@@ -166,9 +167,10 @@ New table `mod_claimrev_era_exceptions`:
 A held advice is not marked worked, so every fetch returns it again. The row is updated, never
 duplicated. The row is deleted when the advice posts (by auto-post or by hand: `post()` clears it after
 a success or an "Already posted" result, ignoring a missing table before the upgrade), when the run
-finds it already posted, or when someone dismisses it from Payment Advice. Dismissing marks the advice
-worked on ClaimRev, so it stops coming back. The manual post endpoint also re-fetches by id with
-`receivedDateStart = 2000-01-01`, so advices older than ClaimRev's ~90-day default can be posted.
+finds it already posted, or when someone dismisses it from the automation list (dashboard → held ERAs).
+Dismissing marks the advice worked on ClaimRev, so it stops coming back. The manual post endpoint also
+re-fetches by id with `receivedDateStart = 2000-01-01`, so advices older than ClaimRev's ~90-day default
+can be posted.
 
 ## Errors
 
@@ -193,7 +195,7 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 |---|---|
 | Posted today / this week | `ar_session` rows with the `ClaimRev-` reference, created by the automation user |
 | Held, grouped by reason | `mod_claimrev_era_exceptions` |
-| Denials to work | Exception rows with a classification of `Denied` or `PartiallyDenied`, plus posted advices with those classifications. Links to ClaimRev's Denial Workbench. |
+| Denials to work | Held exception rows with a classification of `Denied` or `PartiallyDenied` only. The link opens ClaimRev's Denial Workbench (`<portal>/denialworkbench`), which lists all denials — a denial that already posted is worked there, not counted or listed on this card. |
 
 ## Testing
 
