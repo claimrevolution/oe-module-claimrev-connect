@@ -190,6 +190,45 @@ final class ReadyToBillUiTest extends TestCase
         self::assertSame([], $other->getScripts());
     }
 
+    public function testAddScriptNeverReadsTheSessionOnOtherPages(): void
+    {
+        // This filter runs on every page with a script list; reading the
+        // session on those would be wasted work (and on 8.x touches storage).
+        $reads = new \ArrayObject();
+        $_SESSION = new class ($reads) implements \ArrayAccess {
+            public function __construct(private readonly \ArrayObject $reads)
+            {
+            }
+
+            public function offsetExists(mixed $offset): bool
+            {
+                $this->reads[] = $offset;
+                return false;
+            }
+
+            public function offsetGet(mixed $offset): mixed
+            {
+                $this->reads[] = $offset;
+                return null;
+            }
+
+            public function offsetSet(mixed $offset, mixed $value): void
+            {
+            }
+
+            public function offsetUnset(mixed $offset): void
+            {
+            }
+        };
+        $other = new ScriptFilterEvent('main_screen.php');
+        $other->setContextArgument(ScriptFilterEvent::CONTEXT_ARGUMENT_SCRIPT_NAME, '/interface/main/main_screen.php');
+
+        (new ReadyToBillUi())->addScript($other);
+
+        self::assertSame([], $other->getScripts());
+        self::assertSame([], $reads->getArrayCopy());
+    }
+
     public function testAddScriptSkipsReviewModeFromRequest(): void
     {
         $_REQUEST = ['review_id' => '7'];

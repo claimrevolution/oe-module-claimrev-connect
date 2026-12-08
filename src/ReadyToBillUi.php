@@ -126,6 +126,11 @@ final class ReadyToBillUi
                 // forms.php reads review_id from $_REQUEST
                 $get['review_id'] = $_REQUEST['review_id'];
             }
+            // This filter runs on every page with a script list: decide on the
+            // page first so other pages never touch the session.
+            if (!self::isTargetPage($scriptName, $get)) {
+                return;
+            }
             $params = self::scriptParams(
                 $scriptName,
                 $get,
