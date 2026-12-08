@@ -13,6 +13,7 @@
 - The Payment Advice page's manual Post controls now include crossover ERAs (CLP02 19/20/21); they previously silently dropped them even though batch posting already supported them.
 - Posting manually now clears a held ERA exception row the same way auto-post does, instead of leaving a stale hold behind after the advice is posted by hand.
 - Claim events and patient statements now record the authenticated user through `ModuleSession` rather than reading it directly, so they credit the right user during an automation run (and everywhere else).
+- OpenEMR 7.0.2: several module queries (ZITADEL key storage, background-service setup, and the new dashboard) called core's `querySingleRow`/`sqlStatementThrowException` without a parameter list, which 7.0.2 requires. They now pass one.
 
 ### Upgrade notes
 - Three new tables (`mod_claimrev_ready_to_bill`, `mod_claimrev_era_exceptions`, `mod_claimrev_automation_state`) and two background services (`ClaimRev_Auto_Bill`, `ClaimRev_Auto_Post`) are created on upgrade.
@@ -20,6 +21,7 @@
 - `Auto Send Claim Files` must also be on for generated claims to upload; otherwise they sit in the queue.
 - Core's own `Automatically SFTP Claims To X12 Partner` (Administration → Globals → Billing) must be on too — without it, core writes the claim file but never queues it for upload, so auto-bill stops with a notice (at most one per day) rather than silently stranding files.
 - A ClaimRev X12 partner record must exist (created by the module's setup, named by `oe_claimrev_x12_partner_name`); auto-bill stops with a notice if it can't find one.
+- Minimum OpenEMR version is 7.0.2. On 7.x and 8.0.0.x, an auto-bill run triggered from a browser (not cron) records billing under the logged-in user rather than the Automation User.
 
 # 2.2.1
 **The eligibility card now shows the patient's primary care provider.**
