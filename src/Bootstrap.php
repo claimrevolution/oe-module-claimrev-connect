@@ -27,8 +27,10 @@ use OpenEMR\Core\Kernel;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Events\Appointments\AppointmentSetEvent;
 use OpenEMR\Events\Appointments\CalendarUserGetEventsFilter;
+use OpenEMR\Events\Core\ScriptFilterEvent;
 use OpenEMR\Events\Core\StyleFilterEvent;
 use OpenEMR\Events\Core\TwigEnvironmentEvent;
+use OpenEMR\Events\Encounter\EncounterFormsListRenderEvent;
 use OpenEMR\Events\Globals\GlobalsInitializedEvent;
 use OpenEMR\Events\Main\Tabs\RenderEvent;
 use OpenEMR\Events\PatientDemographics\RenderEvent as pRenderEvent;
@@ -116,6 +118,7 @@ class Bootstrap
             $this->registerDemographicsEvents();
             $this->registerEligibilityEvents();
             $this->registerCalendarIndicators();
+            $this->registerReadyToBill();
         }
     }
 
@@ -196,6 +199,21 @@ class Bootstrap
             );
         }
     }
+    public function registerReadyToBill(): void
+    {
+        if (!$this->getGlobalConfig()->getGlobalSetting(GlobalConfig::CONFIG_ENABLE_AUTO_BILL)) {
+            return;
+        }
+        $ui = new ReadyToBillUi();
+        $this->eventDispatcher->addListener(ScriptFilterEvent::EVENT_NAME, $ui->addScript(...));
+        if (class_exists(EncounterFormsListRenderEvent::class)) {
+            $this->eventDispatcher->addListener(
+                EncounterFormsListRenderEvent::EVENT_SECTION_RENDER_PRE,
+                $ui->renderEncounterPanel(...)
+            );
+        }
+    }
+
     public function renderEligibilitySection(pRenderEvent $event)
     {
         //using this magic thing again, for some reason I can't move up to the templates directory!!!
