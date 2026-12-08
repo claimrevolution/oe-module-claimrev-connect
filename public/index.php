@@ -20,9 +20,11 @@ require_once "../../../../globals.php";
 use OpenEMR\Common\Acl\AccessDeniedHelper;
 use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Core\Header;
+use OpenEMR\Modules\ClaimRevConnector\AutomationDashboardService;
 use OpenEMR\Modules\ClaimRevConnector\Bootstrap;
 use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
 use OpenEMR\Modules\ClaimRevConnector\DashboardService;
+use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
 use OpenEMR\Modules\ClaimRevConnector\ModuleVersionCheckService;
 
 $tab = "home";
@@ -43,6 +45,11 @@ $ar = $kpis['ar'];
 $denials = $kpis['denials'];
 $collections = $kpis['collections'];
 $patientAr = $kpis['patientAr'];
+
+/** @var array<string, mixed> $claimrevGlobals */
+$claimrevGlobals = $GLOBALS;
+$autoBill = AutomationDashboardService::autoBill();
+$autoPost = AutomationDashboardService::autoPost(new GlobalConfig($claimrevGlobals));
 
 $contactInfo = ClaimRevApi::getSupportInfo();
 $contactArr = is_array($contactInfo) ? $contactInfo : [];
@@ -160,6 +167,82 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                     </div>
                 </div>
             </div>
+
+            <?php if ($autoBill['enabled'] || $autoPost['enabled']) { ?>
+            <!-- Automation -->
+            <div class="section-title"><?php echo xlt("Automation"); ?></div>
+            <div class="row">
+                <?php if ($autoBill['enabled']) { ?>
+                <div class="col-md-6">
+                    <div class="card mb-3">
+                        <div class="card-body">
+                            <h6 class="card-title"><?php echo xlt("Auto-billing"); ?></h6>
+                            <?php if (!$autoBill['userSet']) { ?>
+                                <div class="alert alert-danger py-1 small"><?php echo xlt("Automation user not set — auto-billing is not running"); ?></div>
+                            <?php } ?>
+                            <?php if ($autoBill['autoSendOff']) { ?>
+                                <div class="alert alert-warning py-1 small"><?php echo xlt("Auto Send Claim Files is off — generated claims wait in the queue"); ?></div>
+                            <?php } ?>
+                            <table class="table table-sm mb-0 small">
+                                <?php
+                                $billRows = [
+                                    'waiting' => xl('Waiting'),
+                                    'held_changed' => xl('Changed since Ready'),
+                                    'skipped' => xl('Skipped'),
+                                    'error' => xl('Error'),
+                                    'generating' => xl('Interrupted'),
+                                    'forwarded' => xl('Forwarded (crossover)'),
+                                    'rejected' => xl('Rejected'),
+                                ];
+                                foreach ($billRows as $state => $label) { ?>
+                                    <tr>
+                                        <td><a href="automation.php?view=bill&amp;state=<?php echo attr_url($state); ?>"><?php echo text($label); ?></a></td>
+                                        <td class="text-right"><?php echo text((string) ($autoBill['states'][$state] ?? 0)); ?></td>
+                                    </tr>
+                                <?php } ?>
+                                <tr>
+                                    <td><a href="automation.php?view=bill&amp;state=sent"><?php echo xlt("Sent (primary / secondary / tertiary)"); ?></a></td>
+                                    <td class="text-right"><?php echo text($autoBill['sentByLevel'][1] . ' / ' . $autoBill['sentByLevel'][2] . ' / ' . $autoBill['sentByLevel'][3]); ?></td>
+                                </tr>
+                                <tr>
+                                    <td><a href="automation.php?view=notflagged"><?php echo xlt("Not flagged"); ?></a></td>
+                                    <td class="text-right"><?php echo text((string) $autoBill['notFlagged']); ?></td>
+                                </tr>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+                <?php } ?>
+                <?php if ($autoPost['enabled']) { ?>
+                <div class="col-md-6">
+                    <div class="card mb-3">
+                        <div class="card-body">
+                            <h6 class="card-title"><?php echo xlt("ERA auto-post"); ?></h6>
+                            <?php if (!$autoPost['userSet']) { ?>
+                                <div class="alert alert-danger py-1 small"><?php echo xlt("Automation user not set — ERA auto-post is not running"); ?></div>
+                            <?php } ?>
+                            <table class="table table-sm mb-0 small">
+                                <tr><td><?php echo xlt("Posted today / last 7 days"); ?></td>
+                                    <td class="text-right"><?php echo text($autoPost['postedToday'] . ' / ' . $autoPost['postedWeek']); ?></td></tr>
+                                <?php foreach ($autoPost['held'] as $reason => $count) { ?>
+                                    <tr>
+                                        <td><a href="automation.php?view=era&amp;reason=<?php echo attr_url($reason); ?>"><?php echo xlt("Held"); ?>: <?php echo text(AutomationDashboardService::reasonLabel($reason)); ?></a></td>
+                                        <td class="text-right"><?php echo text((string) $count); ?></td>
+                                    </tr>
+                                <?php } ?>
+                                <tr>
+                                    <td><a href="<?php echo attr($autoPost['workbenchUrl']); ?>" target="_blank" rel="noopener"><?php echo xlt("Denials to work"); ?></a></td>
+                                    <td class="text-right"><?php echo text((string) $autoPost['deniedHeld']); ?></td>
+                                </tr>
+                                <tr><td><?php echo xlt("Reading ERAs received on"); ?></td>
+                                    <td class="text-right"><?php echo text($autoPost['cursor']); ?></td></tr>
+                            </table>
+                        </div>
+                    </div>
+                </div>
+                <?php } ?>
+            </div>
+            <?php } ?>
 
             <!-- AR & Collections -->
             <div class="section-title"><?php echo xlt("Accounts Receivable"); ?></div>
