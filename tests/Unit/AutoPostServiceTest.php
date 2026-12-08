@@ -70,16 +70,55 @@ final class AutoPostServiceTest extends TestCase
         self::assertSame(1, $factory->requestBody(1)['pagingSearch']['pageIndex']);
     }
 
-    public function testCompletedPastDaysAdvanceTheCursorUpToToday(): void
+    public function testCompletedPastDaysAdvanceTheCursorUpToYesterday(): void
     {
-        [$service] = $this->service([
+        [$service, $factory] = $this->service([
             self::page([self::advice('d1')], 1),
             self::page([], 0),
             self::page([self::advice('d3')], 1),
         ], 5, '2026-12-03');
         $summary = $service->process('2026-12-01');
-        self::assertSame('2026-12-03', $summary['cursor']);
+        // Today (12-03) is read, but the cursor stops at yesterday (12-02) so
+        // the next run re-reads both: UTC/local day boundary, 23:59:59 end of day.
+        self::assertSame(3, $factory->requestCount());
+        self::assertSame('2026-12-02', $summary['cursor']);
         self::assertSame([['d1'], ['d3']], $this->posted);
+    }
+
+    public function testACursorOnYesterdayReadsYesterdayAndTodayAndStays(): void
+    {
+        [$service, $factory] = $this->service([
+            self::page([self::advice('y1')], 1),
+            self::page([self::advice('t1')], 1),
+        ], 5, '2026-12-07');
+        $summary = $service->process('2026-12-06');
+        self::assertSame(2, $factory->requestCount());
+        self::assertSame('2026-12-06', $factory->requestBody(0)['receivedDateStart']);
+        self::assertSame('2026-12-07', $factory->requestBody(1)['receivedDateStart']);
+        self::assertSame('2026-12-06', $summary['cursor']);
+    }
+
+    public function testAShortPageWithFewerUniqueAdvicesThanTheTotalLeavesTheDayIncomplete(): void
+    {
+        // Advices from one 835 tie on the server's sort, so pages can overlap:
+        // page 2 repeats a1 and the day comes up one short of totalRecords.
+        $page1 = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
+        $page2 = array_map(fn ($i) => self::advice("a$i"), range(50, 59));
+        [$service, $factory] = $this->service([self::page($page1, 61), self::page($page2, 61)], 5, '2026-12-07');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(2, $factory->requestCount());
+        self::assertSame('2026-12-01', $summary['cursor']);
+        self::assertSame(59, $summary['posted']);
+    }
+
+    public function testAShortPageThatReachesTheTotalCompletesTheDay(): void
+    {
+        $page1 = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
+        $page2 = array_map(fn ($i) => self::advice("a$i"), range(51, 61));
+        [$service] = $this->service([self::page($page1, 61), self::page($page2, 61), self::page([], 0), self::page([], 0)], 5, '2026-12-03');
+        $summary = $service->process('2026-12-01');
+        self::assertSame('2026-12-02', $summary['cursor']);
+        self::assertSame(61, $summary['posted']);
     }
 
     public function testBudgetRunningOutMidDayKeepsTheCursor(): void

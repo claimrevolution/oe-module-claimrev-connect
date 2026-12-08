@@ -53,7 +53,7 @@ final class AutoPostService
      * @param callable(array<string, mixed>): array<string, mixed> $preview PaymentAdvicePostingService::preview
      * @param callable(list<array<string, mixed>>): array<string, mixed> $batchPost PaymentAdvicePostingService::batchPost
      * @param list<string> $allowed AutoPostClassifier::parseList() result
-     * @param string $today Y-m-d; the cursor never moves past it
+     * @param string $today Y-m-d; the cursor never moves past the day before it
      */
     public function __construct(
         private readonly ClaimRevApi $api,
@@ -171,6 +171,11 @@ final class AutoPostService
         }
     }
 
+    private static function nextDay(string $day, int $offset): string
+    {
+        return date('Y-m-d', strtotime($day . ' ' . sprintf('%+d', $offset) . ' day') ?: time());
+    }
+
     private static function isDate(string $value): bool
     {
         $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $value);
@@ -187,6 +192,12 @@ final class AutoPostService
         // only future days and never come back to today.
         $day = (!self::isDate($cursor) || $cursor > $this->today) ? $this->today : $cursor;
         $summary = ['cursor' => $day, 'posted' => 0, 'held' => 0, 'errors' => 0, 'newHolds' => [], 'fetchError' => ''];
+        // Today and yesterday are re-read every run: ClaimRev filters by UTC
+        // day and ends a day at 23:59:59, so an advice received late in the
+        // local day can land on a day already read. Only a completed day
+        // before yesterday moves the cursor.
+        $yesterday = self::nextDay($this->today, -1);
+        $cursor = $day;
         $budget = $this->maxPages;
         while ($budget > 0) {
             try {
@@ -200,12 +211,18 @@ final class AutoPostService
             foreach (array_chunk($advices, self::PAGE_SIZE) as $page) {
                 $this->workPage($page, $summary);
             }
-            if (!$complete || $day >= $this->today) {
+            if (!$complete) {
                 break;
             }
-            $day = date('Y-m-d', (strtotime($day . ' +1 day') ?: time()));
+            if ($day < $yesterday) {
+                $cursor = self::nextDay($day, 1);
+            }
+            if ($day >= $this->today) {
+                break;
+            }
+            $day = self::nextDay($day, 1);
         }
-        $summary['cursor'] = $day;
+        $summary['cursor'] = $cursor;
         if ($summary['fetchError'] === '') {
             $this->recheckHeld($summary);
         }
@@ -245,8 +262,18 @@ final class AutoPostService
                     $new++;
                 }
             }
-            if (count($results) < self::PAGE_SIZE || ($total > 0 && count($all) >= $total)) {
+            // With a total, the day is whole only once every advice it
+            // counts has been seen: advices from one 835 tie on the server's
+            // sort, so pages can overlap and a short last page can still
+            // leave some unread. Without one, a short page is the end.
+            $complete = $total > 0 ? count($all) >= $total : count($results) < self::PAGE_SIZE;
+            if ($complete) {
                 return [array_values($all), true, $page];
+            }
+            if (count($results) < self::PAGE_SIZE) {
+                // The last page came up short of the total. Not complete; the
+                // next run re-reads the day.
+                return [array_values($all), false, $page];
             }
             if ($new === 0) {
                 // A full page of advices already read: the pages shifted or
