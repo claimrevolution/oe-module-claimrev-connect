@@ -334,7 +334,10 @@ $totalPages = ($totalRecords > 0) ? (int) ceil($totalRecords / $pageSize) : 0;
 
                         $oeStatus = PaymentAdvicePage::getOpenEmrClaimStatus($pcn);
                         $isPosted = (bool) ($postedMap[$paymentAdviceId] ?? false);
-                        $isPostable = in_array($claimStatusCode, ['1', '2', '3', '4', '5', '22'], true) && !$isPosted;
+                        // Crossovers (19/20/21) post the same as 1/2/3, with the
+                        // crossover flag — keep in sync with
+                        // PaymentAdvicePostingService::isBatchPostable().
+                        $isPostable = in_array($claimStatusCode, ['1', '2', '3', '4', '5', '19', '20', '21', '22'], true) && !$isPosted;
                         $needsApproval = in_array($claimStatusCode, ['5', '22'], true);
                         $isDenied = ($claimStatusCode === '4' || $eraClassification === 'Denied');
 
@@ -726,8 +729,9 @@ $totalPages = ($totalRecords > 0) ? (int) ceil($totalRecords / $pageSize) : 0;
                     var id = data.paymentAdviceId || '';
                     var row = document.getElementById('row-' + id);
                     var isPosted = row && row.classList.contains('row-posted');
-                    // Include processed (1,2,3), denied (4), reversals (22), and pended (5)
-                    if (['1', '2', '3', '4', '5', '22'].indexOf(csc) !== -1 && !isPosted) {
+                    // Include processed (1,2,3), denied (4), pended (5), crossovers
+                    // (19,20,21) and reversals (22).
+                    if (['1', '2', '3', '4', '5', '19', '20', '21', '22'].indexOf(csc) !== -1 && !isPosted) {
                         postable.push(data);
                     }
                 });
