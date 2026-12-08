@@ -25,16 +25,39 @@ final class ReadyToBillRepositoryTest extends TestCase
         ReadyToBillRepository::mark(3, 9, 1, str_repeat('a', 64));
         $q = $this->lastQuery();
         self::assertStringContainsString('ON DUPLICATE KEY UPDATE', $q['sql']);
-        self::assertStringContainsString("state = 'waiting'", $q['sql']);
-        self::assertStringContainsString('attempts = 0', $q['sql']);
-        self::assertStringContainsString('state_reason = NULL', $q['sql']);
+        self::assertStringContainsString("attempts = IF(state = 'generating', attempts, 0)", $q['sql']);
+        self::assertStringContainsString("state_reason = IF(state = 'generating', state_reason, NULL)", $q['sql']);
+        self::assertStringContainsString("state = IF(state = 'generating', state, 'waiting')", $q['sql']);
         self::assertSame([3, 9, 1, str_repeat('a', 64)], $q['binds']);
+    }
+
+    public function testMarkNeverOverwritesAGeneratingRow(): void
+    {
+        // Every assigned column keeps its value when the current row is
+        // generating. state is assigned last in the same statement so the
+        // other columns' guards still see the pre-update state (MySQL
+        // evaluates ON DUPLICATE KEY UPDATE assignments left to right, and
+        // later ones see earlier ones' new values).
+        ReadyToBillRepository::mark(3, 9, 1, str_repeat('a', 64));
+        $sql = $this->lastQuery()['sql'];
+        foreach (['marked_by', 'marked_at', 'fingerprint', 'state_reason', 'attempts', 'updated_at'] as $col) {
+            self::assertStringContainsString("$col = IF(state = 'generating', $col,", $sql, $col);
+        }
+        self::assertStringEndsWith("state = IF(state = 'generating', state, 'waiting')", $sql);
     }
 
     public function testClearDeletes(): void
     {
         ReadyToBillRepository::clear(3, 9);
-        self::assertStringStartsWith('DELETE FROM mod_claimrev_ready_to_bill', $this->lastQuery()['sql']);
+        $q = $this->lastQuery();
+        self::assertStringStartsWith('DELETE FROM mod_claimrev_ready_to_bill', $q['sql']);
+        self::assertSame([3, 9], $q['binds']);
+    }
+
+    public function testClearNeverDeletesAGeneratingRow(): void
+    {
+        ReadyToBillRepository::clear(3, 9);
+        self::assertStringContainsString("AND state <> 'generating'", $this->lastQuery()['sql']);
     }
 
     public function testRecordErrorIncrementsAttempts(): void
@@ -129,7 +152,13 @@ final class ReadyToBillRepositoryTest extends TestCase
     {
         ReadyToBillRepository::markForwarded(3, 9);
         $q = $this->lastQuery();
-        self::assertSame([ReadyToBillState::FORWARDED, null, 3, 9], $q['binds']);
+        self::assertSame([ReadyToBillState::FORWARDED, 3, 9], $q['binds']);
+    }
+
+    public function testMarkForwardedNeverOverwritesAGeneratingRow(): void
+    {
+        ReadyToBillRepository::markForwarded(3, 9);
+        self::assertStringContainsString("AND state <> 'generating'", $this->lastQuery()['sql']);
     }
 
     public function testMarkGeneratingUpdatesTheWholeBatchInOneStatement(): void

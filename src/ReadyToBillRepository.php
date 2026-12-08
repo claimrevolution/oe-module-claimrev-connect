@@ -18,21 +18,42 @@ use OpenEMR\Common\Database\QueryUtils;
 
 final class ReadyToBillRepository
 {
+    /**
+     * A generating row is being read by a batch run right now (core can
+     * die() mid-generation, so nothing here may race that). The endpoint
+     * already checks find() and refuses with 409 before calling mark()/
+     * clear(), but that check and this write are not atomic — a batch run
+     * can flip the row to generating in between. Guard it here too, in the
+     * one upsert statement, so the two can never race: every assigned
+     * column keeps its current value when the current row is generating.
+     *
+     * MySQL evaluates ON DUPLICATE KEY UPDATE assignments left to right,
+     * and later assignments in the same statement see earlier ones' new
+     * values — so `state` is assigned last; every other column's
+     * `IF(state = 'generating', ...)` still reads the pre-update state.
+     */
     public static function mark(int $pid, int $encounter, int $userId, string $fingerprint): void
     {
         QueryUtils::sqlStatementThrowException(
             "INSERT INTO mod_claimrev_ready_to_bill (pid, encounter, marked_by, marked_at, fingerprint, state, attempts, updated_at) "
             . "VALUES (?, ?, ?, NOW(), ?, 'waiting', 0, NOW()) "
-            . "ON DUPLICATE KEY UPDATE marked_by = VALUES(marked_by), marked_at = NOW(), fingerprint = VALUES(fingerprint), "
-            . "state = 'waiting', state_reason = NULL, attempts = 0, updated_at = NOW()",
+            . "ON DUPLICATE KEY UPDATE "
+            . "marked_by = IF(state = 'generating', marked_by, VALUES(marked_by)), "
+            . "marked_at = IF(state = 'generating', marked_at, NOW()), "
+            . "fingerprint = IF(state = 'generating', fingerprint, VALUES(fingerprint)), "
+            . "state_reason = IF(state = 'generating', state_reason, NULL), "
+            . "attempts = IF(state = 'generating', attempts, 0), "
+            . "updated_at = IF(state = 'generating', updated_at, NOW()), "
+            . "state = IF(state = 'generating', state, 'waiting')",
             [$pid, $encounter, $userId, $fingerprint]
         );
     }
 
+    /** Never deletes a row a batch run is generating right now — see mark(). */
     public static function clear(int $pid, int $encounter): void
     {
         QueryUtils::sqlStatementThrowException(
-            'DELETE FROM mod_claimrev_ready_to_bill WHERE pid = ? AND encounter = ?',
+            "DELETE FROM mod_claimrev_ready_to_bill WHERE pid = ? AND encounter = ? AND state <> 'generating'",
             [$pid, $encounter]
         );
     }
@@ -118,9 +139,19 @@ final class ReadyToBillRepository
         );
     }
 
+    /**
+     * Own UPDATE rather than setState(): called from inside ERA posting
+     * right after a crossover queues the next level, which can race a
+     * batch run that just flipped this same row to generating. Leave a
+     * generating row alone rather than overwriting its state.
+     */
     public static function markForwarded(int $pid, int $encounter): void
     {
-        self::setState($pid, $encounter, ReadyToBillState::FORWARDED, null);
+        QueryUtils::sqlStatementThrowException(
+            "UPDATE mod_claimrev_ready_to_bill SET state = ?, state_reason = NULL, updated_at = NOW() "
+            . "WHERE pid = ? AND encounter = ? AND state <> 'generating'",
+            [ReadyToBillState::FORWARDED, $pid, $encounter]
+        );
     }
 
     public static function markRejected(int $pid, int $encounter, string $reason): void
