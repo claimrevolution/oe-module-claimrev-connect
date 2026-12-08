@@ -865,11 +865,17 @@ class PaymentAdvicePostingService
         // when a reversal handed it back to the payer.
         BillingUtilities::updateClaim(false, $pid, $encounter, -1, -1, $reopened ? 2 : 3);
 
-        // If primary was paid and secondary insurance exists, re-queue for
-        // secondary billing. Never on a reversal: money was taken back, there
-        // is nothing new to forward.
-        if ($primary && !$isReversal && SLEOB::arGetPayerID($pid, $serviceDate, 2)) {
-            SLEOB::arSetupSecondary($pid, $encounter, false, 0);
+        // After level N posts, queue level N+1 when the patient has insurance
+        // there. Never on a reversal: money was taken back, there is nothing
+        // new to forward. On a crossover the payer already forwarded the
+        // claim, so core marks it forwarded (status 6) instead of billing it.
+        $nextLevel = CrossoverDetector::nextLevelToQueue($payerType, $isReversal);
+        if ($nextLevel !== null && SLEOB::arGetPayerID($pid, $serviceDate, $nextLevel)) {
+            $crossover = CrossoverDetector::isCrossover($paymentInfo);
+            SLEOB::arSetupSecondary($pid, $encounter, false, $crossover ? 1 : 0);
+            if ($crossover) {
+                ReadyToBillRepository::markForwarded($pid, $encounter);
+            }
         }
 
         // Mark as worked on the ClaimRev side
