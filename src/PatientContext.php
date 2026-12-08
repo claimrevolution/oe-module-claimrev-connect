@@ -26,7 +26,13 @@ final class PatientContext
 {
     public static function activePid(): int
     {
-        $raw = SessionWrapperFactory::getInstance()->getActiveSession()->get('pid');
+        // OpenEMR 8.0.0-8.0.0.3 define SessionWrapperFactory without
+        // getInstance()/getActiveSession(); calling them there would fatal,
+        // so fall back to $_SESSION directly, same as on 7.x (see
+        // ModuleSession::hasModernFactory()).
+        $raw = ModuleSession::hasModernFactory()
+            ? SessionWrapperFactory::getInstance()->getActiveSession()->get('pid')
+            : ($_SESSION['pid'] ?? null);
         if (is_int($raw)) {
             return $raw > 0 ? $raw : 0;
         }

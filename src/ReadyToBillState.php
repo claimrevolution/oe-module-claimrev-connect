@@ -30,5 +30,5 @@ final class ReadyToBillState
     public const MAX_ATTEMPTS = 3;
 
     /** state_reason of a generating row: what stays visible if the run dies mid-generation. */
-    public const GENERATING_REASON = 'Claim generation was interrupted — check Billing Manager';
+    public const GENERATING_REASON = 'Claim generation in progress, or interrupted — check Billing Manager if this persists';
 }

@@ -21,9 +21,26 @@ namespace OpenEMR\Modules\ClaimRevConnector;
  */
 final class ModuleSession
 {
+    /**
+     * True only when the active SessionWrapperFactory exposes the methods
+     * this class (and CsrfHelper/PatientContext) call on it.
+     *
+     * OpenEMR 8.0.0 through 8.0.0.3 define SessionWrapperFactory with only
+     * getWrapper() -- no getInstance(), getActiveSession(), getActiveStorage()
+     * or setActiveSession(). A plain class_exists() check lets those calls
+     * through and fatals on that range, so every factory use is gated on
+     * this check instead and falls back to the legacy $_SESSION path.
+     */
+    public static function hasModernFactory(): bool
+    {
+        return class_exists(\OpenEMR\Common\Session\SessionWrapperFactory::class)
+            && method_exists(\OpenEMR\Common\Session\SessionWrapperFactory::class, 'getInstance')
+            && method_exists(\OpenEMR\Common\Session\SessionWrapperFactory::class, 'getActiveStorage');
+    }
+
     private static function wrapper(): ?\Symfony\Component\HttpFoundation\Session\SessionInterface
     {
-        if (class_exists(\OpenEMR\Common\Session\SessionWrapperFactory::class)) {
+        if (self::hasModernFactory()) {
             return \OpenEMR\Common\Session\SessionWrapperFactory::getInstance()->getActiveSession();
         }
         return null;
@@ -87,7 +104,7 @@ final class ModuleSession
      */
     public static function runWithOverrides(array $values, callable $fn): mixed
     {
-        if (class_exists(\OpenEMR\Common\Session\SessionWrapperFactory::class)) {
+        if (self::hasModernFactory()) {
             return self::runWithOverridesOnFactory($values, $fn);
         }
         return self::runWithOverridesLegacy($values, $fn);

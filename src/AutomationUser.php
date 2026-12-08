@@ -111,14 +111,25 @@ final class AutomationUser
         // ModuleSession::runWithOverrides never writes the automation user
         // into a real user's stored session (8.x write-through sessions save
         // on every set; see the Task 1-3 review, P1).
-        return ModuleSession::runWithOverrides(
-            [
-                'authUserID' => $user['id'],
-                'authUser' => $user['username'],
-                'authProvider' => $user['group'],
-                'userauthorized' => $user['authorized'],
-            ],
-            $fn
-        );
+        $overrides = [
+            'authUserID' => $user['id'],
+            'authUser' => $user['username'],
+            'authProvider' => $user['group'],
+            'userauthorized' => $user['authorized'],
+        ];
+        if (!ModuleSession::has('csrf_private_key')) {
+            // A pure cron/background run has no logged-in user, so the
+            // active session has no CSRF key. Core's per-insurance X12
+            // generator (GeneratorX12Direct::completeToFile) calls
+            // CsrfUtils::collectCsrfToken(), which throws when the session
+            // has none. A throwaway key, in the same random_bytes(32) format
+            // core's own CsrfUtils::setupCsrfKey() generates, lets that
+            // succeed. runWithOverrides never persists this into a real
+            // session, so a browser-triggered run (where a real key already
+            // exists) is unaffected -- the condition above is false and the
+            // logged-in user's real key is copied over as-is.
+            $overrides['csrf_private_key'] = random_bytes(32);
+        }
+        return ModuleSession::runWithOverrides($overrides, $fn);
     }
 }

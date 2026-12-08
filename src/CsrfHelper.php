@@ -51,11 +51,15 @@ final class CsrfHelper
     }
 
     /**
-     * Return the active session on 8.x, null on 7.x.
+     * Return the active session on 8.x, null on 7.x (and on OpenEMR
+     * 8.0.0-8.0.0.3, where SessionWrapperFactory exists but only has
+     * getWrapper() -- calling getInstance()/getActiveSession() there would
+     * fatal, so this uses the same guard ModuleSession::hasModernFactory()
+     * does and falls back to null, same as on 7.x).
      */
     private static function getSession(): mixed
     {
-        if (class_exists(\OpenEMR\Common\Session\SessionWrapperFactory::class)) {
+        if (ModuleSession::hasModernFactory()) {
             return \OpenEMR\Common\Session\SessionWrapperFactory::getInstance()->getActiveSession();
         }
         return null;

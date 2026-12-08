@@ -38,12 +38,15 @@ final class CoreClaimGenerator implements ClaimGenerator
             $logger = (new BillingProcessor(self::buildPost($claims)))->execute();
             try {
                 // Writes core's billing log (process_bills.log), as
-                // billing_process.php does after rendering. The generator's
-                // completion callback may print download JS or need a CSRF
-                // key the background run doesn't have; the log is written
-                // before the callback runs, so a throw here loses nothing.
+                // billing_process.php does after rendering. The log is
+                // written before the generator's completion callback runs,
+                // so a throw here (e.g. from a completion callback that
+                // needs a CSRF key or prints download JS) only loses that
+                // callback's side effect, not the log -- but log it, since a
+                // silent catch here would hide a real problem.
                 $logger->onLogComplete();
-            } catch (\Throwable) {
+            } catch (\Throwable $e) {
+                error_log('ClaimRev auto-bill: onLogComplete() threw: ' . $e->getMessage());
             }
             $messages = [];
             foreach ((array) $logger->bill_info() as $line) {

@@ -25,7 +25,7 @@ final class AutoBillService
 {
     public const LOCK = 'openemr.claimrev_auto_bill';
 
-    public const UNRECOVERABLE_REASON = 'Marked billed but no claim file was written — review in Billing Manager';
+    public const UNRECOVERABLE_REASON = 'Marked billed but the claim file could not be confirmed — review in Billing Manager';
 
     /** Lines of core's billing messages kept in an error reason. */
     private const REASON_MESSAGE_LINES = 3;
@@ -193,13 +193,16 @@ final class AutoBillService
             return $summary;
         }
 
+        // Read before markGenerating() so a DB error here can't strand the
+        // batch marked generating with no attempt ever made on it.
+        $since = ($this->dbNow)();
         // Visible (and never picked up again) if core die()s or the process is
         // killed mid-generation; every outcome below overwrites it.
         ReadyToBillRepository::markGenerating(array_map(
             static fn (array $c): array => ['pid' => $c['pid'], 'encounter' => $c['encounter']],
             $batch
         ));
-        [$batchRun, $batchMessages] = $this->attempt($batch);
+        [$batchRun, $batchMessages] = $this->attempt($batch, $since);
         $failed = [];
         foreach ($batch as $claim) {
             if (!$this->recordOutcome($claim, $batchRun['since'], $summary)) {
@@ -261,11 +264,14 @@ final class AutoBillService
 
     /**
      * @param list<array{pid: int, encounter: int, partnerId: int, payerId: int, level: int}> $claims
+     * @param ?string $since Pre-read dbNow() for the batch call, read before
+     *                       the rows were marked generating. Omitted (null)
+     *                       for per-retry calls, which read a fresh dbNow().
      * @return array{0: array{since: string, error: string}, 1: list<string>}
      */
-    private function attempt(array $claims): array
+    private function attempt(array $claims, ?string $since = null): array
     {
-        $since = ($this->dbNow)();
+        $since ??= ($this->dbNow)();
         try {
             $messages = $this->generator->generate($claims);
             return [['since' => $since, 'error' => ''], $messages];

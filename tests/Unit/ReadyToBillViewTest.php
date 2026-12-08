@@ -113,6 +113,6 @@ final class ReadyToBillViewTest extends TestCase
     public function testGeneratingShowsTheInterruptedLabel(): void
     {
         $d = ReadyToBillView::describe(['state' => ReadyToBillState::GENERATING, 'fingerprint' => 'x'], 'x');
-        self::assertSame(['status' => 'generating', 'label' => 'Claim generation was interrupted — check Billing Manager'], $d);
+        self::assertSame(['status' => 'generating', 'label' => 'Claim generation in progress, or interrupted — check Billing Manager if this persists'], $d);
     }
 }
