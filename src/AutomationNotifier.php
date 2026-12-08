@@ -23,6 +23,8 @@ use OpenEMR\Core\OEGlobalsBag;
  */
 final class AutomationNotifier
 {
+    private const MAX_LINES = 50;
+
     /** @param list<string> $lines */
     public static function send(string $title, array $lines): void
     {
@@ -48,7 +50,12 @@ final class AutomationNotifier
             $recipients = ['admin'];
         }
 
-        $text = 'ClaimRev: ' . $title . "\n\n- " . implode("\n- ", $lines);
+        // A first run over a long lookback can hold hundreds of ERAs; the
+        // message points at the held list, it does not replace it.
+        $text = 'ClaimRev: ' . $title . "\n\n- " . implode("\n- ", array_slice($lines, 0, self::MAX_LINES));
+        if (count($lines) > self::MAX_LINES) {
+            $text .= "\n…and " . (count($lines) - self::MAX_LINES) . ' more';
+        }
         try {
             foreach ($recipients as $recipient) {
                 addPnote(0, $text, 0, 1, 'ClaimRev', $recipient, '', 'New', 'claimrev-automation');

@@ -34,6 +34,23 @@ final class AutomationNotifierTest extends TestCase
         self::assertSame('New', \ClaimRevStubState::$pnotes[0]['message_status']);
     }
 
+    public function testALongListIsCutAtFiftyLines(): void
+    {
+        $lines = array_map(fn ($i) => "ERA e$i: unmatched", range(1, 53));
+        AutomationNotifier::send('ERAs held for review', $lines);
+        $text = \ClaimRevStubState::$pnotes[0]['text'];
+        self::assertStringContainsString('- ERA e50: unmatched', $text);
+        self::assertStringNotContainsString('ERA e51:', $text);
+        self::assertStringEndsWith("\n…and 3 more", $text);
+        self::assertSame(50, substr_count($text, "\n- "));
+    }
+
+    public function testExactlyFiftyLinesHasNoMoreNote(): void
+    {
+        AutomationNotifier::send('ERAs held for review', array_map(fn ($i) => "line $i", range(1, 50)));
+        self::assertStringNotContainsString('more', \ClaimRevStubState::$pnotes[0]['text']);
+    }
+
     public function testDefaultsToAdmin(): void
     {
         AutomationNotifier::send('ERA auto-post', ['x']);
