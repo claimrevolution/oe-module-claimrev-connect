@@ -133,7 +133,15 @@ class ClaimStatusSyncService
 
             // Show the rejection on the auto-bill dashboard. Display only:
             // nothing is re-sent until someone fixes the claim and re-flags it.
-            ReadyToBillRepository::markRejected($pid, $encounter, trim($statusName . ' ' . $processFile));
+            // Guarded against a Throwable: if 2.3.0 files are deployed before
+            // the upgrade creates mod_claimrev_ready_to_bill, this would
+            // otherwise throw after the real sync work above already
+            // succeeded.
+            try {
+                ReadyToBillRepository::markRejected($pid, $encounter, self::buildRejectedReason($statusName, $errorMessage));
+            } catch (\Throwable $e) {
+                error_log('oe-module-claimrev-connect: markRejected failed: ' . $e->getMessage());
+            }
 
             return [
                 'success' => true,
@@ -241,6 +249,20 @@ class ClaimStatusSyncService
             'success' => true,
             'message' => 'Claim requeued for billing (pid=' . $pid . ', encounter=' . $encounter . ')',
         ];
+    }
+
+    /**
+     * The Ready-to-bill dashboard's rejection reason text.
+     *
+     * $errorMessage is often empty — ClaimRev's statusName alone ("Rejected")
+     * is the only detail available. Appending $processFile (which falls back
+     * to statusName when there is no error message — see syncStatus()) would
+     * duplicate it ("Rejected Rejected"), so the error message is appended
+     * only when there is one to add.
+     */
+    public static function buildRejectedReason(string $statusName, string $errorMessage): string
+    {
+        return $errorMessage !== '' ? $statusName . ': ' . $errorMessage : $statusName;
     }
 
     /**
