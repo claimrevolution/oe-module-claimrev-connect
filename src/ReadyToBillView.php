@@ -52,7 +52,12 @@ final class ReadyToBillView
             ReadyToBillState::FORWARDED => ['status' => 'forwarded', 'label' => xl('Forwarded by the primary payer (crossover)')],
             ReadyToBillState::SKIPPED => ['status' => $state, 'label' => sprintf(xl('Skipped: %s'), $reason)],
             ReadyToBillState::ERROR => ['status' => $state, 'label' => sprintf(xl('Error: %s'), $reason)],
-            ReadyToBillState::REJECTED => ['status' => $state, 'label' => sprintf(xl('Rejected: %s'), $reason)],
+            // Core's denied status leaves the lines billed: marking ready
+            // again without Re-Open would only be skipped.
+            ReadyToBillState::REJECTED => [
+                'status' => $state,
+                'label' => sprintf(xl('Rejected: %s — re-open the claim in Billing Manager, fix it, then mark ready again'), $reason),
+            ],
             ReadyToBillState::GENERATING => ['status' => $state, 'label' => xl('Claim generation in progress, or interrupted — check Billing Manager if this persists')],
             default => ['status' => 'not_marked', 'label' => xl('Not marked ready to bill')],
         };

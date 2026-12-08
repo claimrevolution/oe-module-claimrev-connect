@@ -55,6 +55,7 @@ final class AutoBillServiceTest extends TestCase
             fn (int $pid, int $enc, int $partner): array => ($this->facts["$pid-$enc"] ?? []) + [
                 'fingerprint' => 'fp', 'totalLines' => 1, 'unbilledLines' => 1, 'level' => 1, 'payerId' => 12,
                 'payerPartnerId' => 4, 'claimRevPartnerId' => $partner, 'missingNpi' => [], 'institutional' => false,
+                'denied' => false,
             ],
             function (int $pid, int $enc, string $since): array {
                 $this->verifiedSince[] = $since;

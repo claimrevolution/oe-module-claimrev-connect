@@ -25,6 +25,7 @@ final class AutoBillCheckTest extends TestCase
             'claimRevPartnerId' => 4,
             'missingNpi' => [],
             'institutional' => false,
+            'denied' => false,
         ];
     }
 
@@ -133,5 +134,46 @@ final class AutoBillCheckTest extends TestCase
     {
         $d = AutoBillCheck::evaluate(self::row(), self::facts(['fingerprint' => 'bbbb', 'payerId' => 0]));
         self::assertSame(AutoBillCheck::HOLD, $d['action']);
+    }
+
+    public function testReflaggedDeniedClaimIsSkippedWithAReOpenHintNotBilledManually(): void
+    {
+        // Core status 7 (denied) leaves billing.billed = 1, so a rejected
+        // claim marked ready again without Re-Open has nothing unbilled.
+        $d = AutoBillCheck::evaluate(self::row(), self::facts(['unbilledLines' => 0, 'denied' => true]));
+        self::assertSame([AutoBillCheck::SKIP, AutoBillCheck::DENIED_REASON], [$d['action'], $d['reason']]);
+        self::assertSame(
+            'Claim is marked denied — re-open it in Billing Manager, then mark ready again',
+            AutoBillCheck::DENIED_REASON
+        );
+    }
+
+    public function testErroredDeniedClaimGetsTheSameHint(): void
+    {
+        $d = AutoBillCheck::evaluate(self::row(ReadyToBillState::ERROR), self::facts(['unbilledLines' => 0, 'denied' => true]));
+        self::assertSame(AutoBillCheck::DENIED_REASON, $d['reason']);
+    }
+
+    public function testSentDeniedClaimWithNothingDueIsStillLeftAlone(): void
+    {
+        $d = AutoBillCheck::evaluate(self::row(ReadyToBillState::SENT, 1), self::facts(['unbilledLines' => 0, 'denied' => true]));
+        self::assertSame(AutoBillCheck::NONE, $d['action']);
+    }
+
+    public function testDeniedClaimThatWasReOpenedIsGenerated(): void
+    {
+        // Re-Open writes a new status-1 claims version, so denied is false
+        // again by the time lines are unbilled; but even if it were stale,
+        // unbilled lines on a re-flagged row mean send.
+        $d = AutoBillCheck::evaluate(self::row(), self::facts(['denied' => true]));
+        self::assertSame(AutoBillCheck::GENERATE, $d['action']);
+    }
+
+    public function testReopenedReasonCoversNewChargesToo(): void
+    {
+        self::assertSame(
+            'New or re-opened charges after the claim was sent — bill manually',
+            AutoBillCheck::REOPENED_REASON
+        );
     }
 }

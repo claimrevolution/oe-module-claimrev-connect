@@ -115,4 +115,13 @@ final class AutoBillFactsTest extends TestCase
         );
         self::assertSame([], AutoBillFacts::missingNpi('1', '2', [], '4'));
     }
+
+    public function testIsDeniedOnlyForALatestClaimAtStatus7(): void
+    {
+        self::assertTrue(AutoBillFacts::isDenied(['status' => '7', 'payer_type' => '1']));
+        self::assertTrue(AutoBillFacts::isDenied(['status' => 7]));
+        self::assertFalse(AutoBillFacts::isDenied(['status' => '2']));
+        self::assertFalse(AutoBillFacts::isDenied(['status' => '1']));
+        self::assertFalse(AutoBillFacts::isDenied(false));
+    }
 }

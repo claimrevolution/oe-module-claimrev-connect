@@ -25,12 +25,23 @@ final class AutoBillCheck
     public const HOLD = 'hold';
     public const NONE = 'none';
 
-    public const REOPENED_REASON = 'Re-opened in Billing Manager, bill manually';
+    /**
+     * A sent row with unbilled lines at a level already sent: someone used
+     * Re-Open in Billing Manager, or added charges after the claim went out.
+     */
+    public const REOPENED_REASON = 'New or re-opened charges after the claim was sent — bill manually';
+
+    /**
+     * Core's denied status (claims.status 7) leaves billing.billed = 1, so a
+     * rejected claim marked ready again without Re-Open has nothing unbilled.
+     */
+    public const DENIED_REASON = 'Claim is marked denied — re-open it in Billing Manager, then mark ready again';
 
     /**
      * @param array{state: string, fingerprint: string, sentLevel: int} $row sentLevel: highestSentLevel()
      * @param array{fingerprint: string, totalLines: int, unbilledLines: int, level: int, payerId: int,
-     *              payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool} $facts
+     *              payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool,
+     *              denied: bool} $facts
      * @return array{action: string, reason: string}
      */
     public static function evaluate(array $row, array $facts): array
@@ -39,13 +50,15 @@ final class AutoBillCheck
             return ['action' => self::SKIP, 'reason' => 'No billable lines'];
         }
         if ($facts['unbilledLines'] === 0) {
-            return $row['state'] === ReadyToBillState::SENT
-                ? ['action' => self::NONE, 'reason' => '']
-                : ['action' => self::SKIP, 'reason' => 'Billed manually'];
+            if ($row['state'] === ReadyToBillState::SENT) {
+                return ['action' => self::NONE, 'reason' => ''];
+            }
+            return ['action' => self::SKIP, 'reason' => $facts['denied'] ? self::DENIED_REASON : 'Billed manually'];
         }
         // A sent row only goes out again when core queued it for a later
         // payer. Unbilled lines at a level already sent mean someone used
-        // Re-Open in Billing Manager; resending would bill that payer twice.
+        // Re-Open in Billing Manager or added charges; resending would bill
+        // that payer twice.
         if ($row['state'] === ReadyToBillState::SENT && $facts['level'] <= $row['sentLevel']) {
             return ['action' => self::SKIP, 'reason' => self::REOPENED_REASON];
         }

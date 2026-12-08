@@ -171,7 +171,7 @@ final class AutoBillService
             $pid = TypeCoerce::asInt($row['pid'] ?? 0);
             $encounter = TypeCoerce::asInt($row['encounter'] ?? 0);
             $state = TypeCoerce::asString($row['state'] ?? '');
-            /** @var array{fingerprint: string, totalLines: int, unbilledLines: int, level: int, payerId: int, payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool} $facts */
+            /** @var array{fingerprint: string, totalLines: int, unbilledLines: int, level: int, payerId: int, payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool, denied: bool} $facts */
             $facts = ($this->loadFacts)($pid, $encounter, $this->claimRevPartnerId);
             $decision = AutoBillCheck::evaluate(
                 [

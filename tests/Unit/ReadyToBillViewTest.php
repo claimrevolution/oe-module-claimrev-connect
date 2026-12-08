@@ -115,4 +115,16 @@ final class ReadyToBillViewTest extends TestCase
         $d = ReadyToBillView::describe(['state' => ReadyToBillState::GENERATING, 'fingerprint' => 'x'], 'x');
         self::assertSame(['status' => 'generating', 'label' => 'Claim generation in progress, or interrupted — check Billing Manager if this persists'], $d);
     }
+
+    public function testRejectedLabelSaysToReOpenBeforeMarkingReadyAgain(): void
+    {
+        $d = ReadyToBillView::describe(
+            self::row(['state' => ReadyToBillState::REJECTED, 'state_reason' => 'Invalid member id']),
+            self::FP
+        );
+        self::assertSame(
+            'Rejected: Invalid member id — re-open the claim in Billing Manager, fix it, then mark ready again',
+            $d['label']
+        );
+    }
 }

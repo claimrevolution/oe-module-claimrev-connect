@@ -45,7 +45,8 @@ final class AutoBillFacts
 
     /**
      * @return array{fingerprint: string, totalLines: int, unbilledLines: int, level: int, payerId: int,
-     *               payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool}
+     *               payerPartnerId: int, claimRevPartnerId: int, missingNpi: list<string>, institutional: bool,
+     *               denied: bool}
      */
     public static function load(int $pid, int $encounter, int $claimRevPartnerId): array
     {
@@ -134,7 +135,19 @@ final class AutoBillFacts
             // A saved UB04 form on any claim version, or a line core targeted
             // at the UB04, means the practice bills this encounter institutionally.
             'institutional' => $institutional,
+            'denied' => self::isDenied($claim),
         ];
+    }
+
+    /**
+     * Whether the latest claims version is core's denied status (7), which
+     * leaves the lines billed until someone uses Re-Open.
+     *
+     * @param array<string, mixed>|false $latestClaim Latest claims version, or false if none
+     */
+    public static function isDenied(array|false $latestClaim): bool
+    {
+        return $latestClaim !== false && TypeCoerce::asInt($latestClaim['status'] ?? 0) === 7;
     }
 
     /**
