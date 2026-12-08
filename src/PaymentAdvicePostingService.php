@@ -667,7 +667,17 @@ class PaymentAdvicePostingService
         }
 
         try {
-            return self::postWithinLock($paymentData, $skipMarkWorked, $approved);
+            $result = self::postWithinLock($paymentData, $skipMarkWorked, $approved);
+            if ($paymentAdviceIdForLock !== '' && ($result['success'] || str_starts_with($result['message'], 'Already posted'))) {
+                // Posted (here or before): any ERA auto-post hold for it is done.
+                try {
+                    EraExceptionRepository::clear($paymentAdviceIdForLock);
+                } catch (\Throwable $e) {
+                    // The table may not exist yet (before the upgrade that adds it).
+                    error_log('ClaimRev Connect: could not clear ERA exception row for ' . $paymentAdviceIdForLock . ': ' . $e->getMessage());
+                }
+            }
+            return $result;
         } finally {
             if ($heldLock) {
                 QueryUtils::sqlStatementThrowException(

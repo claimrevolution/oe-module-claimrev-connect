@@ -85,6 +85,61 @@ final class PaymentAdvicePostingServiceTest extends TestCase
         }
     }
 
+    // --- post(): ERA auto-post exception rows ---------------------------------
+
+    /** @return array<string, mixed> */
+    private static function postableAdvice(): array
+    {
+        return ['paymentAdviceId' => 'pa-1', 'paymentInfo' => ['patientControlNumber' => '9103-629321043', 'claimStatusCode' => '1']];
+    }
+
+    /** @return list<array<int|string, mixed>> */
+    private static function exceptionClears(): array
+    {
+        return array_column(array_values(array_filter(
+            \ClaimRevStubState::$queries,
+            fn ($q) => str_starts_with($q['sql'], 'DELETE FROM mod_claimrev_era_exceptions')
+        )), 'binds');
+    }
+
+    public function testAnAlreadyPostedManualPostClearsTheAutoPostExceptionRow(): void
+    {
+        \ClaimRevStubState::reset();
+        // GET_LOCK, then isAlreadyPosted() finds the session.
+        \ClaimRevStubState::$queryResults = [1, 7];
+
+        $result = PaymentAdvicePostingService::post(self::postableAdvice());
+
+        self::assertStringStartsWith('Already posted', $result['message']);
+        self::assertSame([['pa-1']], self::exceptionClears());
+        $last = end(\ClaimRevStubState::$queries);
+        self::assertIsArray($last);
+        self::assertSame('DO RELEASE_LOCK(?)', $last['sql']);
+    }
+
+    public function testAMissingExceptionTableDoesNotFailThePost(): void
+    {
+        // Before the upgrade that adds mod_claimrev_era_exceptions.
+        \ClaimRevStubState::reset();
+        \ClaimRevStubState::$queryResults = [1, 7, new \RuntimeException("Table 'mod_claimrev_era_exceptions' doesn't exist")];
+
+        $result = PaymentAdvicePostingService::post(self::postableAdvice());
+
+        self::assertStringStartsWith('Already posted', $result['message']);
+    }
+
+    public function testAFailedManualPostLeavesTheExceptionRow(): void
+    {
+        \ClaimRevStubState::reset();
+        // GET_LOCK, three duplicate checks find nothing, encounter not found.
+        \ClaimRevStubState::$queryResults = [1, null, 0, 0, false];
+
+        $result = PaymentAdvicePostingService::post(self::postableAdvice());
+
+        self::assertFalse($result['success']);
+        self::assertSame([], self::exceptionClears());
+    }
+
     // --- isAlreadyPosted(): denials ------------------------------------------
 
     public function testARecordedDenialCountsAsAlreadyPosted(): void
