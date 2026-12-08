@@ -64,19 +64,48 @@ mark and clear endpoints need a logged-in user with billing ACL and a CSRF token
 
 ## The buttons
 
-**Encounter screen.** Listen for `EncounterButtonEvent` and add a **Ready to bill** button that shows
-the current state: *Not marked*, *Ready — marked by X on date*, *Changed since Ready*, *Sent*.
+**Encounter screen.** The encounter page (`interface/patient_file/encounter/forms.php`) fires
+`EncounterFormsListRenderEvent::EVENT_SECTION_RENDER_PRE`; the listener echoes an empty host
+`<div data-encounter="N">` that the module JS fills with a **Ready to bill** button showing the current
+state: *Not marked*, *Ready — marked by X on date*, *Changed since Ready*, *Sent*. (`EncounterButtonEvent`
+exists in core but is never dispatched.) No host is rendered for a group encounter, or in review mode
+(`?review_id=`) when the reviewed encounter isn't the session's.
 
-**Fee sheet.** The fee sheet fires no events of its own, but it calls `Header::setupHeader()`
-(`interface/forms/fee_sheet/new.php`), which fires `ScriptFilterEvent`. When the script path is
-`forms/fee_sheet/new.php`, add a module JS file. The script:
+**Fee sheet.** The fee sheet fires no events of its own, but it calls `Header::setupHeader()`, which fires
+`ScriptFilterEvent`. The fee sheet normally opens through `interface/patient_file/encounter/load_form.php`
+(new) or `view_form.php` (existing) with `formname=fee_sheet`; its own form posts go to
+`interface/forms/fee_sheet/new.php`. The listener adds the module JS on all three (and on the encounter
+page), reading the script name from the event's context (falling back to `$_SERVER['SCRIPT_NAME']`). The
+script:
 
-- adds **Ready to bill** and **Save & mark ready** next to the fee sheet's Save button. *Save & mark
-  ready* saves first, then marks, so the fingerprint is taken from the saved lines;
+- adds **Ready to bill** and **Save & mark ready** next to the fee sheet's **Save Current** button. *Save &
+  mark ready* saves first, then marks, so the fingerprint is taken from the saved lines;
 - shows the same state as the encounter button;
 - finds the page elements with selectors kept in one place in the script. If the selectors don't match,
   it adds nothing and logs to the console. It must never break the fee sheet. The fee sheet is part of
   every supported-version check.
+
+**Right encounter.** The panel always acts on the session encounter. The script URL carries it
+(`ready-to-bill.js?encounter=N`; core appends its `&v=` cache buster after an existing `?`) and the script
+sends it on every request; the endpoint answers 409 when it isn't the session's. The script is not added
+when `load_form.php`/`view_form.php` is given an `?encounter=` other than the session's (core lets that
+override the encounter the fee sheet edits), nor in encounter-page review mode for another encounter.
+
+**Webroot.** `Header::createElement()` does not prefix the webroot, so module asset URLs are built at
+runtime as webroot + `/interface/modules/custom_modules/<module folder>/…`; installs served under a path
+such as `/openemr` load the panel too.
+
+**Save then mark.** *Save & mark ready* adds a hidden `claimrev_mark_ready=<encounter>` field to the fee
+sheet form and clicks **Save Current**, so core's `validate()` still runs; if it blocks, nothing is posted
+and nothing is marked, and the field is removed again. On the reloaded `new.php` the listener adds
+`mark_after_save=1` to the script URL only when the post had `bn_save_stay`, the field equals the session
+encounter, and core's `$alertmsg` is empty (a checksum conflict sets it and skips the save). The script
+marks on load only when that flag is present.
+
+**Re-marking.** **Ready to bill** stays available on a *Sent* or *Forwarded* encounter behind a
+confirmation, because re-marking a sent encounter resends it. It is hidden while a file is *generating*.
+Buttons are disabled while a request is in flight; a refused action keeps the panel and shows the
+server's message.
 
 Both hooks are wrapped in a `Throwable` fault boundary (see the module-render-fault lesson from
 v2.1.5 and v2.1.7).
