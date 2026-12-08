@@ -48,6 +48,10 @@ $isTestModeEnabled = $bootstrap->getGlobalConfig()->isTestModeEnabled();
 // the ClaimRev side. Brokered entirely by the global; no per-call opt-in.
 $skipMarkWorked = $isTestModeEnabled;
 
+// ClaimRev searches only about the last 90 days unless a received-date start
+// is sent, so re-fetching an older advice by id would come back not found.
+$fetchByIdStart = '2000-01-01';
+
 $mode = ModuleInput::postString('mode', 'single');
 
 if ($mode === 'batch') {
@@ -64,7 +68,7 @@ if ($mode === 'batch') {
         if (!is_string($id) || $id === '') {
             continue;
         }
-        $advice = PaymentAdvicePage::getPaymentAdviceById($id);
+        $advice = PaymentAdvicePage::getPaymentAdviceById($id, $fetchByIdStart);
         if ($advice !== null) {
             $paymentDataList[] = $advice;
         }
@@ -82,7 +86,7 @@ if ($paymentAdviceId === '') {
     exit;
 }
 
-$paymentData = PaymentAdvicePage::getPaymentAdviceById($paymentAdviceId);
+$paymentData = PaymentAdvicePage::getPaymentAdviceById($paymentAdviceId, $fetchByIdStart);
 if ($paymentData === null) {
     http_response_code(404);
     echo json_encode(['error' => 'Payment advice not found']);

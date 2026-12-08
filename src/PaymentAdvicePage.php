@@ -120,11 +120,12 @@ class PaymentAdvicePage
      *
      * No catch by design, matching today's behaviour.
      *
+     * @param string|null $receivedDateStart See fetchPaymentAdviceById()
      * @return array<string, mixed>|null
      */
-    public static function getPaymentAdviceById(string $paymentAdviceId): ?array
+    public static function getPaymentAdviceById(string $paymentAdviceId, ?string $receivedDateStart = null): ?array
     {
-        return (new self(ClaimRevApi::makeFromGlobals()))->fetchPaymentAdviceById($paymentAdviceId);
+        return (new self(ClaimRevApi::makeFromGlobals()))->fetchPaymentAdviceById($paymentAdviceId, $receivedDateStart);
     }
 
     /**
@@ -135,9 +136,13 @@ class PaymentAdvicePage
      * account. Used by the post endpoint to re-fetch authoritative payment
      * data instead of trusting the browser-supplied JSON.
      *
+     * @param string|null $receivedDateStart Y-m-d. ClaimRev searches only from
+     *     about 90 days back (the first of that month) when none is sent, so an
+     *     older advice comes back as not found. Pass an early date (callers use
+     *     '2000-01-01') when the advice may be older than that.
      * @return array<string, mixed>|null
      */
-    public function fetchPaymentAdviceById(string $paymentAdviceId): ?array
+    public function fetchPaymentAdviceById(string $paymentAdviceId, ?string $receivedDateStart = null): ?array
     {
         if ($paymentAdviceId === '') {
             return null;
@@ -145,6 +150,7 @@ class PaymentAdvicePage
 
         $model = new PaymentAdviceSearchModel();
         $model->paymentAdviceId = $paymentAdviceId;
+        $model->receivedDateStart = $receivedDateStart;
         $model->pagingSearch->pageIndex = 0;
         $model->pagingSearch->pageSize = 1;
 

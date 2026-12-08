@@ -36,6 +36,23 @@ final class PaymentAdvicePageTest extends TestCase
         self::assertSame('pa-1', $result['paymentAdviceId']);
     }
 
+    public function testFetchPaymentAdviceByIdSendsTheReceivedDateStartWhenGiven(): void
+    {
+        // Without a start date ClaimRev searches only about the last 90 days,
+        // so an older advice would come back as not found.
+        $factory = new MockApiFactory([
+            new Response(200, ['Content-Type' => 'application/json'], '{"results":[],"totalRecords":0}'),
+            new Response(200, ['Content-Type' => 'application/json'], '{"results":[],"totalRecords":0}'),
+        ]);
+        $page = new PaymentAdvicePage($factory->api);
+
+        $page->fetchPaymentAdviceById('pa-1', '2000-01-01');
+        $page->fetchPaymentAdviceById('pa-1');
+
+        self::assertSame('2000-01-01', $factory->requestBody(0)['receivedDateStart']);
+        self::assertNull($factory->requestBody(1)['receivedDateStart'] ?? null);
+    }
+
     public function testFetchPaymentAdviceByIdRejectsAMismatchedRow(): void
     {
         // Defensive re-check: the server filter is authoritative, but a bug

@@ -55,6 +55,19 @@ final class EraExceptionRepository
         );
     }
 
+    /**
+     * Move a row to the back of the recheck queue without changing it. For a
+     * held advice ClaimRev did not return: it stays held, but must not hold a
+     * recheck slot ahead of every other row on each run.
+     */
+    public static function touch(string $paymentAdviceId): void
+    {
+        QueryUtils::sqlStatementThrowException(
+            'UPDATE mod_claimrev_era_exceptions SET last_seen_at = NOW() WHERE payment_advice_id = ?',
+            [$paymentAdviceId]
+        );
+    }
+
     /** @return list<string> Oldest-seen first, excluding post errors that used up their retries. */
     public static function forRecheck(int $limit): array
     {

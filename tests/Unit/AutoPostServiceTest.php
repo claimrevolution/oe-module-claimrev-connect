@@ -277,7 +277,7 @@ final class AutoPostServiceTest extends TestCase
         self::assertCount(1, self::queriesLike('INSERT INTO mod_claimrev_era_exceptions'));
     }
 
-    public function testRecheckPostsClearedAdvicesAndClearsGoneOnes(): void
+    public function testRecheckPostsClearedAdvicesClearsWorkedOnesAndLeavesMissingOnes(): void
     {
         $worked = self::advice('worked');
         $worked['paymentInfo']['isWorked'] = true;
@@ -291,10 +291,16 @@ final class AutoPostServiceTest extends TestCase
         $summary = $service->process('2026-12-01');
         self::assertSame(4, $factory->requestCount());
         self::assertSame('old', $factory->requestBody(1)['paymentAdviceId']);
+        // Held advices can be older than ClaimRev's default ~90-day window.
+        self::assertSame('2000-01-01', $factory->requestBody(1)['receivedDateStart']);
         self::assertSame([['old']], $this->posted);
         self::assertSame(1, $summary['posted']);
+        // A missing advice is not proof it was worked: its row stays (touched
+        // so it rotates to the back of the recheck queue); only isWorked clears.
         $clears = array_values(array_filter(\ClaimRevStubState::$queries, fn ($q) => str_starts_with($q['sql'], 'DELETE FROM mod_claimrev_era_exceptions')));
-        self::assertSame([['old'], ['gone'], ['worked']], array_column($clears, 'binds'));
+        self::assertSame([['old'], ['worked']], array_column($clears, 'binds'));
+        $touches = self::queriesLike('UPDATE mod_claimrev_era_exceptions SET last_seen_at');
+        self::assertSame([['gone']], array_column($touches, 'binds'));
     }
 
     public function testRecheckStopsAfterRepeatedFetchFailures(): void

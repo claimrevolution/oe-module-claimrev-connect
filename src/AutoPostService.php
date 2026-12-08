@@ -35,6 +35,8 @@ final class AutoPostService
     private const RECHECK_LIMIT = 50;
     /** Consecutive recheck fetch failures after which the recheck stops for this run. */
     private const RECHECK_MAX_FAILURES = 3;
+    /** Received-date start for re-fetching a held advice by id; see PaymentAdvicePage::fetchPaymentAdviceById(). */
+    private const FETCH_BY_ID_START = '2000-01-01';
     /** Consecutive failed runs that send one "cannot reach ClaimRev" notice. */
     private const FETCH_FAILURE_NOTICE_AT = 3;
 
@@ -409,12 +411,13 @@ final class AutoPostService
     {
         $page = new PaymentAdvicePage($this->api);
         $failures = 0;
+        $missing = [];
         foreach (EraExceptionRepository::forRecheck(self::RECHECK_LIMIT) as $id) {
             if ($id === '' || isset($this->handled[$id])) {
                 continue;
             }
             try {
-                $advice = $page->fetchPaymentAdviceById($id);
+                $advice = $page->fetchPaymentAdviceById($id, self::FETCH_BY_ID_START);
             } catch (ClaimRevException $e) {
                 // Leave the row for the next run. Several in a row means
                 // ClaimRev is down; stop instead of making 50 failing calls.
@@ -423,19 +426,32 @@ final class AutoPostService
                     ['paymentAdviceId' => $id, 'error' => $e->getMessage()]
                 );
                 if (++$failures >= self::RECHECK_MAX_FAILURES) {
-                    return;
+                    break;
                 }
                 continue;
             }
             $failures = 0;
-            $info = $advice !== null && is_array($advice['paymentInfo'] ?? null) ? $advice['paymentInfo'] : [];
-            if ($advice === null || TypeCoerce::asBool($info['isWorked'] ?? false)) {
-                // Gone, or worked elsewhere (posted by hand, dismissed in ClaimRev).
+            if ($advice === null) {
+                // Not returned is not proof it was worked (a search filter or
+                // account change can hide it). Keep it held for a person, but
+                // let the other rows have their turn at the recheck.
+                EraExceptionRepository::touch($id);
+                $missing[] = $id;
+                continue;
+            }
+            $info = is_array($advice['paymentInfo'] ?? null) ? $advice['paymentInfo'] : [];
+            if (TypeCoerce::asBool($info['isWorked'] ?? false)) {
+                // Worked elsewhere (posted by hand, dismissed in ClaimRev).
                 EraExceptionRepository::clear($id);
-                $this->handled[$id] = true;
                 continue;
             }
             $this->workPage([$advice], $summary);
+        }
+        if ($missing !== []) {
+            ServiceContainer::getLogger()->warning(
+                'ClaimRev auto-post: held ERAs not returned by ClaimRev were left held',
+                ['paymentAdviceIds' => $missing]
+            );
         }
     }
 }

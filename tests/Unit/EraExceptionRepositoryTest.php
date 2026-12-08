@@ -87,6 +87,13 @@ final class EraExceptionRepositoryTest extends TestCase
         self::assertFalse(EraExceptionRepository::exists('pa-2'));
     }
 
+    public function testTouchMovesTheRowToTheBackOfTheRecheckQueue(): void
+    {
+        EraExceptionRepository::touch('pa-1');
+        self::assertStringStartsWith('UPDATE mod_claimrev_era_exceptions SET last_seen_at = NOW()', \ClaimRevStubState::$queries[0]['sql']);
+        self::assertSame(['pa-1'], \ClaimRevStubState::$queries[0]['binds']);
+    }
+
     public function testClear(): void
     {
         EraExceptionRepository::clear('pa-1');
