@@ -60,6 +60,20 @@ final class ReadyToBillRepositoryTest extends TestCase
         self::assertStringContainsString("AND state <> 'generating'", $this->lastQuery()['sql']);
     }
 
+    public function testClearReturnsTrueWhenARowWasDeleted(): void
+    {
+        // First value is sqlStatementThrowException's own (unused) return;
+        // the second is what QueryUtils::affectedRows() hands back.
+        \ClaimRevStubState::$queryResults = [true, 1];
+        self::assertTrue(ReadyToBillRepository::clear(3, 9));
+    }
+
+    public function testClearReturnsFalseWhenNoRowMatched(): void
+    {
+        \ClaimRevStubState::$queryResults = [true, 0];
+        self::assertFalse(ReadyToBillRepository::clear(3, 9));
+    }
+
     public function testRecordErrorIncrementsAttempts(): void
     {
         ReadyToBillRepository::recordError(3, 9, 'boom');

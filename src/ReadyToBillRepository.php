@@ -49,13 +49,19 @@ final class ReadyToBillRepository
         );
     }
 
-    /** Never deletes a row a batch run is generating right now — see mark(). */
-    public static function clear(int $pid, int $encounter): void
+    /**
+     * Never deletes a row a batch run is generating right now — see mark().
+     *
+     * @return bool True if a row was deleted; false if there was no row, or
+     *              the row was left alone because it is generating.
+     */
+    public static function clear(int $pid, int $encounter): bool
     {
         QueryUtils::sqlStatementThrowException(
             "DELETE FROM mod_claimrev_ready_to_bill WHERE pid = ? AND encounter = ? AND state <> 'generating'",
             [$pid, $encounter]
         );
+        return QueryUtils::affectedRows() > 0;
     }
 
     /** @return array<string, mixed>|null The row plus marked_by_username. */

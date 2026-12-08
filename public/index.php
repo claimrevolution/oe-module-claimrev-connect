@@ -20,12 +20,14 @@ require_once "../../../../globals.php";
 use OpenEMR\Common\Acl\AccessDeniedHelper;
 use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Core\Header;
+use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Modules\ClaimRevConnector\AutomationDashboardService;
 use OpenEMR\Modules\ClaimRevConnector\Bootstrap;
 use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
 use OpenEMR\Modules\ClaimRevConnector\DashboardService;
 use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
 use OpenEMR\Modules\ClaimRevConnector\ModuleVersionCheckService;
+use OpenEMR\Modules\ClaimRevConnector\TypeCoerce;
 
 $tab = "home";
 
@@ -48,8 +50,31 @@ $patientAr = $kpis['patientAr'];
 
 /** @var array<string, mixed> $claimrevGlobals */
 $claimrevGlobals = $GLOBALS;
-$autoBill = AutomationDashboardService::autoBill();
-$autoPost = AutomationDashboardService::autoPost(new GlobalConfig($claimrevGlobals));
+$oeGlobals = OEGlobalsBag::getInstance();
+$autoBillEnabled = TypeCoerce::asBool($oeGlobals->get(GlobalConfig::CONFIG_ENABLE_AUTO_BILL));
+$autoPostEnabled = TypeCoerce::asBool($oeGlobals->get(GlobalConfig::CONFIG_ENABLE_AUTO_POST));
+// A card's query must never be able to blank the rest of the dashboard — a
+// table missing before the SQL upgrade has run is enough to throw. Compute
+// each card independently and degrade to its own warning banner on failure
+// (same fault-boundary rationale as the 2.1.5 calendar / 2.1.7 Portal fixes).
+$autoBill = null;
+if ($autoBillEnabled) {
+    try {
+        $autoBill = AutomationDashboardService::autoBill();
+    } catch (\Throwable $e) {
+        error_log('oe-module-claimrev-connect: auto-bill dashboard card unavailable: ' . $e->getMessage());
+        $autoBill = null;
+    }
+}
+$autoPost = null;
+if ($autoPostEnabled) {
+    try {
+        $autoPost = AutomationDashboardService::autoPost(new GlobalConfig($claimrevGlobals));
+    } catch (\Throwable $e) {
+        error_log('oe-module-claimrev-connect: ERA auto-post dashboard card unavailable: ' . $e->getMessage());
+        $autoPost = null;
+    }
+}
 
 $contactInfo = ClaimRevApi::getSupportInfo();
 $contactArr = is_array($contactInfo) ? $contactInfo : [];
@@ -168,15 +193,18 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                 </div>
             </div>
 
-            <?php if ($autoBill['enabled'] || $autoPost['enabled']) { ?>
+            <?php if ($autoBillEnabled || $autoPostEnabled) { ?>
             <!-- Automation -->
             <div class="section-title"><?php echo xlt("Automation"); ?></div>
             <div class="row">
-                <?php if ($autoBill['enabled']) { ?>
+                <?php if ($autoBillEnabled) { ?>
                 <div class="col-md-6">
                     <div class="card mb-3">
                         <div class="card-body">
                             <h6 class="card-title"><?php echo xlt("Auto-billing"); ?></h6>
+                            <?php if ($autoBill === null) { ?>
+                                <div class="alert alert-warning py-1 small"><?php echo xlt("Auto-billing data unavailable — if you just upgraded, run the module's SQL upgrade (Modules → Manage)."); ?></div>
+                            <?php } else { ?>
                             <?php if (!$autoBill['userSet']) { ?>
                                 <div class="alert alert-danger py-1 small"><?php echo xlt("Automation user not set — auto-billing is not running"); ?></div>
                             <?php } ?>
@@ -184,17 +212,7 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                                 <div class="alert alert-warning py-1 small"><?php echo xlt("Auto Send Claim Files is off — generated claims wait in the queue"); ?></div>
                             <?php } ?>
                             <table class="table table-sm mb-0 small">
-                                <?php
-                                $billRows = [
-                                    'waiting' => xl('Waiting'),
-                                    'held_changed' => xl('Changed since Ready'),
-                                    'skipped' => xl('Skipped'),
-                                    'error' => xl('Error'),
-                                    'generating' => xl('Interrupted'),
-                                    'forwarded' => xl('Forwarded (crossover)'),
-                                    'rejected' => xl('Rejected'),
-                                ];
-                                foreach ($billRows as $state => $label) { ?>
+                                <?php foreach (AutomationDashboardService::stateLabels() as $state => $label) { ?>
                                     <tr>
                                         <td><a href="automation.php?view=bill&amp;state=<?php echo attr_url($state); ?>"><?php echo text($label); ?></a></td>
                                         <td class="text-right"><?php echo text((string) ($autoBill['states'][$state] ?? 0)); ?></td>
@@ -205,19 +223,23 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                                     <td class="text-right"><?php echo text($autoBill['sentByLevel'][1] . ' / ' . $autoBill['sentByLevel'][2] . ' / ' . $autoBill['sentByLevel'][3]); ?></td>
                                 </tr>
                                 <tr>
-                                    <td><a href="automation.php?view=notflagged"><?php echo xlt("Not flagged"); ?></a></td>
+                                    <td><a href="automation.php?view=notflagged"><?php echo xlt("Not flagged (last 12 months)"); ?></a></td>
                                     <td class="text-right"><?php echo text((string) $autoBill['notFlagged']); ?></td>
                                 </tr>
                             </table>
+                            <?php } ?>
                         </div>
                     </div>
                 </div>
                 <?php } ?>
-                <?php if ($autoPost['enabled']) { ?>
+                <?php if ($autoPostEnabled) { ?>
                 <div class="col-md-6">
                     <div class="card mb-3">
                         <div class="card-body">
                             <h6 class="card-title"><?php echo xlt("ERA auto-post"); ?></h6>
+                            <?php if ($autoPost === null) { ?>
+                                <div class="alert alert-warning py-1 small"><?php echo xlt("ERA auto-post data unavailable — if you just upgraded, run the module's SQL upgrade (Modules → Manage)."); ?></div>
+                            <?php } else { ?>
                             <?php if (!$autoPost['userSet']) { ?>
                                 <div class="alert alert-danger py-1 small"><?php echo xlt("Automation user not set — ERA auto-post is not running"); ?></div>
                             <?php } ?>
@@ -237,6 +259,7 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                                 <tr><td><?php echo xlt("Reading ERAs received on"); ?></td>
                                     <td class="text-right"><?php echo text($autoPost['cursor']); ?></td></tr>
                             </table>
+                            <?php } ?>
                         </div>
                     </div>
                 </div>

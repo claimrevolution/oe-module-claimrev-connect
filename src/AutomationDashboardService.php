@@ -32,18 +32,22 @@ final class AutomationDashboardService
             $states[TypeCoerce::asString($row['state'] ?? '')] = TypeCoerce::asInt($row['n'] ?? 0);
         }
         $sent = QueryUtils::querySingleRow(
-            'SELECT COUNT(sent_level_1_at) AS l1, COUNT(sent_level_2_at) AS l2, COUNT(sent_level_3_at) AS l3 FROM mod_claimrev_ready_to_bill'
+            "SELECT COUNT(sent_level_1_at) AS l1, COUNT(sent_level_2_at) AS l2, COUNT(sent_level_3_at) AS l3 "
+            . "FROM mod_claimrev_ready_to_bill WHERE state = 'sent'"
         );
         $days = max(1, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_BILL_UNFLAGGED_DAYS) ?? 3, 3));
+        // Driven from form_encounter (one row per pid/encounter) rather than
+        // billing (one row per line), with a 365-day floor on fe.date so the
+        // query can't scan every encounter ever billed on a long-lived site.
         // Billable-line definition matches BillingFingerprint::loadRows(): the
         // code_types join, not a hard-coded exclusion list.
         $notFlagged = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
-            "SELECT COUNT(DISTINCT b.pid, b.encounter) AS n FROM billing b "
-            . "INNER JOIN code_types ct ON ct.ct_key = b.code_type AND ct.ct_claim = 1 AND ct.ct_active = 1 "
-            . "JOIN form_encounter fe ON fe.pid = b.pid AND fe.encounter = b.encounter "
-            . "LEFT JOIN mod_claimrev_ready_to_bill r ON r.pid = b.pid AND r.encounter = b.encounter "
-            . "WHERE b.activity = 1 AND b.billed = 0 AND r.id IS NULL "
-            . "AND fe.date < DATE_SUB(NOW(), INTERVAL ? DAY)",
+            "SELECT COUNT(*) AS n FROM form_encounter fe "
+            . "WHERE fe.date >= DATE_SUB(NOW(), INTERVAL 365 DAY) AND fe.date < DATE_SUB(NOW(), INTERVAL ? DAY) "
+            . "AND EXISTS (SELECT 1 FROM billing b INNER JOIN code_types ct ON ct.ct_key = b.code_type "
+            . "WHERE b.pid = fe.pid AND b.encounter = fe.encounter AND b.activity = 1 AND b.billed = 0 "
+            . "AND ct.ct_claim = 1 AND ct.ct_active = 1) "
+            . "AND NOT EXISTS (SELECT 1 FROM mod_claimrev_ready_to_bill r WHERE r.pid = fe.pid AND r.encounter = fe.encounter)",
             'n',
             [$days]
         ));
@@ -71,10 +75,15 @@ final class AutomationDashboardService
         $user = AutomationUser::resolve();
         $posted = ['today' => 0, 'week' => 0];
         if ($user !== null) {
+            // Core's SLEOB::arPostSession stores the reference as 'ePay - '
+            // . $check_number, and PaymentAdvicePostingService passes its
+            // REFERENCE_PREFIX . paymentAdviceId as the check number -- so
+            // the prefix can be anywhere in the stored value, never at the
+            // start. Same lookup shape as PaymentAdvicePostingService::isAlreadyPosted().
             $row = QueryUtils::querySingleRow(
                 "SELECT COALESCE(SUM(created_time >= CURDATE()), 0) AS today, COUNT(*) AS week FROM ar_session "
-                . "WHERE reference LIKE 'ClaimRev-%' AND user_id = ? AND created_time >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)",
-                [$user['id']]
+                . "WHERE reference LIKE ? AND user_id = ? AND created_time >= DATE_SUB(CURDATE(), INTERVAL 6 DAY)",
+                ['%' . PaymentAdvicePostingService::REFERENCE_PREFIX . '%', $user['id']]
             );
             $posted = [
                 'today' => TypeCoerce::asInt($row === false ? 0 : ($row['today'] ?? 0)),
@@ -98,6 +107,27 @@ final class AutomationDashboardService
             'deniedHeld' => $deniedHeld,
             'cursor' => AutomationState::get(AutomationState::AUTO_POST_CURSOR) ?? '',
             'workbenchUrl' => $config->getPortalUrl() . '/denialworkbench',
+        ];
+    }
+
+    /**
+     * Human labels for `mod_claimrev_ready_to_bill.state`, shared by the
+     * dashboard's auto-bill breakdown (public/index.php) and the automation
+     * list page heading (public/automation.php). Excludes 'sent': both pages
+     * show sent rows split by payer level rather than as one state row.
+     *
+     * @return array<string, string>
+     */
+    public static function stateLabels(): array
+    {
+        return [
+            ReadyToBillState::WAITING => xl('Waiting'),
+            ReadyToBillState::HELD_CHANGED => xl('Changed since Ready'),
+            ReadyToBillState::SKIPPED => xl('Skipped'),
+            ReadyToBillState::ERROR => xl('Error'),
+            ReadyToBillState::GENERATING => xl('Interrupted'),
+            ReadyToBillState::FORWARDED => xl('Forwarded (crossover)'),
+            ReadyToBillState::REJECTED => xl('Rejected'),
         ];
     }
 

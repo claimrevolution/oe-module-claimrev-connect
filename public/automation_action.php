@@ -24,24 +24,38 @@ use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
 use OpenEMR\Modules\ClaimRevConnector\PaymentAdvicePage;
 use OpenEMR\Modules\ClaimRevConnector\PaymentAdvicePostingService;
 use OpenEMR\Modules\ClaimRevConnector\ReadyToBillRepository;
+use OpenEMR\Modules\ClaimRevConnector\ReadyToBillState;
+use OpenEMR\Modules\ClaimRevConnector\TypeCoerce;
 
 header('Content-Type: application/json');
 
 if (!AclMain::aclCheckCore('acct', 'bill')) {
     http_response_code(403);
-    echo json_encode(['success' => false, 'message' => 'Unauthorized']);
+    echo json_encode(['success' => false, 'message' => xl('Unauthorized')]);
     exit;
 }
 if (!ModuleInput::isPostRequest() || !CsrfHelper::verifyCsrfToken(ModuleInput::postString('csrf_token'), 'automation')) {
     http_response_code(403);
-    echo json_encode(['success' => false, 'message' => 'Invalid CSRF token']);
+    echo json_encode(['success' => false, 'message' => xl('Invalid CSRF token')]);
     exit;
 }
 
 try {
     $action = ModuleInput::postString('action');
     if ($action === 'clear_flag') {
-        ReadyToBillRepository::clear(ModuleInput::postInt('pid'), ModuleInput::postInt('encounter'));
+        $pid = ModuleInput::postInt('pid');
+        $encounter = ModuleInput::postInt('encounter');
+        $existing = ReadyToBillRepository::find($pid, $encounter);
+        if (is_array($existing) && TypeCoerce::asString($existing['state'] ?? '') === ReadyToBillState::GENERATING) {
+            // A batch run is reading this row right now; clear() leaves it
+            // alone rather than racing the run (see ReadyToBillRepository::clear).
+            echo json_encode([
+                'success' => false,
+                'message' => xl('Claim generation is in progress or was interrupted — check Billing Manager, then mark the encounter ready again.'),
+            ]);
+            exit;
+        }
+        ReadyToBillRepository::clear($pid, $encounter);
     } elseif ($action === 'dismiss_era') {
         $id = ModuleInput::postString('paymentAdviceId');
         $api = ClaimRevApi::makeFromGlobals();
@@ -50,7 +64,7 @@ try {
         if ($advice === null) {
             // Can't mark it worked, so clearing the row would only bring it back
             // (or hide it with ClaimRev still unworked). Leave it held.
-            echo json_encode(['success' => false, 'message' => 'Payment advice not found in ClaimRev']);
+            echo json_encode(['success' => false, 'message' => xl('Payment advice not found in ClaimRev')]);
             exit;
         }
         if (PaymentAdvicePostingService::shouldNotifyClaimRevWorked($advice)) {
@@ -61,12 +75,12 @@ try {
         EraExceptionRepository::clear($id);
     } else {
         http_response_code(400);
-        echo json_encode(['success' => false, 'message' => 'Unknown action']);
+        echo json_encode(['success' => false, 'message' => xl('Unknown action')]);
         exit;
     }
     echo json_encode(['success' => true]);
 } catch (\Throwable $e) {
     error_log('oe-module-claimrev-connect: automation action failed: ' . $e->getMessage());
     http_response_code(500);
-    echo json_encode(['success' => false, 'message' => 'Action failed']);
+    echo json_encode(['success' => false, 'message' => xl('Action failed')]);
 }

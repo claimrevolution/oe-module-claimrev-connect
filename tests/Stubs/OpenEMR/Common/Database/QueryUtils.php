@@ -77,6 +77,19 @@ class QueryUtils
     }
 
     /**
+     * Doubles QueryUtils::affectedRows(), which reads rows affected by the
+     * last write rather than taking its own SQL -- so it is not recorded as
+     * a query. A test queues the count via ClaimRevStubState::$queryResults
+     * just like any other read; the default of 1 matches
+     * sqlStatementThrowException()'s own default (a write "succeeded").
+     */
+    public static function affectedRows(): int|false
+    {
+        $next = \ClaimRevStubState::nextQueryResult(1);
+        return is_int($next) || $next === false ? $next : 1;
+    }
+
+    /**
      * @return list<string>
      */
     public static function listTableFields(string $table): array
