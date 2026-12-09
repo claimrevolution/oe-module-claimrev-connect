@@ -96,6 +96,8 @@ $networkBadges = [
     NetworkCheck::DNS_FAILED => 'badge-danger',
     NetworkCheck::BLOCKED => 'badge-danger',
     NetworkCheck::TLS_FAILED => 'badge-danger',
+    NetworkCheck::INTERCEPTED => 'badge-danger',
+    NetworkCheck::DNS_FILTERED => 'badge-danger',
     NetworkCheck::ERROR => 'badge-warning',
 ];
 
@@ -201,7 +203,7 @@ $installedVersion = Bootstrap::MODULE_VERSION;
                         <p class="small mb-0">
                             <?php echo xlt("Proxy settings PHP sees"); ?>:
                             <?php if ($networkRun['proxy'] === []) { ?>
-                                <?php echo xlt("none (HTTPS_PROXY, HTTP_PROXY and NO_PROXY are not set)"); ?>
+                                <?php echo xlt("none (HTTPS_PROXY, ALL_PROXY and NO_PROXY are not set; HTTP_PROXY is never used for HTTPS)"); ?>
                             <?php } else { ?>
                                 <?php foreach ($networkRun['proxy'] as $proxySetting) { ?>
                                     <code><?php echo text($proxySetting['name'] . '=' . $proxySetting['value']); ?></code>

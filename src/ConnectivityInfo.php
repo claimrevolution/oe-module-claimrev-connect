@@ -26,6 +26,8 @@ class ConnectivityInfo
         NetworkCheck::DNS_FAILED => 'DNS lookup failed',
         NetworkCheck::BLOCKED => 'Blocked',
         NetworkCheck::TLS_FAILED => 'TLS failed',
+        NetworkCheck::INTERCEPTED => 'Intercepted',
+        NetworkCheck::DNS_FILTERED => 'DNS filtered',
         NetworkCheck::ERROR => 'Error',
     ];
 

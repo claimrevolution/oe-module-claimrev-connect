@@ -33,7 +33,7 @@ final class NetworkCheckTest extends TestCase
      * @param array<string, list<string>> $dns host => IPs; a host not listed does not resolve
      * @param array<string, string> $env
      */
-    private function network(array $responses, array $dns = [], array $env = []): NetworkCheck
+    private function network(array $responses, array $dns = [], array $env = [], array $server = [], string $sapi = 'cli'): NetworkCheck
     {
         $this->history = [];
         $stack = HandlerStack::create(new MockHandler($responses));
@@ -41,8 +41,22 @@ final class NetworkCheckTest extends TestCase
         return new NetworkCheck(
             new Client(['handler' => $stack]),
             static fn (string $host): array => $dns[$host] ?? [],
-            static fn (string $name): string|false => $env[$name] ?? false
+            static fn (string $name): string|false => $env[$name] ?? false,
+            $server,
+            $sapi
         );
+    }
+
+    /** The OpenID discovery document a sign-in host really serves. */
+    private static function discovery(string $issuer = 'https://auth.claimrev.com'): Response
+    {
+        return new Response(200, ['Content-Type' => 'application/json'], (string) json_encode(['issuer' => $issuer, 'token_endpoint' => $issuer . '/oauth/v2/token']));
+    }
+
+    /** @return array<string, mixed> */
+    private static function apiTarget(): array
+    {
+        return NetworkCheck::targetsFor(self::config(), 'P', true)[1];
     }
 
     private static function config(array $globals = []): GlobalConfig
@@ -124,16 +138,85 @@ final class NetworkCheckTest extends TestCase
 
     // --- one host --------------------------------------------------------
 
-    public function testAnyHttpResponseIsReachableAndRecordsItsStatusAndIps(): void
+    public function testAnyOrdinaryApiResponseIsReachableAndRecordsItsStatusAndIps(): void
     {
-        $network = $this->network([new Response(404)], ['auth.claimrev.com' => ['34.1.2.3', '34.1.2.4']]);
-        $result = $network->checkTarget(self::zitadelTarget());
+        $network = $this->network([new Response(401, ['Content-Type' => 'text/html'])], ['api.claimrev.com' => ['34.1.2.3', '34.1.2.4']]);
+        $result = $network->checkTarget(self::apiTarget());
 
         self::assertSame(NetworkCheck::REACHABLE, $result['status']);
-        self::assertSame(404, $result['httpStatus']);
+        self::assertSame(401, $result['httpStatus']);
         self::assertSame(['34.1.2.3', '34.1.2.4'], $result['ips']);
         self::assertSame(443, $result['port']);
+        self::assertSame(['https://api.claimrev.com/'], $this->requestedUrls());
+    }
+
+    public function testASignInHostIsReachableOnlyWhenItServesItsOwnDiscoveryDocument(): void
+    {
+        $network = $this->network([self::discovery()], ['auth.claimrev.com' => ['34.1.2.3']]);
+        $result = $network->checkTarget(self::zitadelTarget());
+        self::assertSame(NetworkCheck::REACHABLE, $result['status']);
+        self::assertSame(200, $result['httpStatus']);
         self::assertSame(['https://auth.claimrev.com/.well-known/openid-configuration'], $this->requestedUrls());
+    }
+
+    /** @return array<string, array{Response}> */
+    public static function notASignInAnswer(): array
+    {
+        return [
+            'block page' => [new Response(200, ['Content-Type' => 'text/html'], '<html><title>Web Page Blocked</title></html>')],
+            'another issuer' => [new Response(200, ['Content-Type' => 'application/json'], '{"issuer":"https://filter.example.net"}')],
+            'json without issuer' => [new Response(200, ['Content-Type' => 'application/json'], '{"ok":true}')],
+            'redirect to a block page' => [new Response(302, ['Location' => 'https://filter.example.net/blocked'])],
+            'proxy denial' => [new Response(403, ['Content-Type' => 'text/html'], 'Access denied')],
+            'not found' => [new Response(404)],
+        ];
+    }
+
+    #[DataProvider('notASignInAnswer')]
+    public function testAnyOtherAnswerFromASignInHostIsIntercepted(Response $response): void
+    {
+        $network = $this->network([$response], ['auth.claimrev.com' => ['34.1.2.3']]);
+        $result = $network->checkTarget(self::zitadelTarget());
+        self::assertSame(NetworkCheck::INTERCEPTED, $result['status']);
+        self::assertSame($response->getStatusCode(), $result['httpStatus']);
+        $described = NetworkCheck::describe($result);
+        self::assertStringContainsString('answered, but not by ClaimRev — a web filter or proxy may be blocking it', $described['message']);
+        self::assertStringContainsString('web filter or proxy', $described['fix']);
+        self::assertStringContainsString('answered, but not by ClaimRev', NetworkCheck::diagnosis([$result]));
+    }
+
+    public function testTheBlockPageTitleIsKeptForSupport(): void
+    {
+        $network = $this->network(
+            [new Response(200, ['Content-Type' => 'text/html'], '<html><head><title>FortiGuard Web Filtering</title></head></html>')],
+            ['auth.claimrev.com' => ['34.1.2.3']]
+        );
+        $result = $network->checkTarget(self::zitadelTarget());
+        self::assertStringContainsString('FortiGuard Web Filtering', $result['error']);
+    }
+
+    /** @return array<string, array{Response, string}> */
+    public static function apiAnswers(): array
+    {
+        $html = ['Content-Type' => 'text/html; charset=utf-8'];
+        return [
+            '401 from the API' => [new Response(401, $html), NetworkCheck::REACHABLE],
+            'redirect' => [new Response(301, $html), NetworkCheck::REACHABLE],
+            'plain html page' => [new Response(200, $html, '<html><body>ClaimRev API</body></html>'), NetworkCheck::REACHABLE],
+            '500' => [new Response(500), NetworkCheck::REACHABLE],
+            '403' => [new Response(403), NetworkCheck::INTERCEPTED],
+            '407 proxy auth' => [new Response(407), NetworkCheck::INTERCEPTED],
+            '451' => [new Response(451), NetworkCheck::INTERCEPTED],
+            'block page' => [new Response(200, $html, '<html><body><h1>Web Page Blocked</h1><p>Zscaler</p></body></html>'), NetworkCheck::INTERCEPTED],
+            'markers in json are not a page' => [new Response(200, ['Content-Type' => 'application/json'], '{"note":"blocked by"}'), NetworkCheck::REACHABLE],
+        ];
+    }
+
+    #[DataProvider('apiAnswers')]
+    public function testTheApiHostIsInterceptedOnlyByADenialStatusOrABlockPage(Response $response, string $status): void
+    {
+        $network = $this->network([$response], ['api.claimrev.com' => ['20.1.1.1']]);
+        self::assertSame($status, $network->checkTarget(self::apiTarget())['status']);
     }
 
     public function testTheProbeIsAPlainGetThatCarriesNoCredentials(): void
@@ -166,7 +249,7 @@ final class NetworkCheckTest extends TestCase
     public function testWithAProxyALocalDnsFailureStillTriesTheRequest(): void
     {
         // Behind a proxy the server may not resolve public names itself; the proxy does.
-        $network = $this->network([new Response(200)], [], ['HTTPS_PROXY' => 'http://proxy.local:3128']);
+        $network = $this->network([self::discovery()], [], ['HTTPS_PROXY' => 'http://proxy.local:3128']);
         $result = $network->checkTarget(self::zitadelTarget());
 
         self::assertSame(NetworkCheck::REACHABLE, $result['status']);
@@ -181,11 +264,24 @@ final class NetworkCheckTest extends TestCase
             'couldnt resolve proxy' => [5, 'Could not resolve proxy: proxy.local', true, NetworkCheck::DNS_FAILED],
             'couldnt connect' => [7, 'Failed to connect to auth.claimrev.com port 443: Connection refused', true, NetworkCheck::BLOCKED],
             'timed out' => [28, 'Connection timed out after 5001 milliseconds', true, NetworkCheck::BLOCKED],
-            'ssl connect' => [35, 'OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to auth.claimrev.com:443', true, NetworkCheck::TLS_FAILED],
+            'network unreachable' => [7, 'Failed to connect to auth.claimrev.com port 443 after 1 ms: Network is unreachable', true, NetworkCheck::BLOCKED],
+            'handshake syscall' => [35, 'OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to auth.claimrev.com:443', true, NetworkCheck::BLOCKED],
+            'handshake reset' => [35, 'OpenSSL SSL_connect: Connection reset by peer in connection to auth.claimrev.com:443', true, NetworkCheck::BLOCKED],
+            'handshake eof' => [35, 'error:0A000126:SSL routines::unexpected eof while reading', true, NetworkCheck::BLOCKED],
+            'schannel handshake' => [35, 'schannel: failed to receive handshake, SSL/TLS connection failed', true, NetworkCheck::BLOCKED],
+            'connection closed' => [35, 'Connection closed abruptly', true, NetworkCheck::BLOCKED],
+            'send failure' => [55, 'Send failure: Connection was reset', false, NetworkCheck::BLOCKED],
+            'empty reply' => [52, 'Empty reply from server', false, NetworkCheck::ERROR],
+            'wrong version number' => [35, 'error:0A00010B:SSL routines::wrong version number', true, NetworkCheck::TLS_FAILED],
+            'tls alert' => [35, 'error:0A000410:SSL routines::sslv3 alert handshake failure', true, NetworkCheck::TLS_FAILED],
+            'bad certificate' => [35, 'schannel: SEC_E_UNTRUSTED_ROOT certificate chain issued by an untrusted authority', true, NetworkCheck::TLS_FAILED],
+            'other ssl connect' => [35, 'OpenSSL SSL_connect: something else', true, NetworkCheck::TLS_FAILED],
+            'proxy refused the host' => [56, 'Received HTTP code 403 from proxy after CONNECT', false, NetworkCheck::BLOCKED],
             'peer verification' => [60, 'SSL certificate problem: self-signed certificate in certificate chain', false, NetworkCheck::TLS_FAILED],
             'peer failed verification' => [51, "SSL: no alternative certificate subject name matches target host name 'auth.claimrev.com'", false, NetworkCheck::TLS_FAILED],
             'ca cert bad file' => [77, 'error setting certificate verify locations: CAfile: /etc/ssl/certs/ca-certificates.crt', false, NetworkCheck::TLS_FAILED],
-            'recv error' => [56, 'Recv failure: Connection reset by peer', false, NetworkCheck::ERROR],
+            'recv reset' => [56, 'Recv failure: Connection reset by peer', false, NetworkCheck::BLOCKED],
+            'recv other' => [56, 'Recv failure: Bad file descriptor', false, NetworkCheck::ERROR],
         ];
     }
 
@@ -221,6 +317,128 @@ final class NetworkCheckTest extends TestCase
         self::assertSame(NetworkCheck::ERROR, $result['status']);
         self::assertNull($result['errno']);
         self::assertSame('Something odd', $result['error']);
+    }
+
+    public function testTheFallbackErrorTextDropsGuzzle7sTrailingUrl(): void
+    {
+        $request = new Request('GET', 'https://auth.claimrev.com/');
+        $network = $this->network(
+            [new ConnectException('cURL error 7: Failed to connect to auth.claimrev.com port 443: Connection refused (see https://curl.haxx.se/libcurl/c/libcurl-errors.html) for https://auth.claimrev.com/.well-known/openid-configuration', $request)],
+            ['auth.claimrev.com' => ['34.1.2.3']]
+        );
+        $result = $network->checkTarget(self::zitadelTarget());
+        self::assertSame('Failed to connect to auth.claimrev.com port 443: Connection refused', $result['error']);
+        self::assertSame(7, $result['errno']);
+    }
+
+    /** @return array<string, array{int, string, array<string, string>, string}> */
+    public static function blockedReasons(): array
+    {
+        $cut = 'the connection was cut off during the secure handshake — typically a firewall that filters by hostname';
+        $held = 'connected but got no response — a firewall or proxy may be holding the connection';
+        $proxy = ['HTTPS_PROXY' => 'http://proxy.local:3128'];
+        return [
+            'handshake cut' => [35, 'OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to auth.claimrev.com:443', [], $cut],
+            'reset after connect' => [56, 'Recv failure: Connection reset by peer', [], $cut],
+            'proxy refused' => [56, 'Received HTTP code 403 from proxy after CONNECT', $proxy, 'the proxy refused this host'],
+            'proxy auth' => [56, 'Received HTTP code 407 from proxy after CONNECT', $proxy, 'the proxy refused this host'],
+            'proxy down' => [7, 'Failed to connect to proxy.local port 3128 after 2 ms: Connection refused', $proxy, "can't connect to the proxy server"],
+            'says to proxy' => [7, 'Failed to connect to proxy port 3128', [], "can't connect to the proxy server"],
+            'direct despite a proxy (NO_PROXY)' => [7, 'Failed to connect to auth.claimrev.com port 443 after 2 ms: Connection refused', $proxy, 'connection refused'],
+            'network unreachable' => [7, 'Failed to connect to auth.claimrev.com port 443 after 1 ms: Network is unreachable', [], 'network is unreachable'],
+            'connect timeout' => [28, 'Connection timed out after 5001 milliseconds', [], 'connection timed out'],
+            'connected, no answer' => [28, 'Operation timed out after 8001 milliseconds with 0 bytes received', [], $held],
+            'connected, no answer (newer curl)' => [28, 'Operation timed out after 8002 milliseconds with 0 out of -1 bytes received', [], $held],
+        ];
+    }
+
+    /** @param array<string, string> $env */
+    #[DataProvider('blockedReasons')]
+    public function testBlockedSaysWhy(int $errno, string $error, array $env, string $reason): void
+    {
+        $network = $this->network([self::curlFailure($errno, $error)], ['auth.claimrev.com' => ['34.1.2.3']], $env);
+        $result = $network->checkTarget(self::zitadelTarget());
+        self::assertSame(NetworkCheck::BLOCKED, $result['status']);
+        self::assertStringContainsString($reason, NetworkCheck::describe($result)['message']);
+        self::assertStringContainsString($reason, NetworkCheck::diagnosis([$result]));
+        // Stored runs keep facts only; the reason survives a round trip.
+        $stored = NetworkCheck::parse((string) json_encode(['scope' => 'P', 'at' => '', 'results' => [$result], 'proxy' => []]));
+        self::assertNotNull($stored);
+        self::assertStringContainsString($reason, NetworkCheck::describe($stored['results'][0])['message']);
+    }
+
+    public function testProxyFailuresSayToAskTheProxyAdministrator(): void
+    {
+        $network = $this->network(
+            [self::curlFailure(56, 'Received HTTP code 403 from proxy after CONNECT', false), new Response(401)],
+            ['auth.claimrev.com' => ['34.1.2.3'], 'api.claimrev.com' => ['20.1.1.1']],
+            ['HTTPS_PROXY' => 'http://proxy.local:3128']
+        );
+        $run = $network->run(NetworkCheck::targetsFor(self::config(), 'P', true), 'P', '2026-12-09 10:00:00');
+        self::assertStringContainsString('ask your proxy administrator to allow these hosts', strtolower(NetworkCheck::describe($run['results'][0])['fix']));
+        $text = NetworkCheck::diagnosis($run['results']);
+        self::assertStringContainsString('Ask your proxy administrator to allow these hosts: auth.claimrev.com.', $text);
+        self::assertStringNotContainsString('Allow outbound HTTPS', $text);
+    }
+
+    public function testAHostnameFilteringFirewallIsToldToAllowTheSniNames(): void
+    {
+        $network = $this->network([self::curlFailure(35, 'OpenSSL SSL_connect: SSL_ERROR_SYSCALL in connection to auth.claimrev.com:443')], ['auth.claimrev.com' => ['34.1.2.3']]);
+        $result = $network->checkTarget(self::zitadelTarget());
+        self::assertStringContainsString('SNI', NetworkCheck::describe($result)['fix']);
+        self::assertStringContainsString('Allow outbound HTTPS (443) from this server to auth.claimrev.com.', NetworkCheck::diagnosis([$result]));
+        self::assertStringContainsString('SNI', NetworkCheck::diagnosis([$result]));
+    }
+
+    /** @return array<string, array{list<string>}> */
+    public static function sinkholes(): array
+    {
+        return [
+            'zero' => [['0.0.0.0']],
+            'loopback' => [['127.0.0.1']],
+            'loopback range' => [['127.1.2.3']],
+            'ipv6 loopback' => [['::1']],
+            'rfc1918 10' => [['10.0.0.5']],
+            'rfc1918 172' => [['172.16.4.4']],
+            'rfc1918 192' => [['192.168.1.10']],
+            'link-local' => [['169.254.10.10']],
+            'ipv6 link-local' => [['fe80::1']],
+            'one of several' => [['34.1.2.3', '0.0.0.0']],
+        ];
+    }
+
+    /** @param list<string> $ips */
+    #[DataProvider('sinkholes')]
+    public function testASinkholeAnswerIsDnsFilteredAndNotRequested(array $ips): void
+    {
+        $network = $this->network([], ['auth.claimrev.com' => $ips]);
+        $result = $network->checkTarget(self::zitadelTarget());
+        self::assertSame(NetworkCheck::DNS_FILTERED, $result['status']);
+        self::assertSame($ips, $result['ips']);
+        self::assertSame([], $this->history);
+        self::assertStringContainsString('resolves to a blocked/sinkhole address — a DNS filter may be blocking it', NetworkCheck::describe($result)['message']);
+        self::assertStringContainsString('resolves to a blocked/sinkhole address — a DNS filter may be blocking it', NetworkCheck::diagnosis([$result]));
+    }
+
+    public function testAPublicAnswerIsNotFilteredAndAProxyMakesLocalDnsMoot(): void
+    {
+        $network = $this->network([self::discovery()], ['auth.claimrev.com' => ['34.1.2.3']]);
+        self::assertSame(NetworkCheck::REACHABLE, $network->checkTarget(self::zitadelTarget())['status']);
+
+        $network = $this->network([self::discovery()], ['auth.claimrev.com' => ['10.0.0.5']], ['HTTPS_PROXY' => 'http://proxy.local:3128']);
+        self::assertSame(NetworkCheck::REACHABLE, $network->checkTarget(self::zitadelTarget())['status']);
+    }
+
+    public function testSignInBlockedLooksAtTheSignInHostsOnly(): void
+    {
+        $result = static fn (string $purpose, string $status): array => [
+            'host' => 'h', 'port' => 443, 'purpose' => $purpose, 'environments' => ['P'], 'url' => 'https://h/', 'status' => $status,
+            'ips' => [], 'httpStatus' => null, 'errno' => null, 'error' => '', 'reason' => '',
+        ];
+        self::assertTrue(NetworkCheck::signInBlocked([$result(NetworkCheck::PURPOSE_ZITADEL, NetworkCheck::BLOCKED), $result(NetworkCheck::PURPOSE_API, NetworkCheck::REACHABLE)]));
+        self::assertTrue(NetworkCheck::signInBlocked([$result(NetworkCheck::PURPOSE_B2C, NetworkCheck::INTERCEPTED)]));
+        self::assertFalse(NetworkCheck::signInBlocked([$result(NetworkCheck::PURPOSE_ZITADEL, NetworkCheck::REACHABLE), $result(NetworkCheck::PURPOSE_API, NetworkCheck::BLOCKED)]));
+        self::assertFalse(NetworkCheck::signInBlocked([]));
     }
 
     // --- messages ----------------------------------------------------------
@@ -261,7 +479,7 @@ final class NetworkCheckTest extends TestCase
 
     public function testReachableHasNoFix(): void
     {
-        $network = $this->network([new Response(200)], ['auth.claimrev.com' => ['34.1.2.3']]);
+        $network = $this->network([self::discovery()], ['auth.claimrev.com' => ['34.1.2.3']]);
         $described = NetworkCheck::describe($network->checkTarget(self::zitadelTarget()));
         self::assertSame('Reached auth.claimrev.com (HTTP 200).', $described['message']);
         self::assertSame('', $described['fix']);
@@ -302,7 +520,7 @@ final class NetworkCheckTest extends TestCase
     public function testDiagnosisWhenEveryHostAnswersSaysTheNetworkIsFine(): void
     {
         $network = $this->network(
-            [new Response(200), new Response(401)],
+            [self::discovery(), new Response(401)],
             ['auth.claimrev.com' => ['34.1.2.3'], 'api.claimrev.com' => ['20.1.1.1']]
         );
         $run = $network->run(NetworkCheck::targetsFor(self::config(), 'P', true), 'P', '2026-12-09 10:00:00');
@@ -364,6 +582,17 @@ final class NetworkCheckTest extends TestCase
         self::assertSame(['https://api.claimrev.com/'], $this->requestedUrls());
         self::assertSame(NetworkCheck::REACHABLE, $run['results'][0]['status']);
         self::assertSame(400, $run['results'][0]['httpStatus']);
+    }
+
+    public function testAKnownBlockPageAnswerIsIntercepted(): void
+    {
+        $network = $this->network([new Response(401)], ['auth.claimrev.com' => ['34.1.2.3'], 'api.claimrev.com' => ['20.1.1.1']]);
+        $request = new Request('POST', 'https://auth.claimrev.com/oauth/v2/token');
+        $failure = new \RuntimeException('token failed', 0, new RequestException('403 Forbidden', $request, new Response(403, ['Content-Type' => 'text/html'], '<title>Blocked</title>')));
+        $run = $network->run(NetworkCheck::targetsFor(self::config(), 'P', true), 'P', '2026-12-09 10:00:00', [$failure]);
+
+        self::assertSame([NetworkCheck::INTERCEPTED, NetworkCheck::REACHABLE], array_column($run['results'], 'status'));
+        self::assertSame(403, $run['results'][0]['httpStatus']);
     }
 
     public function testCheckEnvironmentAfterAFailedSignIn(): void
@@ -429,7 +658,7 @@ final class NetworkCheckTest extends TestCase
 
     public function testDiagnoseFailureStillExplainsWhenItCannotBeStored(): void
     {
-        $network = $this->network([new Response(200), new Response(200)], ['auth.claimrev.com' => ['1.1.1.1'], 'api.claimrev.com' => ['2.2.2.2']]);
+        $network = $this->network([self::discovery(), new Response(200)], ['auth.claimrev.com' => ['1.1.1.1'], 'api.claimrev.com' => ['2.2.2.2']]);
         \ClaimRevStubState::$queryResults = [new \RuntimeException("Table 'mod_claimrev_automation_state' doesn't exist")];
         $text = $network->diagnoseFailure(
             new \OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException('invalid_grant'),
@@ -465,7 +694,34 @@ final class NetworkCheckTest extends TestCase
         self::assertSame('***@proxy:8080', NetworkCheck::maskCredentials('bob:pw@proxy:8080'));
         self::assertSame('https://***@proxy:8080', NetworkCheck::maskCredentials('https://bob@proxy:8080'));
         self::assertSame('http://proxy:8080', NetworkCheck::maskCredentials('http://proxy:8080'));
-        self::assertSame('http://***@proxy:8080/path@x', NetworkCheck::maskCredentials('http://u:p@ss@proxy:8080/path@x'));
+        self::assertSame('http://***@proxy:8080', NetworkCheck::maskCredentials('http://u:p@ss@proxy:8080'), 'an @ in the password');
+        self::assertSame('http://***@proxy:8080', NetworkCheck::maskCredentials('http://u:pa/ss@proxy:8080'), 'a / in the password');
+        self::assertSame('***@proxy:8080', NetworkCheck::maskCredentials('u:a/b@c@proxy:8080'));
+    }
+
+    public function testUnderAWebServerHttpProxyIsIgnoredAndServerVariablesCount(): void
+    {
+        // httpoxy: a request's "Proxy:" header arrives as HTTP_PROXY, and HTTP_PROXY never applies to HTTPS.
+        $network = $this->network(
+            [],
+            [],
+            ['http_proxy' => 'http://evil:1', 'NO_PROXY' => 'localhost'],
+            ['HTTP_PROXY' => 'http://evil:2', 'HTTPS_PROXY' => 'http://proxy.local:3128'],
+            'fpm-fcgi'
+        );
+        self::assertSame(
+            [
+                ['name' => 'HTTPS_PROXY', 'value' => 'http://proxy.local:3128'],
+                ['name' => 'NO_PROXY', 'value' => 'localhost'],
+            ],
+            $network->proxySettings()
+        );
+    }
+
+    public function testAProxyOnlyInServerVariablesStillCountsForDns(): void
+    {
+        $network = $this->network([self::discovery()], [], [], ['HTTPS_PROXY' => 'http://proxy.local:3128'], 'apache2handler');
+        self::assertSame(NetworkCheck::REACHABLE, $network->checkTarget(self::zitadelTarget())['status']);
     }
 
     public function testTheSameProxyValueUnderBothCasesIsListedOnce(): void

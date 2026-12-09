@@ -20,21 +20,30 @@ use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\GuzzleException;
 use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Psr7\Utils;
 use OpenEMR\BC\ServiceContainer;
+use Psr\Http\Message\ResponseInterface;
 
 /**
  * For each host an environment needs (its sign-in authority and its API
  * server), in order, stopping that host at its first failure:
  *
  * 1. DNS: the host's IPv4 (else IPv6) addresses. No address means
- *    `dns_failed`, unless a proxy is configured (the proxy resolves names
+ *    `dns_failed`; an address no public host has (0.0.0.0, loopback,
+ *    RFC 1918, link-local) means `dns_filtered` (a DNS filter's sinkhole).
+ *    Neither applies when a proxy is configured (the proxy resolves names
  *    for a server that may not be able to).
  * 2. HTTPS: one GET of a harmless URL (the authority's OpenID discovery
  *    document, the API's base URL) with short timeouts and http_errors off.
- *    Any HTTP response at all is `reachable`; a transport failure is
- *    classified by its cURL errno as `dns_failed`, `blocked` (refused or
- *    timed out: most likely an outbound firewall), `tls_failed` (HTTPS
- *    inspection or an outdated CA bundle) or `error`.
+ *    A sign-in host is `reachable` only when it serves its own discovery
+ *    document (HTTP 200, JSON, `issuer` on that host); the API host is
+ *    `reachable` on any HTTP answer except 403/407/451 or an HTML block
+ *    page. Anything else is `intercepted` (a web filter or proxy answered
+ *    instead). A transport failure is classified by its cURL errno and
+ *    text as `dns_failed`, `blocked` (refused, timed out, cut off during
+ *    the TLS handshake by a hostname-filtering firewall, or refused by the
+ *    proxy), `tls_failed` (HTTPS inspection or an outdated CA bundle) or
+ *    `error`. A blocked result also keeps a `reason` code (REASON_*).
  *
  * Never sends a key, a secret or a token. Runs only when someone asks for
  * it (a button, or a sign-in that just failed), never on page load.
@@ -43,7 +52,7 @@ use OpenEMR\BC\ServiceContainer;
  * facts; messages are rebuilt by describe() when shown.
  *
  * @phpstan-type Target array{host: string, port: int, purpose: string, environments: list<string>, url: string}
- * @phpstan-type Result array{host: string, port: int, purpose: string, environments: list<string>, url: string, status: string, ips: list<string>, httpStatus: int|null, errno: int|null, error: string}
+ * @phpstan-type Result array{host: string, port: int, purpose: string, environments: list<string>, url: string, status: string, ips: list<string>, httpStatus: int|null, errno: int|null, error: string, reason: string}
  * @phpstan-type Proxy array{name: string, value: string}
  * @phpstan-type Run array{scope: string, at: string, results: list<Result>, proxy: list<Proxy>}
  */
@@ -54,10 +63,32 @@ final class NetworkCheck
     public const BLOCKED = 'blocked';
     public const TLS_FAILED = 'tls_failed';
     public const ERROR = 'error';
+    /** Something answered, but not ClaimRev: a web filter's block page, a proxy's denial. */
+    public const INTERCEPTED = 'intercepted';
+    /** The host resolves to an address no public host has: a DNS filter's sinkhole. */
+    public const DNS_FILTERED = 'dns_filtered';
+
+    /** Why a host is BLOCKED (Result `reason`). */
+    public const REASON_REFUSED = 'refused';
+    public const REASON_TIMEOUT = 'timeout';
+    /** Connected, then nothing came back before the overall timeout. */
+    public const REASON_NO_RESPONSE = 'no_response';
+    public const REASON_NO_ROUTE = 'no_route';
+    public const REASON_NET_UNREACHABLE = 'net_unreachable';
+    /** Reset or closed during the TLS handshake: a firewall that filters by hostname (SNI). */
+    public const REASON_HANDSHAKE_CUT = 'handshake_cut';
+    /** The proxy answered CONNECT with an error (403, 407). */
+    public const REASON_PROXY_REFUSED = 'proxy_refused';
+    /** The proxy server itself could not be reached. */
+    public const REASON_PROXY_UNREACHABLE = 'proxy_unreachable';
+    public const REASON_CONNECT = 'connect';
 
     public const PURPOSE_ZITADEL = 'zitadel';
     public const PURPOSE_B2C = 'b2c';
     public const PURPOSE_API = 'api';
+
+    /** Purposes whose host is a sign-in service (an OpenID provider). */
+    public const SIGN_IN_PURPOSES = [self::PURPOSE_ZITADEL, self::PURPOSE_B2C];
 
     public const PURPOSE_LABELS = [
         self::PURPOSE_ZITADEL => 'Sign-in (ZITADEL key)',
@@ -83,27 +114,57 @@ final class NetworkCheck
 
     private const ERROR_MAX = 200;
 
+    /** How much of a response body is read to judge it. */
+    private const BODY_MAX = 65536;
+
     /** cURL errnos, by what they mean for reaching a host. */
     private const DNS_ERRNOS = [5, 6];
     private const BLOCKED_ERRNOS = [7, 28];
     private const TLS_ERRNOS = [35, 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91];
 
+    /**
+     * SSL connect, empty reply, send and receive errors: when their text says
+     * the connection was reset or closed, something cut it off mid-handshake.
+     */
+    private const CUT_OFF_ERRNOS = [35, 52, 55, 56];
+    private const CUT_OFF_TEXT = '/reset by peer|SSL_ERROR_SYSCALL|unexpected eof|connection was reset|failed to receive handshake|connection closed/i';
+    /** An errno 35 with this text is a real TLS failure (certificate, alert, a non-TLS answer). */
+    private const TLS_TEXT = '/certificate|alert|wrong version number/i';
+    private const PROXY_REFUSED_TEXT = '/from proxy after CONNECT/i';
+
+    /** HTTP statuses a filter or proxy answers with; ClaimRev's API never does at its root. */
+    private const DENIAL_STATUSES = [403, 407, 451];
+
+    /** Words on typical web-filter block pages (FortiGuard, Zscaler, Umbrella, Sophos, ...). */
+    private const BLOCK_PAGE_TEXT = '/web\s*page\s*blocked|site\s*(?:has\s*been\s*|is\s*)?blocked|blocked\s*(?:by|page|site)|access\s*to\s*this\s*(?:site|page|web\s*site)\s*(?:is|has\s*been)\s*(?:blocked|denied)|'
+        . 'web\s*filter|url\s*filter|content\s*filter|fortiguard|fortinet|zscaler|websense|forcepoint|barracuda|sophos|palo\s*alto|'
+        . 'untangle|cisco\s*umbrella|opendns|blue\s*coat|netsweeper|lightspeed|smoothwall|securly|watchguard|sonicwall/i';
+
     /** @var callable(string): list<string> */
     private $resolver;
     /** @var callable(string): (string|false) */
     private $getenv;
+    /** @var array<string, mixed> */
+    private array $server;
+    private string $sapi;
 
     /**
      * @param (callable(string): list<string>)|null $resolver a host's IP addresses, [] when it doesn't resolve
      * @param (callable(string): (string|false))|null $getenv environment lookup (getenv)
+     * @param array<string, mixed>|null $server server variables ($_SERVER), read before the environment as Guzzle does
+     * @param string|null $sapi PHP_SAPI; under a web server HTTP_PROXY is never used (httpoxy)
      */
     public function __construct(
         private readonly ClientInterface $client,
         ?callable $resolver = null,
         ?callable $getenv = null,
+        ?array $server = null,
+        ?string $sapi = null,
     ) {
         $this->resolver = $resolver ?? self::resolve(...);
         $this->getenv = $getenv ?? static fn (string $name): string|false => getenv($name);
+        $this->server = $server ?? $_SERVER;
+        $this->sapi = $sapi ?? PHP_SAPI;
     }
 
     public static function make(): self
@@ -240,16 +301,126 @@ final class NetworkCheck
     public function checkTarget(array $target): array
     {
         $ips = ($this->resolver)($target['host']);
-        if ($ips === [] && !$this->hasProxy()) {
-            return self::result($target, self::DNS_FAILED, [], null, null, 'DNS lookup returned no addresses');
+        $viaProxy = $this->hasProxy();
+        if (!$viaProxy) {
+            if ($ips === []) {
+                return self::result($target, self::DNS_FAILED, [], null, null, 'DNS lookup returned no addresses');
+            }
+            $filtered = self::filteredAddresses($ips);
+            if ($filtered !== []) {
+                return self::result($target, self::DNS_FILTERED, $ips, null, null, 'resolves to ' . implode(', ', $filtered));
+            }
         }
         try {
             $response = $this->client->request('GET', $target['url'], self::HTTP_OPTIONS);
         } catch (GuzzleException $e) {
-            [$status, $errno, $error] = self::classify($e);
-            return self::result($target, $status, $ips, null, $errno, $error);
+            [$status, $errno, $error, $reason] = self::classify($e, $viaProxy, $target['host']);
+            return self::result($target, $status, $ips, null, $errno, $error, $reason);
         }
-        return self::result($target, self::REACHABLE, $ips, $response->getStatusCode(), null, '');
+        [$status, $note] = self::judge($target, $response, true);
+        return self::result($target, $status, $ips, $response->getStatusCode(), null, $note);
+    }
+
+    /**
+     * Whether an HTTP answer came from the host itself: [status, note]. With
+     * $strict a sign-in host must serve its own discovery document (an HTTP
+     * 200 JSON whose `issuer` is on that host). Otherwise (the API host, or
+     * an answer to some other request) only a denial status or an HTML block
+     * page counts as intercepted. The note is for support: the status and,
+     * for HTML, the page title.
+     *
+     * @param Target $target
+     * @return array{0: string, 1: string}
+     */
+    private static function judge(array $target, ResponseInterface $response, bool $strict): array
+    {
+        $code = $response->getStatusCode();
+        $type = strtolower($response->getHeaderLine('Content-Type'));
+        $body = self::bodyPrefix($response);
+        $isHtml = str_contains($type, 'html') || preg_match('/^\s*<(?:!doctype|html|head|body|title)/i', $body) === 1;
+        $note = static function () use ($code, $type, $body, $isHtml): string {
+            $parts = ["HTTP {$code}"];
+            if ($type !== '') {
+                $parts[] = $type;
+            }
+            if ($isHtml && preg_match('#<title[^>]*>(.*?)</title>#is', $body, $m) === 1) {
+                $parts[] = 'title "' . self::oneLine(html_entity_decode(strip_tags($m[1]), ENT_QUOTES | ENT_HTML5, 'UTF-8')) . '"';
+            }
+            return self::oneLine(implode('; ', $parts));
+        };
+        if ($strict && in_array($target['purpose'], self::SIGN_IN_PURPOSES, true)) {
+            if ($code === 200) {
+                $data = json_decode($body, true);
+                $issuer = is_array($data) ? ($data['issuer'] ?? null) : null;
+                $issuerHost = is_string($issuer) ? parse_url($issuer, PHP_URL_HOST) : null;
+                if (is_string($issuerHost) && strtolower($issuerHost) === $target['host']) {
+                    return [self::REACHABLE, ''];
+                }
+            }
+            return [self::INTERCEPTED, $note()];
+        }
+        if (in_array($code, self::DENIAL_STATUSES, true) || ($isHtml && preg_match(self::BLOCK_PAGE_TEXT, $body) === 1)) {
+            return [self::INTERCEPTED, $note()];
+        }
+        return [self::REACHABLE, ''];
+    }
+
+    /** Up to BODY_MAX bytes of the body, from its start; '' when it can't be read. */
+    private static function bodyPrefix(ResponseInterface $response): string
+    {
+        try {
+            $stream = $response->getBody();
+            if ($stream->isSeekable()) {
+                $stream->rewind();
+            }
+            $text = Utils::copyToString($stream, self::BODY_MAX);
+            if ($stream->isSeekable()) {
+                $stream->rewind();
+            }
+            return $text;
+        } catch (\Throwable) {
+            return '';
+        }
+    }
+
+    /**
+     * The addresses no public host has: unspecified, loopback, private
+     * (RFC 1918, IPv6 ULA) and link-local. A DNS filter answers with one of
+     * these for a name it blocks.
+     *
+     * @param list<string> $ips
+     * @return list<string>
+     */
+    public static function filteredAddresses(array $ips): array
+    {
+        $out = [];
+        foreach ($ips as $ip) {
+            if (filter_var($ip, FILTER_VALIDATE_IP) === false) {
+                continue;
+            }
+            $public = filter_var($ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE);
+            $linkLocal = str_starts_with($ip, '169.254.') || preg_match('/^fe[89ab][0-9a-f]:/i', $ip) === 1;
+            if ($public === false || $linkLocal) {
+                $out[] = $ip;
+            }
+        }
+        return $out;
+    }
+
+    /**
+     * Whether any sign-in host in $results is not reachable: a sign-in
+     * would only wait out the same failure.
+     *
+     * @param list<Result> $results
+     */
+    public static function signInBlocked(array $results): bool
+    {
+        foreach ($results as $result) {
+            if (in_array($result['purpose'], self::SIGN_IN_PURPOSES, true) && $result['status'] !== self::REACHABLE) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -270,23 +441,33 @@ final class NetworkCheck
                     continue;
                 }
                 $ips = ($this->resolver)($target['host']);
+                $viaProxy = $this->hasProxy();
+                $filtered = $viaProxy ? [] : self::filteredAddresses($ips);
+                if ($filtered !== []) {
+                    return self::result($target, self::DNS_FILTERED, $ips, null, null, 'resolves to ' . implode(', ', $filtered));
+                }
                 $response = $x instanceof RequestException ? $x->getResponse() : null;
                 if ($response !== null) {
-                    return self::result($target, self::REACHABLE, $ips, $response->getStatusCode(), null, '');
+                    // An answer to another request (a token POST): not held to the discovery-document test.
+                    [$status, $note] = self::judge($target, $response, false);
+                    return self::result($target, $status, $ips, $response->getStatusCode(), null, $note);
                 }
-                [$status, $errno, $error] = self::classify($x);
-                return self::result($target, $status, $ips, null, $errno, $error);
+                [$status, $errno, $error, $reason] = self::classify($x, $viaProxy, $target['host']);
+                return self::result($target, $status, $ips, null, $errno, $error, $reason);
             }
         }
         return null;
     }
 
     /**
-     * A transport failure's status, cURL errno (null when unknown) and error text.
+     * A transport failure's status, cURL errno (null when unknown), error
+     * text and, for BLOCKED, the reason code (REASON_*; '' otherwise).
      *
-     * @return array{0: string, 1: int|null, 2: string}
+     * @param bool $viaProxy whether a proxy is configured for HTTPS
+     * @param string $host the host the request was for ('' when unknown)
+     * @return array{0: string, 1: int|null, 2: string, 3: string}
      */
-    public static function classify(\Throwable $e): array
+    public static function classify(\Throwable $e, bool $viaProxy = false, string $host = ''): array
     {
         $context = method_exists($e, 'getHandlerContext') ? $e->getHandlerContext() : [];
         $context = is_array($context) ? $context : [];
@@ -294,27 +475,69 @@ final class NetworkCheck
         if ($errno === null && preg_match('/cURL error (\d+)/', $e->getMessage(), $m) === 1) {
             $errno = (int) $m[1];
         }
+        // Guzzle 7 appends " for <url>" after cURL's "(see ...)" pointer.
         $error = isset($context['error']) && is_string($context['error']) && $context['error'] !== ''
             ? $context['error']
-            : (string) preg_replace('/^cURL error \d+: | \(see https?:\/\/curl\.[^)]*\)$/', '', $e->getMessage());
+            : (string) preg_replace('/^cURL error \d+: | \(see https?:\/\/curl\.[^)]*\)(?: for \S+)?$/', '', $e->getMessage());
         $error = self::oneLine($error);
 
         if ($errno !== null) {
-            return [self::statusForErrno($errno), $errno, $error];
+            $status = self::statusFor($errno, $error);
+        } elseif ($e instanceof ConnectException) {
+            // No errno (another handler): only a ConnectException says the connection itself failed.
+            $status = match (true) {
+                preg_match('/resolve|getaddrinfo|name or service not known|no such host/i', $error) === 1 => self::DNS_FAILED,
+                preg_match(self::CUT_OFF_TEXT, $error) === 1 => self::BLOCKED,
+                preg_match('/ssl|tls|certificate/i', $error) === 1 => self::TLS_FAILED,
+                preg_match('/refused|timed out|timeout|no route|unreachable/i', $error) === 1 => self::BLOCKED,
+                default => self::ERROR,
+            };
+        } else {
+            $status = self::ERROR;
         }
-        // No errno (another handler): only a ConnectException says the connection itself failed.
-        if ($e instanceof ConnectException) {
-            if (preg_match('/resolve|getaddrinfo|name or service not known|no such host/i', $error) === 1) {
-                return [self::DNS_FAILED, null, $error];
+        $reason = $status === self::BLOCKED ? self::blockedReasonCode($errno, $error, $viaProxy, $host) : '';
+        return [$status, $errno, $error, $reason];
+    }
+
+    /**
+     * A cURL failure's status from its errno and text. Hostname-filtering
+     * firewalls let the TCP connection through and then reset or close it
+     * once they see the TLS SNI, so a reset during the handshake is BLOCKED,
+     * not a TLS problem; a certificate or alert error stays TLS_FAILED.
+     */
+    public static function statusFor(int $errno, string $error): string
+    {
+        if (in_array($errno, self::CUT_OFF_ERRNOS, true)) {
+            if ($errno === 56 && preg_match(self::PROXY_REFUSED_TEXT, $error) === 1) {
+                return self::BLOCKED;
             }
-            if (preg_match('/ssl|tls|certificate/i', $error) === 1) {
-                return [self::TLS_FAILED, null, $error];
+            if ($errno === 35 && preg_match(self::TLS_TEXT, $error) === 1) {
+                return self::TLS_FAILED;
             }
-            if (preg_match('/refused|timed out|timeout|no route/i', $error) === 1) {
-                return [self::BLOCKED, null, $error];
+            if (preg_match(self::CUT_OFF_TEXT, $error) === 1) {
+                return self::BLOCKED;
             }
         }
-        return [self::ERROR, null, $error];
+        return self::statusForErrno($errno);
+    }
+
+    /** Why a BLOCKED failure failed (REASON_*), from its errno and text. */
+    private static function blockedReasonCode(?int $errno, string $error, bool $viaProxy, string $host): string
+    {
+        $connectFailed = $errno === 7 || $errno === null;
+        return match (true) {
+            preg_match(self::PROXY_REFUSED_TEXT, $error) === 1 => self::REASON_PROXY_REFUSED,
+            ($errno === null || in_array($errno, self::CUT_OFF_ERRNOS, true)) && preg_match(self::CUT_OFF_TEXT, $error) === 1 => self::REASON_HANDSHAKE_CUT,
+            // A failed connect through a proxy is to the proxy, unless it names the host itself (NO_PROXY).
+            $connectFailed && (preg_match('/\bto proxy\b/i', $error) === 1
+                || ($viaProxy && ($host === '' || stripos($error, $host) === false))) => self::REASON_PROXY_UNREACHABLE,
+            preg_match('/network is unreachable/i', $error) === 1 => self::REASON_NET_UNREACHABLE,
+            preg_match('/refused/i', $error) === 1 => self::REASON_REFUSED,
+            preg_match('/no route/i', $error) === 1 => self::REASON_NO_ROUTE,
+            preg_match('/operation timed out after \d+ milliseconds with 0 (?:out of -?\d+ )?bytes received/i', $error) === 1 => self::REASON_NO_RESPONSE,
+            $errno === 28, preg_match('/timed out|timeout/i', $error) === 1 => self::REASON_TIMEOUT,
+            default => self::REASON_CONNECT,
+        };
     }
 
     public static function statusForErrno(int $errno): string
@@ -349,12 +572,33 @@ final class NetworkCheck
                     : "This server can't look up {$host} (DNS lookup failed).",
                 'fix' => self::dnsFix(),
             ],
-            self::BLOCKED => [
-                'message' => "This server can't connect to {$host} on port {$port} (" . self::blockedReason($result) . '). '
-                    . 'Its outbound firewall is probably blocking it.',
-                'fix' => "Allow outbound HTTPS ({$port}) from this server to the hosts listed below. "
-                    . 'Allowlist by hostname; the IP addresses can change.',
+            self::DNS_FILTERED => [
+                'message' => "This server looks up {$host} as " . self::sinkholeList($result)
+                    . ', which means it resolves to a blocked/sinkhole address — a DNS filter may be blocking it.',
+                'fix' => self::dnsFilterFix(),
             ],
+            self::INTERCEPTED => [
+                'message' => "{$host} answered, but not by ClaimRev — a web filter or proxy may be blocking it"
+                    . ($error !== '' ? " ({$error})." : ($result['httpStatus'] !== null ? " (HTTP {$result['httpStatus']})." : '.')),
+                'fix' => self::interceptFix(),
+            ],
+            self::BLOCKED => match ($result['reason']) {
+                self::REASON_PROXY_REFUSED => [
+                    'message' => "This server can't reach {$host}: the proxy refused this host ({$error}).",
+                    'fix' => 'Ask your proxy administrator to allow these hosts (the ones listed below) for HTTPS (CONNECT to port ' . $port . ').',
+                ],
+                self::REASON_PROXY_UNREACHABLE => [
+                    'message' => "This server can't reach {$host}: it can't connect to the proxy server ({$error}).",
+                    'fix' => self::proxyUnreachableFix(),
+                ],
+                default => [
+                    'message' => "This server can't connect to {$host} on port {$port} (" . self::blockedReason($result) . ').'
+                        . (self::reasonNamesItsCause($result['reason']) ? '' : ' Its outbound firewall is probably blocking it.'),
+                    'fix' => "Allow outbound HTTPS ({$port}) from this server to the hosts listed below. "
+                        . 'Allowlist by hostname; the IP addresses can change.'
+                        . ($result['reason'] === self::REASON_HANDSHAKE_CUT ? ' ' . self::sniFix() : ''),
+                ],
+            },
             self::TLS_FAILED => [
                 'message' => "This server reached {$host} on port {$port}, but the secure (TLS) connection failed ({$error}).",
                 'fix' => self::tlsFix(),
@@ -380,6 +624,10 @@ final class NetworkCheck
         }
         $sentences = [];
         $blockedPorts = [];
+        $proxyRefused = [];
+        $filteredHosts = [];
+        $interceptedHosts = [];
+        $sni = false;
         $fixes = [];
         foreach ($results as $result) {
             $host = $result['host'];
@@ -390,10 +638,37 @@ final class NetworkCheck
                     $sentences[] = "Couldn't reach {$host}: DNS lookup failed.";
                     $fixes['dns'] = self::dnsFix();
                     break;
+                case self::DNS_FILTERED:
+                    $sentences[] = "Couldn't reach {$host}: it resolves to a blocked/sinkhole address — a DNS filter may be blocking it ("
+                        . self::sinkholeList($result) . ').';
+                    $filteredHosts[] = $host;
+                    $fixes['dns_filtered'] = '';
+                    break;
+                case self::INTERCEPTED:
+                    $sentences[] = "Couldn't reach {$host}: it answered, but not by ClaimRev — a web filter or proxy may be blocking it"
+                        . ($result['httpStatus'] !== null ? " (HTTP {$result['httpStatus']})." : '.');
+                    $interceptedHosts[] = $host;
+                    $fixes['intercepted'] = '';
+                    break;
                 case self::BLOCKED:
-                    $sentences[] = "Couldn't reach {$host}: " . self::blockedReason($result) . ' — likely an outbound firewall.';
+                    if ($result['reason'] === self::REASON_PROXY_REFUSED) {
+                        $sentences[] = "Couldn't reach {$host}: the proxy refused this host.";
+                        $proxyRefused[] = $host;
+                        $fixes['proxy_refused'] = '';
+                        break;
+                    }
+                    if ($result['reason'] === self::REASON_PROXY_UNREACHABLE) {
+                        $sentences[] = "Couldn't reach {$host}: this server can't connect to the proxy server.";
+                        $fixes['proxy_unreachable'] = self::proxyUnreachableFix();
+                        break;
+                    }
+                    $sentences[] = "Couldn't reach {$host}: " . self::blockedReason($result)
+                        . (self::reasonNamesItsCause($result['reason']) ? '.' : ' — likely an outbound firewall.');
                     $blockedPorts[$result['port']][] = $host;
                     $fixes['blocked'] = '';
+                    if ($result['reason'] === self::REASON_HANDSHAKE_CUT) {
+                        $sni = true;
+                    }
                     break;
                 case self::TLS_FAILED:
                     $sentences[] = "Couldn't reach {$host}: the secure (TLS) connection failed — likely HTTPS inspection or an outdated CA bundle.";
@@ -416,7 +691,17 @@ final class NetworkCheck
             foreach ($blockedPorts as $port => $hosts) {
                 $allow[] = "Allow outbound HTTPS ({$port}) from this server to " . implode(', ', $hosts) . '.';
             }
-            $fixes['blocked'] = implode(' ', $allow) . ' Allowlist by hostname; the IP addresses can change.';
+            $fixes['blocked'] = implode(' ', $allow) . ' Allowlist by hostname; the IP addresses can change.'
+                . ($sni ? ' ' . self::sniFix() : '');
+        }
+        if (isset($fixes['dns_filtered'])) {
+            $fixes['dns_filtered'] = self::dnsFilterFix(implode(', ', $filteredHosts));
+        }
+        if (isset($fixes['intercepted'])) {
+            $fixes['intercepted'] = self::interceptFix(implode(', ', $interceptedHosts));
+        }
+        if (isset($fixes['proxy_refused'])) {
+            $fixes['proxy_refused'] = 'Ask your proxy administrator to allow these hosts: ' . implode(', ', $proxyRefused) . '.';
         }
         return implode(' ', array_merge($sentences, array_values($fixes)));
     }
@@ -430,7 +715,10 @@ final class NetworkCheck
     /**
      * Proxy variables visible to PHP, credentials masked. A lowercase
      * variant with the same value as its uppercase one (getenv is
-     * case-insensitive on Windows) is listed once.
+     * case-insensitive on Windows) is listed once. Under a web server
+     * HTTP_PROXY / http_proxy are left out: they can come from a request's
+     * Proxy header (httpoxy), Guzzle ignores them there, and they never
+     * apply to HTTPS anyway.
      *
      * @return list<Proxy>
      */
@@ -439,8 +727,8 @@ final class NetworkCheck
         $out = [];
         $seen = [];
         foreach (self::PROXY_VARIABLES as $name) {
-            $value = ($this->getenv)($name);
-            if (!is_string($value) || trim($value) === '') {
+            $value = $this->variable($name);
+            if ($value === null) {
                 continue;
             }
             $key = strtoupper($name) . "\0" . $value;
@@ -453,10 +741,14 @@ final class NetworkCheck
         return $out;
     }
 
-    /** "scheme://user:pass@host:port" with the user:pass part replaced by ***. */
+    /**
+     * "scheme://user:pass@host:port" with the user:pass part replaced by
+     * ***. Masks up to the last @, so a password with an unencoded @ or /
+     * never shows.
+     */
     public static function maskCredentials(string $value): string
     {
-        return (string) preg_replace('#^((?:[a-z][a-z0-9+.\-]*://)?)[^/]*@#i', '$1***@', $value);
+        return (string) preg_replace('#^((?:[a-z][a-z0-9+.\-]*://)?).*@#i', '$1***@', $value);
     }
 
     /**
@@ -516,17 +808,27 @@ final class NetworkCheck
             if (!is_array($row) || !isset($row['host'], $row['status'])) {
                 continue;
             }
+            $status = TypeCoerce::asString($row['status']);
+            $errno = isset($row['errno']) ? TypeCoerce::asInt($row['errno']) : null;
+            $error = TypeCoerce::asString($row['error'] ?? '');
+            $host = TypeCoerce::asString($row['host']);
+            $reason = TypeCoerce::asString($row['reason'] ?? '');
+            if ($reason === '' && $status === self::BLOCKED) {
+                // A run stored before reasons were kept.
+                $reason = self::blockedReasonCode($errno, $error, false, $host);
+            }
             $results[] = [
-                'host' => TypeCoerce::asString($row['host']),
+                'host' => $host,
                 'port' => TypeCoerce::asInt($row['port'] ?? 443),
                 'purpose' => TypeCoerce::asString($row['purpose'] ?? ''),
                 'environments' => self::stringList($row['environments'] ?? []),
                 'url' => TypeCoerce::asString($row['url'] ?? ''),
-                'status' => TypeCoerce::asString($row['status']),
+                'status' => $status,
                 'ips' => self::stringList($row['ips'] ?? []),
                 'httpStatus' => isset($row['httpStatus']) ? TypeCoerce::asInt($row['httpStatus']) : null,
-                'errno' => isset($row['errno']) ? TypeCoerce::asInt($row['errno']) : null,
-                'error' => TypeCoerce::asString($row['error'] ?? ''),
+                'errno' => $errno,
+                'error' => $error,
+                'reason' => $reason,
             ];
         }
         $proxy = [];
@@ -606,7 +908,7 @@ final class NetworkCheck
      * @param list<string> $ips
      * @return Result
      */
-    private static function result(array $target, string $status, array $ips, ?int $httpStatus, ?int $errno, string $error): array
+    private static function result(array $target, string $status, array $ips, ?int $httpStatus, ?int $errno, string $error, string $reason = ''): array
     {
         return [
             'host' => $target['host'],
@@ -619,30 +921,86 @@ final class NetworkCheck
             'httpStatus' => $httpStatus,
             'errno' => $errno,
             'error' => $error,
+            'reason' => $reason,
         ];
     }
 
     private function hasProxy(): bool
     {
         foreach (['HTTPS_PROXY', 'https_proxy', 'ALL_PROXY', 'all_proxy'] as $name) {
-            $value = ($this->getenv)($name);
-            if (is_string($value) && trim($value) !== '') {
+            if ($this->variable($name) !== null) {
                 return true;
             }
         }
         return false;
     }
 
+    /**
+     * A proxy variable's value: the server variables first, then the
+     * environment (as Guzzle reads them); null when unset or empty. Under a
+     * web server HTTP_PROXY / http_proxy are never read (httpoxy).
+     */
+    private function variable(string $name): ?string
+    {
+        if (strtoupper($name) === 'HTTP_PROXY' && !in_array($this->sapi, ['cli', 'phpdbg'], true)) {
+            return null;
+        }
+        $value = $this->server[$name] ?? null;
+        if (!is_string($value) || trim($value) === '') {
+            $value = ($this->getenv)($name);
+        }
+        return is_string($value) && trim($value) !== '' ? $value : null;
+    }
+
     /** @param Result $result */
     private static function blockedReason(array $result): string
     {
-        $error = $result['error'];
-        return match (true) {
-            preg_match('/refused/i', $error) === 1 => 'connection refused',
-            $result['errno'] === 28, preg_match('/timed out|timeout/i', $error) === 1 => 'connection timed out',
-            preg_match('/no route/i', $error) === 1 => 'no route to host',
+        return match ($result['reason']) {
+            self::REASON_REFUSED => 'connection refused',
+            self::REASON_TIMEOUT => 'connection timed out',
+            self::REASON_NO_RESPONSE => 'connected but got no response — a firewall or proxy may be holding the connection',
+            self::REASON_NO_ROUTE => 'no route to host',
+            self::REASON_NET_UNREACHABLE => 'network is unreachable',
+            self::REASON_HANDSHAKE_CUT => 'the connection was cut off during the secure handshake — typically a firewall that filters by hostname',
+            self::REASON_PROXY_REFUSED => 'the proxy refused this host',
+            self::REASON_PROXY_UNREACHABLE => "can't connect to the proxy server",
             default => 'could not connect',
         };
+    }
+
+    /** Whether blockedReason() already says what is probably blocking it. */
+    private static function reasonNamesItsCause(string $reason): bool
+    {
+        return in_array($reason, [self::REASON_HANDSHAKE_CUT, self::REASON_NO_RESPONSE, self::REASON_PROXY_REFUSED, self::REASON_PROXY_UNREACHABLE], true);
+    }
+
+    /** @param Result $result */
+    private static function sinkholeList(array $result): string
+    {
+        $filtered = self::filteredAddresses($result['ips']);
+        return implode(', ', $filtered !== [] ? $filtered : $result['ips']);
+    }
+
+    private static function dnsFilterFix(string $hosts = 'the ClaimRev hosts listed below'): string
+    {
+        return "Ask whoever manages this server's DNS or DNS filter to allow {$hosts}, "
+            . 'and check the hosts file (/etc/hosts) for an entry that overrides them.';
+    }
+
+    private static function interceptFix(string $hosts = 'the ClaimRev hosts listed below'): string
+    {
+        return "Ask whoever manages this server's web filter or proxy to allow {$hosts} "
+            . 'and to exempt them from HTTPS inspection.';
+    }
+
+    private static function proxyUnreachableFix(): string
+    {
+        return 'Check that the proxy server in HTTPS_PROXY (shown below) is right and running, and that this server can reach it.';
+    }
+
+    private static function sniFix(): string
+    {
+        return 'A firewall that filters by hostname must allow these exact names: they are the TLS SNI names this server sends.';
     }
 
     private static function dnsFix(): string

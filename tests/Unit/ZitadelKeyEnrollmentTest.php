@@ -71,7 +71,7 @@ final class ZitadelKeyEnrollmentTest extends TestCase
             new ZitadelEnvironmentCheck(new Client(['handler' => $stack])),
             new NetworkCheck(
                 new Client(['handler' => $networkStack]),
-                static fn (string $host): array => ['10.0.0.1'],
+                static fn (string $host): array => ['34.0.0.1'],
                 static fn (string $name): string|false => false
             )
         );
@@ -256,7 +256,7 @@ final class ZitadelKeyEnrollmentTest extends TestCase
 
     public function testAServerErrorFromTheChosenInstanceIsNotBlamedOnTheNetwork(): void
     {
-        $result = $this->enrollmentWithNetwork([new Response(503)], [new Response(200)])
+        $result = $this->enrollmentWithNetwork([new Response(503)], [new Response(200, ['Content-Type' => 'application/json'], '{"issuer":"https://auth-staging.claimrev.com"}')])
             ->enroll(TestKeys::keyFileJson(), 'S', self::config());
 
         self::assertSame(ZitadelKeyEnrollment::SAVED_UNVERIFIED, $result->outcome);

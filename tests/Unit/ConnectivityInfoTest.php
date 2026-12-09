@@ -55,7 +55,7 @@ final class ConnectivityInfoTest extends TestCase
 
     public function testEveryStatusHasALabel(): void
     {
-        foreach ([NetworkCheck::REACHABLE, NetworkCheck::DNS_FAILED, NetworkCheck::BLOCKED, NetworkCheck::TLS_FAILED, NetworkCheck::ERROR] as $status) {
+        foreach ([NetworkCheck::REACHABLE, NetworkCheck::DNS_FAILED, NetworkCheck::DNS_FILTERED, NetworkCheck::BLOCKED, NetworkCheck::TLS_FAILED, NetworkCheck::INTERCEPTED, NetworkCheck::ERROR] as $status) {
             self::assertArrayHasKey($status, ConnectivityInfo::NETWORK_STATUS_LABELS);
         }
     }
