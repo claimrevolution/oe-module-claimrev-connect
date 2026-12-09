@@ -167,6 +167,8 @@ class EligibilityObjectCreator
         foreach ($resultSubscribers as $subscriberRow) {
             $pr = ValueMapping::mapPayerResponsibility(TypeCoerce::asString($subscriberRow['type'] ?? ''));
             $insuranceCompanyId = TypeCoerce::asInt($subscriberRow['insurance_company_id'] ?? 0);
+            // The payer NPI override only applies to Eligibility requests;
+            // Coverage Discovery, Demographics, and MBI Finder keep the default NPI.
             $revenueTools = EligibilityObjectCreator::buildRevenueToolsRequest(
                 $pid,
                 $pr,
@@ -174,7 +176,7 @@ class EligibilityObjectCreator
                 $providerId,
                 $facilityId,
                 $productsToRun,
-                $insuranceCompanyId > 0 ? $insuranceCompanyId : null,
+                ($hasEligibility && $insuranceCompanyId > 0) ? $insuranceCompanyId : null,
             );
             $subscriberNumber = TypeCoerce::asString($subscriberRow['policy_number'] ?? '');
             $revenueTools->subscriberFirstName = TypeCoerce::asString($subscriberRow['subscriber_fname'] ?? '');

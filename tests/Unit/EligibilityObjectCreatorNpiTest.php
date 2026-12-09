@@ -143,4 +143,37 @@ final class EligibilityObjectCreatorNpiTest extends TestCase
         self::assertSame(self::FACILITY, $requests[0]->npi);
         self::assertSame([], self::ruleQueries());
     }
+
+    /** A Coverage Discovery-only request must not apply the payer's NPI rule, even when a subscriber row exists. */
+    public function testCoverageDiscoveryKeepsTheDefaultEvenWithARuleForThePayer(): void
+    {
+        \ClaimRevStubState::$queryResults[] = self::subscriber(9);
+        self::queuePatientFacilityProvider();
+
+        $requests = EligibilityObjectCreator::buildObject(1, 'primary', null, null, null, [2]);
+
+        self::assertCount(1, $requests);
+        self::assertSame(self::FACILITY, $requests[0]->npi);
+        self::assertSame([], self::ruleQueries());
+    }
+
+    /** Two subscriber rows for different payers: only the one with a rule gets the custom NPI. */
+    public function testTwoPayersOnlyTheOneWithARuleGetsTheCustomNpi(): void
+    {
+        \ClaimRevStubState::$queryResults[] = [self::subscriber(9)[0], self::subscriber(10)[0]];
+        self::queuePatientFacilityProvider();
+        \ClaimRevStubState::$queryResults[] = ['npi_source' => 'custom', 'npi' => self::CUSTOM];
+        self::queuePatientFacilityProvider();
+        // No rule queued for the second payer — the queue runs dry and falls back to null.
+
+        $requests = EligibilityObjectCreator::buildObject(1, 'primary');
+
+        self::assertCount(2, $requests);
+        self::assertSame(self::CUSTOM, $requests[0]->npi);
+        self::assertSame(self::FACILITY, $requests[1]->npi);
+        $rule = self::ruleQueries();
+        self::assertCount(2, $rule);
+        self::assertSame([9], $rule[0]['binds']);
+        self::assertSame([10], $rule[1]['binds']);
+    }
 }

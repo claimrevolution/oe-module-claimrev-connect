@@ -16,6 +16,7 @@ NPI had no way to send it, so those checks failed.
 | Scope of a rule | **Per payer** (insurance company). Not per payer + facility. |
 | What a rule says | `provider` NPI, `facility` NPI, or a `custom` NPI entered by the user. |
 | Which checks | **Every** eligibility check for that payer: appointment, sweep, card, real-time. |
+| Which products | **Eligibility only.** Coverage Discovery, Demographics and MBI Finder requests keep the default NPI even when the subscriber's payer has a rule. |
 | Claims | **Untouched.** Eligibility only. |
 | Where it's managed | A **Payer NPI Overrides** card on the module's Setup page. |
 | Core changes | None. |
@@ -51,8 +52,16 @@ rule).
 The request built without a subscriber row (patient demographics only) has no payer and keeps the
 default.
 
+The payer id is only fed into the NPI choice when the request includes the Eligibility product
+(`EligibilityObjectCreator::buildObject`'s `$hasEligibility`); a Coverage Discovery, Demographics or
+MBI Finder request builds the subscriber data as usual but never looks up a rule, so it keeps the
+default NPI even for a payer that has one.
+
 Rules are loaded per request with one query by `insurance_company_id`. A failure to read the table
 (for example before the SQL upgrade runs) is caught and logged, and the default is used.
+
+A rule saved or deleted after a check has been queued never changes that check: the NPI is resolved
+once, when the request is built, and stored on the queued request — not re-resolved at send time.
 
 ## Setup page
 
@@ -63,7 +72,10 @@ A **Payer NPI Overrides** card on `public/setup.php`:
   dropdown, and an NPI field required only for Custom. Saving a payer that already has a rule
   replaces it.
 - The server validates the NPI (format + Luhn) and refuses an invalid custom NPI with a message.
-- `acct/bill` ACL and CSRF, like the existing Setup actions.
+- `acct/bill` ACL and CSRF, like the existing Setup actions. This is in addition to the Setup page's
+  own `admin/manage_modules` check: reaching the page at all needs module-admin access, and saving or
+  deleting a rule needs `acct/bill` on top of that. A user with module-admin access but no `acct/bill`
+  sees the rules table read-only (no Delete buttons, no add form).
 
 ## Testing
 

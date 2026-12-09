@@ -143,6 +143,7 @@ $npiSourceLabels = [
     EligibilityNpiResolver::SOURCE_FACILITY => xl("Facility NPI"),
     EligibilityNpiResolver::SOURCE_CUSTOM => xl("Custom NPI"),
 ];
+$hasNpiBillAccess = AclMain::aclCheckCore('acct', 'bill');
 
 $services = ClaimRevModuleSetup::getBackgroundServices();
 
@@ -192,7 +193,7 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
                                     <li><?php echo xlt("Key Expires"); ?>: <?php echo text($zitadelKeyInfo['keyExpires'] !== '' ? $zitadelKeyInfo['keyExpires'] : xl('Never')); ?></li>
                                     <li><?php echo xlt("Saved"); ?>: <?php echo text($zitadelKeyInfo['updatedAt']); ?></li>
                                 </ul>
-                                <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo xlj("Remove the ZITADEL key? The module will go back to the Client ID and Client Secret in Globals."); ?>);">
+                                <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Remove the ZITADEL key? The module will go back to the Client ID and Client Secret in Globals.")); ?>);">
                                     <button type="submit" name="removeZitadelKey" class="btn btn-outline-danger btn-sm"><?php echo xlt("Remove Key"); ?></button>
                                     <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
                                 </form>
@@ -307,6 +308,9 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
                             <?php if ($npiOverridesUnavailable) { ?>
                                 <p class="text-warning mb-0"><?php echo xlt("Payer NPI overrides could not be loaded. If you just upgraded the module, click Run Upgrade under Background Services."); ?></p>
                             <?php } else { ?>
+                                <?php if (!$hasNpiBillAccess) { ?>
+                                    <p class="small text-muted"><?php echo xlt("Billing access is needed to change payer NPI overrides."); ?></p>
+                                <?php } ?>
                                 <?php if ($npiOverrides === []) { ?>
                                     <p><?php echo xlt("No payer NPI overrides. Every payer gets the default NPI."); ?></p>
                                 <?php } else { ?>
@@ -316,7 +320,9 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
                                                 <th scope="col"><?php echo xlt("Payer"); ?></th>
                                                 <th scope="col"><?php echo xlt("Source"); ?></th>
                                                 <th scope="col"><?php echo xlt("NPI"); ?></th>
-                                                <th scope="col"></th>
+                                                <?php if ($hasNpiBillAccess) { ?>
+                                                    <th scope="col"></th>
+                                                <?php } ?>
                                             </tr>
                                         </thead>
                                         <tbody>
@@ -329,62 +335,66 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
                                                     <td><?php echo text($npiRuleName !== '' ? $npiRuleName : xl('Unknown payer') . ' #' . $npiRuleId); ?></td>
                                                     <td><?php echo text($npiSourceLabels[$npiRuleSource] ?? $npiRuleSource); ?></td>
                                                     <td><?php echo text(TypeCoerce::asString($npiRule['npi'] ?? '')); ?></td>
-                                                    <td class="text-right">
-                                                        <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo xlj("Remove this payer NPI override? The payer will get the default NPI."); ?>);">
-                                                            <input type="hidden" name="npiInsuranceCompanyId" value="<?php echo attr((string) $npiRuleId); ?>" />
-                                                            <button type="submit" name="deleteNpiOverride" class="btn btn-outline-danger btn-sm"><?php echo xlt("Delete"); ?></button>
-                                                            <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                                                        </form>
-                                                    </td>
+                                                    <?php if ($hasNpiBillAccess) { ?>
+                                                        <td class="text-right">
+                                                            <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Remove this payer NPI override? The payer will get the default NPI.")); ?>);">
+                                                                <input type="hidden" name="npiInsuranceCompanyId" value="<?php echo attr((string) $npiRuleId); ?>" />
+                                                                <button type="submit" name="deleteNpiOverride" class="btn btn-outline-danger btn-sm"><?php echo xlt("Delete"); ?></button>
+                                                                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                                                            </form>
+                                                        </td>
+                                                    <?php } ?>
                                                 </tr>
                                             <?php } ?>
                                         </tbody>
                                     </table>
                                 <?php } ?>
 
-                                <h6 class="mt-3"><?php echo xlt("Add or update"); ?></h6>
-                                <form method="post" action="setup.php" autocomplete="off">
-                                    <div class="form-group">
-                                        <label for="npiInsuranceCompanyId"><?php echo xlt("Payer"); ?></label>
-                                        <select class="form-control form-control-sm" id="npiInsuranceCompanyId" name="npiInsuranceCompanyId" required>
-                                            <option value=""><?php echo xlt("Choose a payer"); ?></option>
-                                            <?php foreach ($npiPayers as $npiPayer) { ?>
-                                                <option value="<?php echo attr((string) $npiPayer['id']); ?>"><?php echo text($npiPayer['name'] !== '' ? $npiPayer['name'] : '#' . $npiPayer['id']); ?></option>
-                                            <?php } ?>
-                                        </select>
-                                        <small class="form-text text-muted"><?php echo xlt("Saving a payer that already has a rule replaces it."); ?></small>
-                                    </div>
-                                    <div class="form-group">
-                                        <label for="npiSource"><?php echo xlt("Source"); ?></label>
-                                        <select class="form-control form-control-sm" id="npiSource" name="npiSource">
-                                            <?php foreach ($npiSourceLabels as $npiSourceValue => $npiSourceLabel) { ?>
-                                                <option value="<?php echo attr($npiSourceValue); ?>"><?php echo text($npiSourceLabel); ?></option>
-                                            <?php } ?>
-                                        </select>
-                                        <small class="form-text text-muted"><?php echo xlt("Provider or Facility falls back to the other NPI when the chosen one is blank."); ?></small>
-                                    </div>
-                                    <div class="form-group" id="npiValueGroup" style="display: none;">
-                                        <label for="npiValue"><?php echo xlt("Custom NPI"); ?></label>
-                                        <input type="text" class="form-control form-control-sm" id="npiValue" name="npiValue" maxlength="10" pattern="[0-9]{10}" inputmode="numeric" placeholder="<?php echo xla("10 digits"); ?>" />
-                                    </div>
-                                    <button type="submit" name="saveNpiOverride" class="btn btn-primary btn-sm"><?php echo xlt("Save"); ?></button>
-                                    <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                                </form>
-                                <script>
-                                    (function () {
-                                        var source = document.getElementById('npiSource');
-                                        var group = document.getElementById('npiValueGroup');
-                                        var input = document.getElementById('npiValue');
-                                        var custom = <?php echo js_escape(EligibilityNpiResolver::SOURCE_CUSTOM); ?>;
-                                        function sync() {
-                                            var isCustom = source.value === custom;
-                                            group.style.display = isCustom ? '' : 'none';
-                                            input.required = isCustom;
-                                        }
-                                        source.addEventListener('change', sync);
-                                        sync();
-                                    })();
-                                </script>
+                                <?php if ($hasNpiBillAccess) { ?>
+                                    <h6 class="mt-3"><?php echo xlt("Add or update"); ?></h6>
+                                    <form method="post" action="setup.php" autocomplete="off">
+                                        <div class="form-group">
+                                            <label for="npiInsuranceCompanyId"><?php echo xlt("Payer"); ?></label>
+                                            <select class="form-control form-control-sm" id="npiInsuranceCompanyId" name="npiInsuranceCompanyId" required>
+                                                <option value=""><?php echo xlt("Choose a payer"); ?></option>
+                                                <?php foreach ($npiPayers as $npiPayer) { ?>
+                                                    <option value="<?php echo attr((string) $npiPayer['id']); ?>"><?php echo text($npiPayer['name'] !== '' ? $npiPayer['name'] : '#' . $npiPayer['id']); ?></option>
+                                                <?php } ?>
+                                            </select>
+                                            <small class="form-text text-muted"><?php echo xlt("Saving a payer that already has a rule replaces it."); ?></small>
+                                        </div>
+                                        <div class="form-group">
+                                            <label for="npiSource"><?php echo xlt("Source"); ?></label>
+                                            <select class="form-control form-control-sm" id="npiSource" name="npiSource">
+                                                <?php foreach ($npiSourceLabels as $npiSourceValue => $npiSourceLabel) { ?>
+                                                    <option value="<?php echo attr($npiSourceValue); ?>"><?php echo text($npiSourceLabel); ?></option>
+                                                <?php } ?>
+                                            </select>
+                                            <small class="form-text text-muted"><?php echo xlt("Provider or Facility falls back to the other NPI when the chosen one is blank."); ?></small>
+                                        </div>
+                                        <div class="form-group" id="npiValueGroup" style="display: none;">
+                                            <label for="npiValue"><?php echo xlt("Custom NPI"); ?></label>
+                                            <input type="text" class="form-control form-control-sm" id="npiValue" name="npiValue" maxlength="10" pattern="[0-9]{10}" inputmode="numeric" placeholder="<?php echo xla("10 digits"); ?>" />
+                                        </div>
+                                        <button type="submit" name="saveNpiOverride" class="btn btn-primary btn-sm"><?php echo xlt("Save"); ?></button>
+                                        <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                                    </form>
+                                    <script>
+                                        (function () {
+                                            var source = document.getElementById('npiSource');
+                                            var group = document.getElementById('npiValueGroup');
+                                            var input = document.getElementById('npiValue');
+                                            var custom = <?php echo js_escape(EligibilityNpiResolver::SOURCE_CUSTOM); ?>;
+                                            function sync() {
+                                                var isCustom = source.value === custom;
+                                                group.style.display = isCustom ? '' : 'none';
+                                                input.required = isCustom;
+                                            }
+                                            source.addEventListener('change', sync);
+                                            sync();
+                                        })();
+                                    </script>
+                                <?php } ?>
                             <?php } ?>
                         </div>
                     </div>
