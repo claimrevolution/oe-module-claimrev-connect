@@ -18,7 +18,9 @@ namespace OpenEMR\Modules\ClaimRevConnector;
 
 use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Exception\RequestException;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Modules\ClaimRevConnector\Compat\KernelCompat;
 use Psr\Http\Message\ResponseInterface;
@@ -34,6 +36,20 @@ readonly class ClaimRevApi
      * take ~60s before the first byte comes back, so give it room.
      */
     private const HTTP_CONNECT_TIMEOUT = 30;
+
+    /**
+     * Connect timeout when a person is waiting (Test connection, saving a
+     * key, the Connectivity tab). A cold start delays the first byte, not
+     * the TCP/TLS connect, so this does not cut that off; it only stops a
+     * blackholed host from holding the page for half a minute.
+     */
+    public const INTERACTIVE_CONNECT_TIMEOUT = 5;
+
+    /**
+     * cURL errnos that fail the same way on every try (can't resolve, can't
+     * connect, timed out), so the token request is not retried on them.
+     */
+    private const NOT_RETRIED_ERRNOS = [6, 7, 28];
 
     /** Max seconds to wait for a full response after the connection is up. */
     private const HTTP_TIMEOUT = 60;
@@ -71,15 +87,30 @@ readonly class ClaimRevApi
     }
 
     /**
+     * Guzzle timeouts for the token request and the API client.
+     *
+     * @param bool $interactive a person is waiting: connect within INTERACTIVE_CONNECT_TIMEOUT
+     * @return array{connect_timeout: int, timeout: int}
+     */
+    public static function httpOptions(bool $interactive = false): array
+    {
+        return [
+            'connect_timeout' => $interactive ? self::INTERACTIVE_CONNECT_TIMEOUT : self::HTTP_CONNECT_TIMEOUT,
+            'timeout' => self::HTTP_TIMEOUT,
+        ];
+    }
+
+    /**
      * Create a ClaimRevApi instance using global configuration.
      *
      * Acquires an OAuth access token and returns a configured client. A stored
      * ZITADEL key selects ZITADEL; otherwise the B2C client ID / secret are used.
      *
+     * @param bool $interactive a person is waiting on the result (see httpOptions())
      * @throws ClaimRevAuthenticationException if token acquisition fails
      * @throws ModuleNotConfiguredException if required settings are missing
      */
-    public static function makeFromGlobals(): self
+    public static function makeFromGlobals(bool $interactive = false): self
     {
         $bootstrap = new Bootstrap(KernelCompat::resolve()->getEventDispatcher());
         $globalsConfig = $bootstrap->getGlobalConfig();
@@ -91,19 +122,17 @@ readonly class ClaimRevApi
         ], self::getVersionHeaders());
 
         if ($globalsConfig->usesZitadel()) {
-            $token = self::acquireZitadelToken($globalsConfig);
+            $token = self::acquireZitadelToken($globalsConfig, null, $interactive);
             // Without this hint the API validates every bearer token as B2C.
             $headers[ZitadelAuth::TENANT_HEADER] = ZitadelAuth::TENANT_HINT;
         } else {
-            $token = self::acquireB2cToken($globalsConfig);
+            $token = self::acquireB2cToken($globalsConfig, $interactive);
         }
 
         $client = new Client([
             'base_uri' => $apiServer,
             'headers' => $headers,
-            'connect_timeout' => self::HTTP_CONNECT_TIMEOUT,
-            'timeout' => self::HTTP_TIMEOUT,
-        ]);
+        ] + self::httpOptions($interactive));
 
         return new self($client, $token);
     }
@@ -114,7 +143,7 @@ readonly class ClaimRevApi
      * @throws ClaimRevAuthenticationException if token acquisition fails
      * @throws ModuleNotConfiguredException if required settings are missing
      */
-    private static function acquireB2cToken(GlobalConfig $globalsConfig): string
+    private static function acquireB2cToken(GlobalConfig $globalsConfig, bool $interactive = false): string
     {
         $authority = $globalsConfig->getClientAuthority();
         $clientId = $globalsConfig->getClientId();
@@ -133,7 +162,7 @@ readonly class ClaimRevApi
             'scope' => $scope,
             'client_secret' => $clientSecret,
             'grant_type' => 'client_credentials',
-        ]);
+        ], null, $interactive);
         return self::extractAccessToken($data);
     }
 
@@ -146,7 +175,7 @@ readonly class ClaimRevApi
      * @throws ClaimRevAuthenticationException if token acquisition fails
      * @throws ModuleNotConfiguredException if required settings are missing
      */
-    private static function acquireZitadelToken(GlobalConfig $globalsConfig, ?ClientInterface $tokenClient = null): string
+    private static function acquireZitadelToken(GlobalConfig $globalsConfig, ?ClientInterface $tokenClient = null, bool $interactive = false): string
     {
         // Keys and tokens are per environment; never reuse another environment's token.
         $environment = ClaimRevEnvironment::normalize($globalsConfig->getEnvironment());
@@ -162,7 +191,8 @@ readonly class ClaimRevApi
         $data = self::requestToken(
             ZitadelAuth::tokenEndpoint($authority),
             ZitadelAuth::tokenRequestForm($keyFile, $authority, $projectId, time()),
-            $tokenClient
+            $tokenClient,
+            $interactive
         );
         $token = self::extractAccessToken($data);
 
@@ -180,19 +210,19 @@ readonly class ClaimRevApi
      * @return array<string, mixed>
      * @throws ClaimRevAuthenticationException if token acquisition fails
      */
-    private static function requestToken(string $tokenUrl, #[SensitiveParameter] array $form, ?ClientInterface $client = null): array
+    private static function requestToken(string $tokenUrl, #[SensitiveParameter] array $form, ?ClientInterface $client = null, bool $interactive = false): array
     {
         // $client is a test seam; production always builds its own.
-        $client ??= new Client([
-            'connect_timeout' => self::HTTP_CONNECT_TIMEOUT,
-            'timeout' => self::HTTP_TIMEOUT,
-        ]);
+        $client ??= new Client(self::httpOptions($interactive));
         $params = ['form_params' => $form];
 
         // Token endpoints occasionally return transient TLS resets or
         // 5xx responses, especially when the client side is on a Cloud Run
         // instance just waking up. Retry a couple of times with brief backoff
         // so the user-facing "Check Now" doesn't bubble those up as errors.
+        // Only those: a host that can't be resolved, connected to or that
+        // timed out fails the same way again (an outbound firewall), and a
+        // 4xx is the same refusal every time (see isRetryable()).
         $lastException = null;
         for ($attempt = 1; $attempt <= self::TOKEN_MAX_ATTEMPTS; $attempt++) {
             try {
@@ -200,9 +230,9 @@ readonly class ClaimRevApi
                 break;
             } catch (GuzzleException $e) {
                 $lastException = $e;
-                if ($attempt === self::TOKEN_MAX_ATTEMPTS) {
+                if ($attempt === self::TOKEN_MAX_ATTEMPTS || !self::isRetryable($e)) {
                     throw new ClaimRevAuthenticationException(
-                        'Failed to acquire ClaimRev access token after ' . self::TOKEN_MAX_ATTEMPTS . ' attempts: ' . $e->getMessage(),
+                        'Failed to acquire ClaimRev access token after ' . $attempt . ' attempt' . ($attempt === 1 ? '' : 's') . ': ' . $e->getMessage(),
                         0,
                         $e
                     );
@@ -222,6 +252,28 @@ readonly class ClaimRevApi
         }
 
         return self::parseResponse($response);
+    }
+
+    /**
+     * Whether a failed token request is worth another try: a transport
+     * failure other than can't-resolve / can't-connect / timed out (a TLS
+     * reset, a dropped connection), a 5xx, or 429 Too Many Requests.
+     */
+    private static function isRetryable(GuzzleException $e): bool
+    {
+        if ($e instanceof ConnectException) {
+            $context = $e->getHandlerContext();
+            $errno = isset($context['errno']) && is_numeric($context['errno']) ? (int) $context['errno'] : null;
+            if ($errno === null && preg_match('/cURL error (\d+)/', $e->getMessage(), $m) === 1) {
+                $errno = (int) $m[1];
+            }
+            return !in_array($errno, self::NOT_RETRIED_ERRNOS, true);
+        }
+        if ($e instanceof RequestException && $e->getResponse() !== null) {
+            $status = $e->getResponse()->getStatusCode();
+            return $status >= 500 || $status === 429;
+        }
+        return true;
     }
 
     /**
