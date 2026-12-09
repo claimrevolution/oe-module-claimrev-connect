@@ -217,6 +217,7 @@ class EligibilityData
                 , DATE_FORMAT(i.subscriber_DOB, '%Y-%m-%d') as subscriber_dob
                 , i.policy_number
                 , i.type
+                , i.provider AS insurance_company_id
             from insurance_data i
             inner join insurance_companies as c ON (c.id = i.provider)
             where i.pid = ?";

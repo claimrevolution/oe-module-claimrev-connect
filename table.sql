@@ -224,6 +224,20 @@ CREATE TABLE `mod_claimrev_automation_state` (
 ) ENGINE=InnoDB;
 #EndIf
 
+-- Payer NPI overrides for eligibility requests (one rule per insurance company)
+-- npi_source is provider, facility or custom. npi is blank unless custom.
+#IfNotTable mod_claimrev_eligibility_npi
+CREATE TABLE `mod_claimrev_eligibility_npi` (
+    `id` INT(11) PRIMARY KEY AUTO_INCREMENT NOT NULL,
+    `insurance_company_id` INT(11) NOT NULL,
+    `npi_source` VARCHAR(10) NOT NULL DEFAULT 'facility',
+    `npi` VARCHAR(10) NOT NULL DEFAULT '',
+    `updated_by` BIGINT(20) DEFAULT NULL,
+    `updated_at` DATETIME DEFAULT NULL,
+    UNIQUE KEY `uk_insurance_company` (`insurance_company_id`)
+) ENGINE=InnoDB;
+#EndIf
+
 -- The services tick every 5 minutes. Each one gates itself on its own interval setting and on/off switch.
 #IfNotRow background_services name ClaimRev_Auto_Bill
 INSERT INTO `background_services` (`name`, `title`, `active`, `running`, `next_run`, `execute_interval`, `function`, `require_once`, `sort_order`) VALUES

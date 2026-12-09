@@ -36,4 +36,10 @@ class OEGlobalsBag
         }
         return (string) $value;
     }
+
+    /** Mirrors ParameterBag::getBoolean (FILTER_VALIDATE_BOOL). */
+    public function getBoolean(string $key, bool $default = false): bool
+    {
+        return filter_var($this->get($key, $default), FILTER_VALIDATE_BOOL);
+    }
 }

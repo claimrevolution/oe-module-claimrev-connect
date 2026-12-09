@@ -31,6 +31,7 @@ class EligibilityObjectCreator
      * @param int|string|null           $providerId
      * @param int|string|null           $facilityId
      * @param list<int>|null            $productsToRun
+     * @param int|null                  $insuranceCompanyId The payer whose NPI rule applies; null for none
      */
     public static function buildRevenueToolsRequest(
         int|string $pid,
@@ -39,6 +40,7 @@ class EligibilityObjectCreator
         int|string|null $providerId = null,
         int|string|null $facilityId = null,
         ?array $productsToRun = null,
+        ?int $insuranceCompanyId = null,
     ): RevenueToolsRequest {
         $facilityName = "";
         $facilityState = "";
@@ -102,11 +104,17 @@ class EligibilityObjectCreator
 
             $revenueTools->practiceName = $facilityName;
             $revenueTools->practiceState = $facilityState;
-            $revenueTools->npi = $facilityNpi;
-
-            if ($useFacility === false) {
-                $revenueTools->npi = $providerNpi;
+            // A payer rule (Setup -> Payer NPI Overrides) can pick another NPI.
+            // No payer (demographics-only request) keeps the default.
+            $rule = ($insuranceCompanyId !== null && $insuranceCompanyId > 0)
+                ? self::loadNpiRule($insuranceCompanyId)
+                : null;
+            $problem = EligibilityNpiResolver::problem($rule);
+            if ($problem !== null) {
+                error_log('ClaimRev Connect: payer NPI override for insurance company ' . $insuranceCompanyId
+                    . ' ignored, using the default NPI: ' . $problem);
             }
+            $revenueTools->npi = EligibilityNpiResolver::resolve($rule, $providerNpi, $facilityNpi, $useFacility);
 
             $revenueTools->patientFirstName = TypeCoerce::asString($patientData['fname'] ?? '');
             $revenueTools->patientLastName = TypeCoerce::asString($patientData['lname'] ?? '');
@@ -158,7 +166,16 @@ class EligibilityObjectCreator
 
         foreach ($resultSubscribers as $subscriberRow) {
             $pr = ValueMapping::mapPayerResponsibility(TypeCoerce::asString($subscriberRow['type'] ?? ''));
-            $revenueTools = EligibilityObjectCreator::buildRevenueToolsRequest($pid, $pr, $eventDate, $providerId, $facilityId, $productsToRun);
+            $insuranceCompanyId = TypeCoerce::asInt($subscriberRow['insurance_company_id'] ?? 0);
+            $revenueTools = EligibilityObjectCreator::buildRevenueToolsRequest(
+                $pid,
+                $pr,
+                $eventDate,
+                $providerId,
+                $facilityId,
+                $productsToRun,
+                $insuranceCompanyId > 0 ? $insuranceCompanyId : null,
+            );
             $subscriberNumber = TypeCoerce::asString($subscriberRow['policy_number'] ?? '');
             $revenueTools->subscriberFirstName = TypeCoerce::asString($subscriberRow['subscriber_fname'] ?? '');
             $revenueTools->subscriberLastName = TypeCoerce::asString($subscriberRow['subscriber_lname'] ?? '');
@@ -186,6 +203,23 @@ class EligibilityObjectCreator
         }
 
         return $results;
+    }
+
+    /**
+     * The payer's NPI rule, or null. Never throws: a missing table (before the
+     * SQL upgrade runs) or any other read failure must not stop eligibility.
+     *
+     * @return array{npi_source: string, npi: string}|null
+     */
+    private static function loadNpiRule(int $insuranceCompanyId): ?array
+    {
+        try {
+            return EligibilityNpiRepository::findForPayer($insuranceCompanyId);
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: payer NPI override lookup failed for insurance company '
+                . $insuranceCompanyId . ', using the default NPI: ' . $e->getMessage());
+            return null;
+        }
     }
 
     /**
