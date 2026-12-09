@@ -379,6 +379,56 @@ check", never a broken page.
 The "Test connection" result is stored in `mod_claimrev_automation_state` with a timestamp and shown
 as "last checked …".
 
+### As built (2.3.0)
+
+Where the build adds to or differs from the design above:
+
+- **Classes.** `SetupChecklist` holds one pure static check per row, over a facts array and a links
+  array; each returns `{key, status, title, detail, fix}` with status `pass`, `warn`, `fail`, `info` or
+  `unknown`, and fix `{label, href}` (a link) or `{label, action}` (a POST button name on `setup.php`,
+  CSRF-protected) or null. `SetupChecklistFacts::gather()` runs the reads, each fact in its own
+  try/catch: a fact that throws is logged as a warning and left out, and every check that needs it
+  shows **Couldn't check** (`unknown`). Gathering never writes and never calls ClaimRev. The page wraps
+  the whole card in one more guard. Summary: "N of M checks passing", where M leaves out `info` rows.
+- **Sign-in.** `SetupConnectionCheck` runs only on **Test connection** (card header button, or the row's
+  fix): `ClaimRevApi::makeFromGlobals()->getDefaultAccount()`, stored as JSON `{ok, environment, at,
+  message}` under AutomationState `setup_last_connection_test` (PHP clock, message on one line, at most
+  300 characters). Never tested, or last tested on another environment (after switching), is `unknown`
+  with the Test connection button; a failed test is `fail` with a link to the keys card.
+- **Environment has a key.** Pass for a key in the active environment (`ZitadelKeyStore::hasKey()`), or
+  for Client ID + Secret (`GlobalConfig::hasClientCredentials()`) when no other environment has a key.
+  With Client ID + Secret and a key stored only for another environment, it warns and names it (Use this
+  environment). Neither is `fail`, and names any other environment that has a key.
+- **ClaimRev X12 partner** uses `ClaimRevModuleSetup::doesPartnerExists()`, the same as the partner card
+  below it; the fix links to that card (`#claimrev-partner`).
+- **Partner SFTP credentials.** Fail when `uploads_repoint_blocked` is non-empty (shows the reason; fix
+  links to core's X12 Partners page while the credentials are still set, else **Run Upgrade**). Warn when
+  the partner (`AutoBillFacts::claimRevPartnerId()`) has an `x12_sftp_host` or `x12_sftp_login`. `info`
+  when the partner isn't found. Core's `auto_sftp_claims_to_x12_partner` is optional (Part 1), so there is
+  no check for it.
+- **Payers routed.** Active `insurance_companies` (`inactive = 0`) whose `x12_default_partner_id` is the
+  ClaimRev partner, against all active ones. Warn at 0 (or when there are no active insurance companies);
+  otherwise `info` "N of M". Fix: core's insurance company list,
+  `controller.php?practice_settings&insurance_company&action=list` (present on v7_0_2 and HEAD), webroot
+  prefixed like every core link here (`SetupChecklist::links()`).
+- **Background services.** `ClaimRev_Send`, `ClaimRev_Receive`, `ClaimRev_Elig_Send_Receive`, plus
+  `ClaimRev_Auto_Bill` / `ClaimRev_Auto_Post` when their feature is on, must have a row with `active = 1`.
+  Missing rows: **Set Defaults**. A row switched off: **Turn them on**, a new action
+  (`ClaimRevModuleSetup::activateServices()`, ClaimRev_ names only) because Set Defaults deliberately
+  keeps an admin's off toggle.
+- **Database up to date.** The table list is parsed at runtime from table.sql's `CREATE TABLE` lines
+  (`SetupChecklist::tablesFromSql()`), so it can't drift; columns are `ClaimUploadMigration::ADDED_COLUMNS`
+  checked in `information_schema` (skipped when the uploads table itself is missing). Fail: **Run Upgrade**.
+- **Automation User.** `info` when Auto-bill and ERA auto-post are both off; otherwise pass when
+  `AutomationUser::resolve()` finds the user, fail with "not set" or "not an active user" and a Globals
+  link.
+- **Uploads.** Warn when `mod_claimrev_uploads` has rows in `upload-error`, `login-error`,
+  `claim-file-error` or `changed-after-upload` (counts per status), or `waiting` rows whose
+  `COALESCE(updated_at, first_seen_at)` is more than 30 minutes old on the database clock. Fix: the X12
+  Tracker page. Before Run Upgrade the table is missing, so this row shows Couldn't check and the
+  database row says Run Upgrade.
+- The keys card and the partner card got ids (`claimrev-keys`, `claimrev-partner`) for the fix links.
+
 ---
 
 ## Cross-cutting
