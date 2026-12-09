@@ -132,15 +132,27 @@ final class ZitadelKeyEnrollmentTest extends TestCase
 
     public function testAChosenEnvironmentThatRejectsTheKeySaysWhereItWorks(): void
     {
-        // Production chosen, production rejects; the probe of the built-ins finds staging.
-        $result = $this->enrollment([self::rejected(), self::rejected(), self::accepted()])
+        // Production chosen, production rejects; only staging is asked next.
+        $result = $this->enrollment([self::rejected(), self::accepted()])
             ->enroll(TestKeys::keyFileJson(), 'P', self::config());
 
+        self::assertSame(['auth.claimrev.com', 'auth-staging.claimrev.com'], $this->probedHosts(), 'production is not asked twice');
         self::assertFalse($result->saved);
         self::assertSame(ZitadelKeyEnrollment::REJECTED, $result->outcome);
         self::assertSame('P', $result->environment);
         self::assertSame('S', $result->worksIn);
         self::assertSame([], $this->tables->keys);
+    }
+
+    public function testARefusedStagingChoiceAsksOnlyProduction(): void
+    {
+        $result = $this->enrollment([self::rejected(), self::accepted()])
+            ->enroll(TestKeys::keyFileJson(), 's', self::config());
+
+        self::assertSame(ZitadelKeyEnrollment::REJECTED, $result->outcome);
+        self::assertSame('S', $result->environment);
+        self::assertSame('P', $result->worksIn);
+        self::assertSame(['auth-staging.claimrev.com', 'auth.claimrev.com'], $this->probedHosts());
     }
 
     public function testCustomIsVerifiedAgainstTheOverrideInstance(): void

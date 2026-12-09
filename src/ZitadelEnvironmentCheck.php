@@ -34,8 +34,14 @@ final class ZitadelEnvironmentCheck
     public const ACCEPTED = 'accepted';
     /** The instance answered and refused the key. */
     public const REJECTED = 'rejected';
-    /** No answer either way: network failure or a server error. */
+    /** No answer either way: network failure, a timeout, rate limiting or a server error. */
     public const UNREACHABLE = 'unreachable';
+
+    /**
+     * Short timeouts: a person is waiting on the Setup or Connectivity tab,
+     * and Detect automatically may ask two instances in a row.
+     */
+    public const HTTP_OPTIONS = ['connect_timeout' => 5, 'timeout' => 8];
 
     public function __construct(private readonly ClientInterface $client)
     {
@@ -43,8 +49,7 @@ final class ZitadelEnvironmentCheck
 
     public static function make(): self
     {
-        // Short timeouts: a person is waiting on the Setup or Connectivity tab.
-        return new self(new Client(['connect_timeout' => 10, 'timeout' => 15]));
+        return new self(new Client(self::HTTP_OPTIONS));
     }
 
     /**
@@ -67,7 +72,8 @@ final class ZitadelEnvironmentCheck
         if ($status === 200) {
             return self::ACCEPTED;
         }
-        return $status >= 500 ? self::UNREACHABLE : self::REJECTED;
+        // 408 Request Timeout and 429 Too Many Requests say nothing about the key.
+        return $status >= 500 || $status === 408 || $status === 429 ? self::UNREACHABLE : self::REJECTED;
     }
 
     /**
@@ -75,12 +81,16 @@ final class ZitadelEnvironmentCheck
      * at the first that accepts the key.
      *
      * @param array{keyId: string, key: string, userId: string} $keyFile
+     * @param ?string $skip an environment already asked (and refused), not asked again
      * @return array{environment: ?string, statuses: array<string, string>}
      */
-    public function detect(#[SensitiveParameter] array $keyFile): array
+    public function detect(#[SensitiveParameter] array $keyFile, ?string $skip = null): array
     {
         $statuses = [];
         foreach (GlobalConfig::builtInZitadelInstances() as $env => $instance) {
+            if ($env === $skip) {
+                continue;
+            }
             $statuses[$env] = $this->probe($keyFile, $instance['authority'], $instance['projectId']);
             if ($statuses[$env] === self::ACCEPTED) {
                 return ['environment' => $env, 'statuses' => $statuses];
@@ -93,10 +103,11 @@ final class ZitadelEnvironmentCheck
      * The built-in environment whose ZITADEL instance accepts this key, or null if none does.
      *
      * @param array{keyId: string, key: string, userId: string} $keyFile
+     * @param ?string $skip an environment already asked (and refused), not asked again
      */
-    public function findEnvironment(#[SensitiveParameter] array $keyFile): ?string
+    public function findEnvironment(#[SensitiveParameter] array $keyFile, ?string $skip = null): ?string
     {
-        return $this->detect($keyFile)['environment'];
+        return $this->detect($keyFile, $skip)['environment'];
     }
 
     /**
@@ -107,12 +118,30 @@ final class ZitadelEnvironmentCheck
     public static function mismatchHint(GlobalConfig $config): ?string
     {
         try {
-            $current = $config->getEnvironment();
-            $found = self::make()->findEnvironment(ZitadelKeyStore::getKeyFile($current));
+            return self::make()->mismatchFor($config);
         } catch (\Throwable) {
             return null;
         }
-        return $found === null || $found === $current ? null : self::describeMismatch($found, $current);
+    }
+
+    /**
+     * mismatchHint() with this instance's client. The active environment
+     * just failed to sign in, so only the other built-in one is asked. Null
+     * for Custom (D): a D key is for an instance of its own, and finding it
+     * on P or S would not mean it was stored in the wrong place.
+     */
+    public function mismatchFor(GlobalConfig $config): ?string
+    {
+        try {
+            $current = ClaimRevEnvironment::normalize($config->getEnvironment());
+            if ($current === 'D') {
+                return null;
+            }
+            $found = $this->findEnvironment(ZitadelKeyStore::getKeyFile($current), $current);
+        } catch (\Throwable) {
+            return null;
+        }
+        return $found === null ? null : self::describeMismatch($found, $current);
     }
 
     public static function describeMismatch(string $keyEnvironment, string $storedEnvironment): string

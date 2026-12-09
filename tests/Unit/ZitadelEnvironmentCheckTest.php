@@ -11,9 +11,13 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use OpenEMR\Common\Crypto\CryptoGen;
+use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
+use OpenEMR\Modules\ClaimRevConnector\Tests\Support\FakeAuthTables;
 use OpenEMR\Modules\ClaimRevConnector\Tests\Support\TestKeys;
 use OpenEMR\Modules\ClaimRevConnector\ZitadelAuth;
 use OpenEMR\Modules\ClaimRevConnector\ZitadelEnvironmentCheck;
+use OpenEMR\Modules\ClaimRevConnector\ZitadelKeyStore;
 use PHPUnit\Framework\TestCase;
 
 final class ZitadelEnvironmentCheckTest extends TestCase
@@ -113,6 +117,58 @@ final class ZitadelEnvironmentCheckTest extends TestCase
             ZitadelEnvironmentCheck::UNREACHABLE,
             $check->probe(self::key(), 'https://auth.claimrev.com', '394259562464542723')
         );
+    }
+
+    public function testTimeoutAndRateLimitCountAsUnreachableNotRejected(): void
+    {
+        foreach ([408, 429] as $status) {
+            $check = $this->check([new Response($status)]);
+
+            self::assertSame(
+                ZitadelEnvironmentCheck::UNREACHABLE,
+                $check->probe(self::key(), 'https://auth.claimrev.com', '394259562464542723'),
+                "HTTP {$status} says nothing about the key"
+            );
+        }
+    }
+
+    public function testProbesUseShortTimeouts(): void
+    {
+        self::assertSame(['connect_timeout' => 5, 'timeout' => 8], ZitadelEnvironmentCheck::HTTP_OPTIONS);
+    }
+
+    public function testAnEnvironmentAlreadyProbedCanBeSkipped(): void
+    {
+        $check = $this->check([self::tokenResponse()]);
+
+        self::assertSame('S', $check->findEnvironment(self::key(), 'P'));
+        self::assertSame(['auth-staging.claimrev.com'], $this->probedHosts());
+    }
+
+    public function testTheMismatchHintNeverReprobesTheActiveEnvironment(): void
+    {
+        \ClaimRevStubState::reset();
+        ZitadelKeyStore::resetMemo();
+        $tables = new FakeAuthTables();
+        $tables->putKey('P', (new CryptoGen())->encryptStandard(TestKeys::keyFileJson()));
+        $check = $this->check([self::tokenResponse()]);
+
+        $hint = $check->mismatchFor(new GlobalConfig([GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'P']));
+
+        self::assertSame(['auth-staging.claimrev.com'], $this->probedHosts(), 'P already failed to sign in; only S is asked');
+        self::assertSame(ZitadelEnvironmentCheck::describeMismatch('S', 'P'), $hint);
+    }
+
+    public function testTheMismatchHintIsNullForCustom(): void
+    {
+        \ClaimRevStubState::reset();
+        ZitadelKeyStore::resetMemo();
+        $tables = new FakeAuthTables();
+        $tables->putKey('D', (new CryptoGen())->encryptStandard(TestKeys::keyFileJson()));
+        $check = $this->check([self::tokenResponse()]);
+
+        self::assertNull($check->mismatchFor(new GlobalConfig([GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'D'])));
+        self::assertSame([], $this->probedHosts());
     }
 
     public function testACustomInstanceCanBeProbedDirectly(): void

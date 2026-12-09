@@ -142,10 +142,11 @@ readonly class ClaimRevApi
      * expires (ZITADEL issues 12-hour tokens, so background services and page
      * loads reuse one instead of each minting their own).
      *
+     * @param ?ClientInterface $tokenClient test seam for the token request; null in production
      * @throws ClaimRevAuthenticationException if token acquisition fails
      * @throws ModuleNotConfiguredException if required settings are missing
      */
-    private static function acquireZitadelToken(GlobalConfig $globalsConfig): string
+    private static function acquireZitadelToken(GlobalConfig $globalsConfig, ?ClientInterface $tokenClient = null): string
     {
         // Keys and tokens are per environment; never reuse another environment's token.
         $environment = ClaimRevEnvironment::normalize($globalsConfig->getEnvironment());
@@ -160,7 +161,8 @@ readonly class ClaimRevApi
 
         $data = self::requestToken(
             ZitadelAuth::tokenEndpoint($authority),
-            ZitadelAuth::tokenRequestForm($keyFile, $authority, $projectId, time())
+            ZitadelAuth::tokenRequestForm($keyFile, $authority, $projectId, time()),
+            $tokenClient
         );
         $token = self::extractAccessToken($data);
 
@@ -178,9 +180,10 @@ readonly class ClaimRevApi
      * @return array<string, mixed>
      * @throws ClaimRevAuthenticationException if token acquisition fails
      */
-    private static function requestToken(string $tokenUrl, #[SensitiveParameter] array $form): array
+    private static function requestToken(string $tokenUrl, #[SensitiveParameter] array $form, ?ClientInterface $client = null): array
     {
-        $client = new Client([
+        // $client is a test seam; production always builds its own.
+        $client ??= new Client([
             'connect_timeout' => self::HTTP_CONNECT_TIMEOUT,
             'timeout' => self::HTTP_TIMEOUT,
         ]);

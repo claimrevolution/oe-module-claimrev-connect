@@ -68,13 +68,16 @@ final class ZitadelKeyEnrollment
             return new ZitadelKeyEnrollmentResult(self::SAVED, $found['environment']);
         }
 
-        if (!ClaimRevEnvironment::isValid($choice)) {
+        $code = ClaimRevEnvironment::canonical($choice);
+        if ($code === null) {
             throw new \InvalidArgumentException("Unknown ClaimRev environment '{$choice}'.");
         }
+        $choice = $code;
         $instance = $config->zitadelInstanceFor($choice);
         $status = $this->check->probe($keyFile, $instance['authority'], $instance['projectId']);
         if ($status === ZitadelEnvironmentCheck::REJECTED) {
-            return new ZitadelKeyEnrollmentResult(self::REJECTED, $choice, $this->check->findEnvironment($keyFile));
+            // $choice has just refused it; ask only the other built-in instance(s).
+            return new ZitadelKeyEnrollmentResult(self::REJECTED, $choice, $this->check->findEnvironment($keyFile, $choice));
         }
         ZitadelKeyStore::saveKeyFile($json, $choice);
         return new ZitadelKeyEnrollmentResult(
