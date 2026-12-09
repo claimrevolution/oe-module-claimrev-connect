@@ -30,6 +30,20 @@ final class AutomationState
     public const AUTO_POST_FETCH_FAILURES = 'auto_post_fetch_failures';
     /** When mod_claimrev_uploads was seeded from core's x12_remote_tracker (ClaimUploadMigration). */
     public const UPLOADS_SEEDED = 'uploads_seeded';
+    /**
+     * When ClaimRev_Send last looked for new files in core's claims table,
+     * on the database clock: the discovery throttle and the high-water mark
+     * for its window.
+     */
+    public const UPLOADS_LAST_DISCOVERY = 'uploads_last_discovery';
+    /** '1' when auto-bill generated a file and the next send run should discover now. */
+    public const UPLOADS_DISCOVER_NOW = 'uploads_discover_now';
+    /**
+     * Why the upgrade left core's X12_SFTP service on the module's no-op mock
+     * (the ClaimRev partner has SFTP credentials, or was not found); '' once
+     * it was repointed. Read by the Setup checklist.
+     */
+    public const UPLOADS_REPOINT_BLOCKED = 'uploads_repoint_blocked';
 
     public static function get(string $name): ?string
     {

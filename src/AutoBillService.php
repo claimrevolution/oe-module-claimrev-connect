@@ -128,6 +128,11 @@ final class AutoBillService
                 AutomationNotifier::send('Auto-billing needs attention', $summary['problems']);
                 return $summary;
             });
+            if ($summary['sent'] > 0) {
+                // Let the next ClaimRev_Send run pick the new file up
+                // without waiting out its discovery throttle.
+                ClaimUpload::requestDiscovery();
+            }
             if ($summary['sent'] + $summary['errors'] > 0) {
                 $logger->info('ClaimRev auto-bill run', $summary);
             }
