@@ -6,6 +6,7 @@
 - **ERA auto-post.** ERAs post automatically when their ClaimRev ERA classification is in `ERA Classifications to Auto-post` (default: Paid, PartiallyPaid, PatientResponsibility, Capitation). Everything else — reversals, pended claims, an unsupported claim status, out-of-order payer levels, unmatched ERAs — is held for review, along with anything auto-post's own posting attempt failed on. Off by default (`Enable ERA Auto-post`); a new background service (`ClaimRev_Auto_Post`, every 5 minutes) does the posting. Auto-post honors **Test Mode**: it never marks an advice worked on ClaimRev while Test Mode is on.
 - Held ERAs are listed from the dashboard (grouped by why they're held) with a **Dismiss** action that marks the advice worked on ClaimRev and drops the row.
 - Dashboard cards for auto-billing (waiting, changed, skipped, error, interrupted, sent by payer level, forwarded, rejected, not flagged in the last 12 months) and ERA auto-post (posted today/this week, held by reason, denials to work). Each card degrades to a small warning instead of a fatal if its query fails — most likely right after an upgrade, before the module's SQL upgrade has been run.
+- **Payer-specific NPI for eligibility.** A new **Payer NPI Overrides** card on the Setup page sets, per insurance company, which NPI its eligibility checks send: the provider NPI, the facility NPI, or a custom NPI entered there. It applies to every eligibility check for that payer (appointment, sweep, card and real-time); claims are unchanged. Payers without a rule keep today's NPI (the facility NPI, or the provider NPI when `Use Facility for Eligibility` is off). A Provider or Facility rule falls back to the other NPI when the chosen one is blank. A custom NPI must be 10 digits with a valid NPI check digit; one that is not is logged and the default NPI is sent, so a bad entry never blocks a payer's checks. Changing rules requires `acct/bill`.
 
 ### Fixed
 - OpenEMR 8.0.0.x: the automation user's run-as session now falls back correctly where that version's session handling differs from later releases.
@@ -17,6 +18,7 @@
 
 ### Upgrade notes
 - Three new tables (`mod_claimrev_ready_to_bill`, `mod_claimrev_era_exceptions`, `mod_claimrev_automation_state`) and two background services (`ClaimRev_Auto_Bill`, `ClaimRev_Auto_Post`) are created on upgrade.
+- A fourth new table, `mod_claimrev_eligibility_npi`, holds the payer NPI overrides. Until the upgrade has run (Setup → Run Upgrade), eligibility checks keep sending the default NPI and the Setup card shows a notice.
 - Auto-bill generates 837P (professional) claims only. An encounter with a saved UB04 is skipped with "Institutional (837I), bill manually".
 - `Auto Send Claim Files` must also be on for generated claims to upload; otherwise they sit in the queue.
 - Core's own `Automatically SFTP Claims To X12 Partner` (Administration → Globals → Billing) must be on too — without it, core writes the claim file but never queues it for upload, so auto-bill stops with a notice (at most one per day) rather than silently stranding files.

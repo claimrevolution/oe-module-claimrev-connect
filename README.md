@@ -143,6 +143,7 @@ OpenEMR `#IfNotRow / #IfNotColumnType / #IfNotTable / #EndIf` directives.
 | `mod_claimrev_ready_to_bill`         | One row per encounter marked Ready to bill: state (waiting/held_changed/skipped/error/generating/sent/forwarded/rejected), billing-line fingerprint, sent-by-level timestamps, last file name. |
 | `mod_claimrev_era_exceptions`        | ERAs auto-post held for a person to review: reason, classification, amount, attempts (for retried post errors). |
 | `mod_claimrev_automation_state`      | Key/value store for the auto-bill and auto-post background services: last-run times, the auto-post day cursor, fetch-failure counts. |
+| `mod_claimrev_eligibility_npi`       | Per-payer NPI override for eligibility requests (one row per insurance company): source provider/facility/custom, the custom NPI, who changed it and when. Managed on the Setup page. |
 
 ---
 
