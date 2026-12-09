@@ -18,8 +18,9 @@ use OpenEMR\Billing\BillingProcessor\BillingProcessor;
 
 /**
  * Drives core BillingProcessor exactly as Billing Manager's "Generate X12"
- * button does (bn_x12 + btn-continue), so core marks lines billed, writes
- * claims history and queues the file in x12_remote_tracker for upload.
+ * button does (bn_x12 + btn-continue), so core marks lines billed and
+ * writes claims history. ClaimUpload finds the batch file on core's claims
+ * table and uploads it.
  */
 final class CoreClaimGenerator implements ClaimGenerator
 {
@@ -85,10 +86,10 @@ final class CoreClaimGenerator implements ClaimGenerator
 
     /**
      * Core names the batch file date('Y-m-d-His') (plus "-p<partner>" for the
-     * per-insurance generator) and appends to it, and each call queues an
-     * x12_remote_tracker row for that filename. Two calls in the same second
-     * would merge into one file that is uploaded twice, so every call starts
-     * in a later second than the previous call ended in.
+     * per-insurance generator) and appends to it, and ClaimUpload uploads
+     * each filename once. Two calls in the same second would merge into one
+     * file that may already have been uploaded after the first call, so
+     * every call starts in a later second than the previous call ended in.
      */
     private static function waitForNextSecond(): void
     {

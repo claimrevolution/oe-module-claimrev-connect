@@ -212,12 +212,13 @@ final class AutoBillFacts
      * - NOT_BILLED: it still has unbilled lines, so generation did not reach
      *   it. Safe to try again.
      * - NO_FILE: core marked it billed, but no line was stamped with a batch
-     *   file since $since, the file is not on disk, or (when core queues
-     *   uploads) no x12_remote_tracker row exists for it. Core marks each
-     *   claim billed before the batch file is written, so a failure part-way
+     *   file since $since, or the file is not on disk. Core marks each claim
+     *   billed before the batch file is written, so a failure part-way
      *   leaves exactly this. Never retried: generating again would bill it
      *   twice.
-     * - GENERATED: billed, stamped, on disk and queued. 'file' is the batch.
+     * - GENERATED: billed, stamped and on disk. 'file' is the batch.
+     *   ClaimUpload finds it on core's claims table and uploads it; core's
+     *   x12_remote_tracker is not involved.
      *
      * @return array{outcome: string, file: string}
      */
@@ -249,16 +250,6 @@ final class AutoBillFacts
         $partnerId = TypeCoerce::asInt($row['x12_partner_id'] ?? 0);
         if (!self::batchFileExists($file, $partnerId)) {
             return ['outcome' => self::NO_FILE, 'file' => $file];
-        }
-        if (TypeCoerce::asBool(OEGlobalsBag::getInstance()->get('auto_sftp_claims_to_x12_partner'))) {
-            $queued = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
-                'SELECT COUNT(*) AS n FROM x12_remote_tracker WHERE x12_filename = ?',
-                'n',
-                [$file]
-            ));
-            if ($queued === 0) {
-                return ['outcome' => self::NO_FILE, 'file' => $file];
-            }
         }
         return ['outcome' => self::GENERATED, 'file' => $file];
     }

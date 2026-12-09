@@ -65,19 +65,16 @@ final class AutoBillFactsTest extends TestCase
         self::assertSame(['outcome' => AutoBillFacts::GENERATED, 'file' => '2026-12-07-100001-batch.txt'], $r);
     }
 
-    public function testUploadsOnRequireATrackerRow(): void
+    public function testCoreSftpSettingOnNeedsNoTrackerRow(): void
     {
         \ClaimRevStubState::$globals['auto_sftp_claims_to_x12_partner'] = '1';
         $this->writeBatch('2026-12-07-100001-batch.txt');
-        // unbilled, stamped row, partner dir (none), tracker count
-        \ClaimRevStubState::$queryResults = [0, ['process_file' => '2026-12-07-100001-batch.txt', 'x12_partner_id' => 4], '', 0];
-        self::assertSame(AutoBillFacts::NO_FILE, AutoBillFacts::generatedFile(1, 5, 'x')['outcome']);
-
-        \ClaimRevStubState::$queryResults = [0, ['process_file' => '2026-12-07-100001-batch.txt', 'x12_partner_id' => 4], '', 1];
+        // unbilled, stamped row, partner dir (none)
+        \ClaimRevStubState::$queryResults = [0, ['process_file' => '2026-12-07-100001-batch.txt', 'x12_partner_id' => 4], ''];
         self::assertSame(AutoBillFacts::GENERATED, AutoBillFacts::generatedFile(1, 5, 'x')['outcome']);
-        $last = \ClaimRevStubState::$queries[array_key_last(\ClaimRevStubState::$queries)];
-        self::assertStringContainsString('x12_remote_tracker', $last['sql']);
-        self::assertSame(['2026-12-07-100001-batch.txt'], $last['binds']);
+        foreach (\ClaimRevStubState::$queries as $q) {
+            self::assertStringNotContainsString('x12_remote_tracker', $q['sql']);
+        }
     }
 
     public function testPerInsuranceFileInThePartnerDirectoryIsFound(): void

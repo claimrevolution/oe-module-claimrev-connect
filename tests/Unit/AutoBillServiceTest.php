@@ -303,14 +303,10 @@ final class AutoBillServiceTest extends TestCase
         self::assertCount(2, $summary['problems']);
     }
 
-    public function testConfigProblemNeedsThePartnerAndCoreUploadQueueing(): void
+    public function testConfigProblemNeedsOnlyTheClaimRevPartner(): void
     {
-        self::assertNull(AutoBillService::configProblem(4, '1'));
-        self::assertNull(AutoBillService::configProblem(4, true));
-        self::assertStringContainsString('X12 partner', (string) AutoBillService::configProblem(0, '1'));
-        self::assertStringContainsString('Automatically SFTP', (string) AutoBillService::configProblem(4, '0'));
-        self::assertNotNull(AutoBillService::configProblem(4, ''));
-        self::assertNotNull(AutoBillService::configProblem(4, null));
+        self::assertNull(AutoBillService::configProblem(4));
+        self::assertStringContainsString('X12 partner', (string) AutoBillService::configProblem(0));
     }
 
     public function testConfigNoticeIsSentAtMostOncePerDay(): void

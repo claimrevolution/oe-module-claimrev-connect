@@ -101,7 +101,7 @@ final class AutoBillService
             }
             AutomationState::set(AutomationState::AUTO_BILL_LAST_RUN, date('Y-m-d H:i:s'));
             $partnerId = AutoBillFacts::claimRevPartnerId();
-            $problem = self::configProblem($partnerId, $globals->get('auto_sftp_claims_to_x12_partner'));
+            $problem = self::configProblem($partnerId);
             if ($problem !== null) {
                 // Leave every row alone: skipping them all would need every
                 // encounter re-flagged once the setting is fixed.
@@ -144,17 +144,13 @@ final class AutoBillService
      * A setting that would make every run fail or strand its files, or null.
      * Checked before any row is touched.
      *
-     * Without core's auto_sftp_claims_to_x12_partner, core writes the batch
-     * but never queues it in x12_remote_tracker, so nothing would upload it.
+     * Core's auto_sftp_claims_to_x12_partner is not needed: ClaimUpload finds
+     * generated files on core's claims table, with the setting on or off.
      */
-    public static function configProblem(int $claimRevPartnerId, mixed $autoSftp): ?string
+    public static function configProblem(int $claimRevPartnerId): ?string
     {
         if ($claimRevPartnerId <= 0) {
             return 'The ClaimRev X12 partner was not found. Check the X12 partner name in the ClaimRev Connect settings.';
-        }
-        if (!TypeCoerce::asBool($autoSftp)) {
-            return 'Core setting "Automatically SFTP Claims To X12 Partner" is off, so generated claims would never be '
-                . 'queued for upload. Turn it on under Administration > Globals > Billing.';
         }
         return null;
     }
