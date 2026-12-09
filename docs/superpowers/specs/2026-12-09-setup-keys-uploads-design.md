@@ -261,7 +261,7 @@ appended a second batch under the same name) is not deduplicated, so it is never
 
 On first use (`ZitadelKeyStore`, lazily), if `mod_claimrev_auth_keys` is empty and
 `mod_claimrev_auth` row 1 has a key, copy the key and token into the row for the current
-environment global (default `P`), then clear `mod_claimrev_auth`'s key columns. There is no
+environment global (default `P`), then clear `mod_claimrev_auth`'s key columns (as built: the old row is kept for rollback and a marker makes the copy one-time; see As built below). There is no
 network call. `mod_claimrev_auth` stays in place, so older code paths don't fail.
 
 ### API
