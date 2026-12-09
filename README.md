@@ -15,7 +15,7 @@ tables.
 
 | Page                              | What it does                                                                                                              |
 | --------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `public/x12Tracker.php`           | Tracks claim files sent to ClaimRev (status, retry).                                                                      |
+| `public/x12Tracker.php`           | Tracks claim files sent to ClaimRev (`mod_claimrev_uploads`: status, attempts, retry).                                    |
 | `public/era.php`                  | Lists ERA / 835 files received from ClaimRev with download.                                                               |
 | `public/payment_advice.php`       | ERA-driven payment advice search + posting to OpenEMR's `ar_session` / `ar_activity`. Single-row + batch post supported.  |
 | `public/claims.php`               | Claim search against the ClaimRev portal with detail expansion, sort, CSV export, requeue, mark-worked, and editor links. |
@@ -143,6 +143,7 @@ OpenEMR `#IfNotRow / #IfNotColumnType / #IfNotTable / #EndIf` directives.
 | `mod_claimrev_ready_to_bill`         | One row per encounter marked Ready to bill: state (waiting/held_changed/skipped/error/generating/sent/forwarded/rejected), billing-line fingerprint, sent-by-level timestamps, last file name. |
 | `mod_claimrev_era_exceptions`        | ERAs auto-post held for a person to review: reason, classification, amount, attempts (for retried post errors). |
 | `mod_claimrev_automation_state`      | Key/value store for the auto-bill and auto-post background services: last-run times, the auto-post day cursor, fetch-failure counts. |
+| `mod_claimrev_uploads`               | One row per claim batch file sent to ClaimRev: status (waiting/in-progress/success/claim-file-error/upload-error/login-error), last message, upload attempts, first seen / uploaded times. Files are found on core's `claims` table (billed to the ClaimRev X12 partner), so core's `x12_remote_tracker` and its SFTP setting aren't needed. Shown on the X12 Tracker page. |
 | `mod_claimrev_eligibility_npi`       | Per-payer NPI override for eligibility requests (one row per insurance company): source provider/facility/custom, the custom NPI, who changed it and when. Managed on the Setup page. |
 
 ---

@@ -97,6 +97,29 @@ With core's SFTP global off, Billing Manager's "Generate X12" offers the batch f
 download (core's normal behavior for non-SFTP partners). This is harmless and goes in the release
 notes.
 
+### As built (2.3.0)
+
+Where the build adds to or differs from the design above:
+
+- **Mock file kept for one release.** `src/SFTP_Mock_Service.php` stays as a no-op (marked "remove in
+  2.4"), because a site can deploy the new files before the upgrade repoints `X12_SFTP`. Removing the
+  module (`ModuleManagerListener::unregister`) also repoints the row.
+- **The send run prepares its own table.** If `mod_claimrev_uploads` is missing, `ClaimRev_Send` runs
+  `runMigrations()` itself, and it retries the seed until it has run. Discovery waits for the seed
+  (`AutomationState` key `uploads_seeded`), and the seed waits for the ClaimRev partner to be found, so
+  history is never re-sent because the partner name was wrong for a while.
+- **Untracked files at upgrade are parked, not sent.** Files billed in the last 30 days with no tracker row
+  (core's SFTP global was off, so the module never sent them; they may have been uploaded by hand) are
+  seeded as `upload-error` with attempts = 5 and a message saying why. A person retries them.
+- **Sign-in failures don't use up attempts.** `attempts` counts upload attempts only. `login-error` rows go
+  back to `waiting` every run until sign-in works.
+- **File not written yet.** Core marks claims billed before it writes the batch, so a missing file, or one
+  with no `IEA` segment yet, stays `waiting` (with a note) for 60 minutes before it becomes
+  `claim-file-error`.
+- The mirror to `x12_remote_tracker` is limited to rows for the ClaimRev partner.
+- The discovery query scans core's `claims` table, which has no index on `process_time` or
+  `x12_partner_id`. It runs once a minute. Watch it on large sites.
+
 ---
 
 ## Part 2: One ZITADEL key per environment

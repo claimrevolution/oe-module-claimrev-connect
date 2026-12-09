@@ -7,9 +7,10 @@ Both ship in the same module version, with other items still to come.
 
 Providers want claims to leave OpenEMR without anyone doing anything after the visit is coded.
 
-- The module already **uploads** 837 files on its own. Billing Manager's *Generate X12* queues a file
-  in `x12_remote_tracker`, and X12_SFTP sends it when `oe_claimrev_config_auto_send_claim_files` is on
-  (`src/Billing_Claimrev_Service.php`).
+- The module already **uploads** 837 files on its own. `ClaimRev_Send` finds the batch files billed to
+  the ClaimRev partner in core's `claims` table and sends them when `oe_claimrev_config_auto_send_claim_files`
+  is on (`src/Billing_Claimrev_Service.php`, `src/ClaimUpload.php`), tracking each in
+  `mod_claimrev_uploads`. (Updated 2026-12-09: since 2.3.0 uploads no longer use `x12_remote_tracker` or core's SFTP setting. See `2026-12-09-setup-keys-uploads-design.md`, Part 1.)
 - **Generating** the 837 is still manual: someone has to filter, select and generate in Billing Manager.
 - Core has no "this encounter is done and billable" signal. `billing.billed = 0` only means nobody has
   generated a claim yet. It does not mean the provider is finished.
@@ -32,7 +33,7 @@ Providers want claims to leave OpenEMR without anyone doing anything after the v
 | Rejections | **Display only.** When the claim status sync (2026-10-20 spec) marks a sent claim denied, the flag row moves to `rejected` with the reason. Nothing is re-sent automatically: a person uses **Re-Open** in Billing Manager, fixes the claim and re-flags it. Core's denied status (`claims.status` 7) leaves `billing.billed = 1`, so re-flagging *without* Re-Open is skipped as *Claim is marked denied — re-open it in Billing Manager, then mark ready again*. Only a transient payer or system error could safely be retried unchanged (see "Later"). |
 | Claim types | **837P only.** Core's 837I path needs UB04 data the fee sheet never captures (type of bill, revenue codes, admission and discharge fields), and its generator pulls in UI-side code (`interface/billing/ub04_dispose.php`). An encounter that would bill on a UB04 is skipped with the reason *institutional (837I), bill manually*. No customer bills institutional through the module today. |
 | Default | **Off.** Each practice opts in. |
-| One file per generate call | **Each call to core starts in a later second than the previous call ended.** Core names batch files `Y-m-d-His-batch.txt` and appends to them, and every call queues an `x12_remote_tracker` row for its filename. Two calls in one second (the batch and a one-claim retry) would merge into one file that is uploaded twice. |
+| One file per generate call | **Each call to core starts in a later second than the previous call ended.** Core names batch files `Y-m-d-His-batch.txt` and appends to them, and the uploader sends each filename once. Two calls in one second (the batch and a one-claim retry) would merge into one file that may already have been uploaded after the first call. |
 | "Generate X-12 Based On Insurance Company" (`gen_x12_based_on_ins_co`) | **Supported.** Core then uses `GeneratorX12Direct`, whose files are named `Y-m-d-His-batch-p<partner id>.txt` and written to the partner's `x12_sftp_local_dir` when set. That is still unique per second, so the one-second rule above covers it and auto-bill does not refuse to run with it on. Verification looks for the file in both the edi directory and the partner directory. |
 
 ## Flag and fingerprint
@@ -144,9 +145,9 @@ the queue*) when auto-bill is on and auto-send is off.
    sent, mark the encounter ready again*. This runs before the due re-check and the configuration check,
    so stuck rows are released even while the settings are broken.
    Re-check that the run is due once the lock is held (another process may have just finished one).
-   Then check the configuration before touching any other row: the ClaimRev X12 partner must exist and core's
-   *Automatically SFTP Claims To X12 Partner* (`auto_sftp_claims_to_x12_partner`) must be on (without it
-   core writes the file but never queues it for upload). If either is wrong, log a warning, send at most
+   Then check the configuration before touching any other row: the ClaimRev X12 partner must exist.
+   Core's *Automatically SFTP Claims To X12 Partner* (`auto_sftp_claims_to_x12_partner`) is not needed
+   (it was until 2.3.0, when uploads stopped using core's tracker). If the partner is missing, log a warning, send at most
    one notice a day (`mod_claimrev_automation_state` key `auto_bill_config_notice`), and stop. No other
    row changes, so nothing has to be re-flagged once the setting is fixed.
 2. Select rows with `state IN ('waiting','error')` and `attempts < 3`, plus encounters that core has
@@ -182,16 +183,16 @@ the queue*) when auto-bill is on and auto-send is off.
    or `sent`, so a Clear that raced in wins), re-select which batch rows are now `generating` and drop the
    rest, then pass the encounters to `BillingProcessor` as a single batch,
    which produces one 837 per run. Core marks the billing rows billed, updates `last_level_billed`, writes
-   claims history and queues the file in `x12_remote_tracker`. Core's billing log is written
+   claims history (`claims.process_file`, where the uploader finds the file). Core's billing log is written
    (`onLogComplete`) and its messages (`bill_info`) are kept for error reasons.
 5. **Verify each encounter**; never trust the return value or the absence of an exception. Core marks each
    claim billed and stamps `process_file` before it writes the batch, so a failure part-way leaves claims
    that look billed with no file. An encounter is *sent* only when all its billable lines are billed, a
    line was stamped with a file since the clock reading (`process_date >= since`, both on the MySQL
-   clock), that file exists on disk (edi directory or the partner's `x12_sftp_local_dir`), and, when core
-   queues uploads, an `x12_remote_tracker` row exists for it. Then set `state = sent`, `sent_level_N_at`
+   clock), and that file exists on disk (edi directory or the partner's `x12_sftp_local_dir`). No
+   tracker row is required. Then set `state = sent`, `sent_level_N_at`
    and `last_x12_filename`. See Errors for the other outcomes.
-6. The existing X12_SFTP uploader sends the file. No change is needed there.
+6. The module's uploader (`ClaimRev_Send`) finds the file on core's `claims` table and sends it.
 
 Billing Manager keeps working. An encounter someone bills by hand fails the "not already billed at
 this level" check and is skipped with the reason *billed manually* — unless the latest claims version is
@@ -239,12 +240,12 @@ through, crossover advices never reach this hook from batch posting. See
 |---|---|
 | Run already in progress | The lock is held, so this run exits. |
 | An encounter fails a check | `skipped` or `held_changed` with a reason. The rest of the batch continues. |
-| Configuration problem (no ClaimRev X12 partner, or core's `auto_sftp_claims_to_x12_partner` off) | Checked before any row is touched. Warning logged, at most one notice a day, run ends. Rows keep their state. |
+| Configuration problem (no ClaimRev X12 partner) | Checked before any row is touched. Warning logged, at most one notice a day, run ends. Rows keep their state. |
 | An encounter still has unbilled lines after generation (core threw, or skipped it and said why in `bill_info`) | Retry the failed encounters one at a time in the same run, each verified against its own clock reading. Successful ones become `sent`. Failed ones become `error` with the exception message, or else the last few lines core reported, and `attempts + 1`. At 3 attempts the row stays `error` and is not retried until it is re-flagged. A batch of one is not retried. |
-| An encounter is marked billed but no file was written for it (nothing stamped since the run started, the file is not on disk, or no `x12_remote_tracker` row) | `error` with *Marked billed but the claim file could not be confirmed — review in Billing Manager*, `attempts` set to 3. **Never retried**: generating again would bill it twice. |
+| An encounter is marked billed but no file was written for it (nothing stamped since the run started, or the file is not on disk) | `error` with *Marked billed but the claim file could not be confirmed — review in Billing Manager*, `attempts` set to 3. **Never retried**: generating again would bill it twice. |
 | `BillingProcessor` throws but every encounter verifies | All `sent`. The exception is still logged. |
 | Core calls `die()`, or the process is killed, mid-generation | The batch stays `generating` with *Claim generation in progress, or interrupted — check Billing Manager if this persists* until the next run takes the lock and reaps it to `error` (`attempts` = 3, *Claim generation was interrupted — check Billing Manager; if the claim was not sent, mark the encounter ready again*). Never retried automatically: core may already have billed it. Someone checks Billing Manager and, if it was not sent, re-flags (mark accepts `error` rows). |
-| Upload fails | Unchanged. The existing `x12_remote_tracker` retry and `x12_retry.php` handle it. |
+| Upload fails | Handled by the uploader: `mod_claimrev_uploads` retries up to 5 attempts, then the X12 Tracker page's Retry (`x12_retry.php`). |
 | Any unexpected `Throwable` in the service (including the checks before the lock) | Logged, the run ends, and the lock is released if this run took it. Rows keep their current state. |
 
 **Notification:** a run that ends with new `error` or `held_changed` rows sends a single summary
