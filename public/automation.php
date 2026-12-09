@@ -71,11 +71,30 @@ try {
         );
     } else {
         $heading = $state === ReadyToBillState::SENT ? xl('Sent') : (AutomationDashboardService::stateLabels()[$state] ?? $state);
+        // Waiting flags whose lines changed are listed under Changed since
+        // Ready, matching the dashboard count and the Ready-to-bill panel.
+        $listStates = $state === ReadyToBillState::HELD_CHANGED
+            ? [ReadyToBillState::HELD_CHANGED, ReadyToBillState::WAITING]
+            : [$state];
         $rows = QueryUtils::fetchRecords(
             "SELECT r.*, CONCAT(p.lname, ', ', p.fname) AS patient FROM mod_claimrev_ready_to_bill r "
-            . "JOIN patient_data p ON p.pid = r.pid WHERE r.state = ? ORDER BY r.updated_at DESC LIMIT 500",
-            [$state]
+            . "JOIN patient_data p ON p.pid = r.pid WHERE r.state IN (" . implode(', ', array_fill(0, count($listStates), '?'))
+            . ") ORDER BY r.updated_at DESC LIMIT 500",
+            $listStates
         );
+        if ($state === ReadyToBillState::WAITING || $state === ReadyToBillState::HELD_CHANGED) {
+            $changedKeys = [];
+            foreach (AutomationDashboardService::changedWaitingRows() as $changedRow) {
+                $changedKeys[TypeCoerce::asInt($changedRow['pid'] ?? 0) . '-' . TypeCoerce::asInt($changedRow['encounter'] ?? 0)] = true;
+            }
+            $rows = array_values(array_filter($rows, static function (array $r) use ($state, $changedKeys): bool {
+                if (TypeCoerce::asString($r['state'] ?? '') !== ReadyToBillState::WAITING) {
+                    return true;
+                }
+                $isChanged = isset($changedKeys[TypeCoerce::asInt($r['pid'] ?? 0) . '-' . TypeCoerce::asInt($r['encounter'] ?? 0)]);
+                return $state === ReadyToBillState::HELD_CHANGED ? $isChanged : !$isChanged;
+            }));
+        }
     }
 } catch (\Throwable $e) {
     error_log('oe-module-claimrev-connect: automation list unavailable: ' . $e->getMessage());

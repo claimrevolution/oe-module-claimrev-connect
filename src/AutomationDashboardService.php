@@ -52,6 +52,14 @@ final class AutomationDashboardService
             'n',
             [$days]
         ));
+        // A waiting flag whose lines changed is only moved to held_changed by
+        // the next auto-bill run; count it as changed now so the dashboard
+        // agrees with the Ready-to-bill panel.
+        $changed = count(self::changedWaitingRows());
+        if ($changed > 0) {
+            $states[ReadyToBillState::WAITING] = max(0, ($states[ReadyToBillState::WAITING] ?? 0) - $changed);
+            $states[ReadyToBillState::HELD_CHANGED] = ($states[ReadyToBillState::HELD_CHANGED] ?? 0) + $changed;
+        }
         return [
             'enabled' => TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_BILL)),
             'userSet' => AutomationUser::resolve() !== null,
@@ -64,6 +72,34 @@ final class AutomationDashboardService
             ],
             'notFlagged' => $notFlagged,
         ];
+    }
+
+    /** Waiting flags checked per page load; there are normally only a handful. */
+    private const CHANGED_CHECK_LIMIT = 200;
+
+    /**
+     * Waiting flags whose billing lines no longer match the fingerprint taken
+     * when they were marked. The next auto-bill run holds these; the dashboard
+     * and the list page show them as changed now. Read-only.
+     *
+     * @param (callable(int, int): string)|null $fingerprint defaults to BillingFingerprint::forEncounter
+     * @return list<array<string, mixed>> the flag rows
+     */
+    public static function changedWaitingRows(?callable $fingerprint = null): array
+    {
+        $fingerprint ??= BillingFingerprint::forEncounter(...);
+        $rows = QueryUtils::fetchRecords(
+            'SELECT * FROM mod_claimrev_ready_to_bill WHERE state = ? ORDER BY marked_at LIMIT ' . self::CHANGED_CHECK_LIMIT,
+            [ReadyToBillState::WAITING]
+        );
+        $changed = [];
+        foreach ($rows as $row) {
+            $current = $fingerprint(TypeCoerce::asInt($row['pid'] ?? 0), TypeCoerce::asInt($row['encounter'] ?? 0));
+            if ($current !== TypeCoerce::asString($row['fingerprint'] ?? '')) {
+                $changed[] = $row;
+            }
+        }
+        return $changed;
     }
 
     /**

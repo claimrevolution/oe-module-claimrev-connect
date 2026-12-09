@@ -95,4 +95,24 @@ final class AutomationDashboardServiceTest extends TestCase
     {
         self::assertSame('something_new', AutomationDashboardService::reasonLabel('something_new'));
     }
+
+    public function testChangedWaitingRowsReturnsOnlyFlagsWhoseLinesChanged(): void
+    {
+        \ClaimRevStubState::$queryResults = [[
+            ['pid' => 1, 'encounter' => 5, 'state' => 'waiting', 'fingerprint' => 'same'],
+            ['pid' => 1, 'encounter' => 6, 'state' => 'waiting', 'fingerprint' => 'old'],
+        ]];
+        $rows = AutomationDashboardService::changedWaitingRows(
+            fn (int $pid, int $enc): string => $enc === 5 ? 'same' : 'new'
+        );
+        self::assertSame([6], array_map(fn ($r) => $r['encounter'], $rows));
+        $q = \ClaimRevStubState::$queries[0];
+        self::assertStringContainsString('WHERE state = ?', $q['sql']);
+        self::assertSame(['waiting'], $q['binds']);
+    }
+
+    public function testChangedWaitingRowsIsEmptyWithNoWaitingFlags(): void
+    {
+        self::assertSame([], AutomationDashboardService::changedWaitingRows(fn (int $p, int $e): string => 'x'));
+    }
 }
