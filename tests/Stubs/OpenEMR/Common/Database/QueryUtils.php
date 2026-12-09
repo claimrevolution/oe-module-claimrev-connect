@@ -8,7 +8,8 @@ namespace OpenEMR\Common\Database;
  * Doubles OpenEMR\Common\Database\QueryUtils.
  *
  * Every method records its SQL and binds to ClaimRevStubState::$queries and
- * returns the next value from ClaimRevStubState::$queryResults, falling back
+ * returns ClaimRevStubState::$responder's answer when one is set and does
+ * not PASS, else the next value from ClaimRevStubState::$queryResults, falling back
  * to an empty default when the queue is dry. A queued \Throwable is thrown
  * instead of returned (except by sqlInsert and the table helpers). Tests seed the queue in call
  * order; a test that does not care about a read can leave the queue empty.
@@ -36,7 +37,7 @@ class QueryUtils
     public static function querySingleRow(string $sql, array $binds): array|false
     {
         self::record($sql, $binds);
-        $next = \ClaimRevStubState::nextQueryResult(false);
+        $next = \ClaimRevStubState::resultFor($sql, $binds, false);
         if ($next instanceof \Throwable) {
             throw $next;
         }
@@ -51,7 +52,7 @@ class QueryUtils
     public static function fetchRecords(string $sql, array $binds = []): array
     {
         self::record($sql, $binds);
-        $next = \ClaimRevStubState::nextQueryResult([]);
+        $next = \ClaimRevStubState::resultFor($sql, $binds, []);
         if ($next instanceof \Throwable) {
             throw $next;
         }
@@ -63,7 +64,7 @@ class QueryUtils
     public static function fetchSingleValue(string $sql, string $column, array $binds = []): mixed
     {
         self::record($sql, $binds);
-        $next = \ClaimRevStubState::nextQueryResult(null);
+        $next = \ClaimRevStubState::resultFor($sql, $binds, null);
         if ($next instanceof \Throwable) {
             throw $next;
         }
@@ -74,7 +75,7 @@ class QueryUtils
     public static function sqlInsert(string $sql, array $binds = []): int
     {
         self::record($sql, $binds);
-        $next = \ClaimRevStubState::nextQueryResult(1);
+        $next = \ClaimRevStubState::resultFor($sql, $binds, 1);
         return is_int($next) ? $next : 1;
     }
 
@@ -82,7 +83,7 @@ class QueryUtils
     public static function sqlStatementThrowException(string $sql, array $binds): mixed
     {
         self::record($sql, $binds);
-        $next = \ClaimRevStubState::nextQueryResult(true);
+        $next = \ClaimRevStubState::resultFor($sql, $binds, true);
         if ($next instanceof \Throwable) {
             throw $next;
         }
@@ -97,7 +98,7 @@ class QueryUtils
     {
         self::record('LIST FIELDS ' . $table, []);
         /** @var list<string> */
-        return \ClaimRevStubState::nextQueryResult([]);
+        return \ClaimRevStubState::resultFor('LIST FIELDS ' . $table, [], []);
     }
 
     /** Tables listed in ClaimRevStubState::$missingTables do not exist; every other table does. */

@@ -26,6 +26,19 @@ final class ClaimRevStubState
      */
     public static array $queryResults = [];
 
+    /**
+     * Optional SQL-aware responder, consulted before the FIFO queue:
+     * fn(string $sql, array $binds): mixed. Return ClaimRevStubState::PASS
+     * to fall through to the queue. Lets a test answer a query by what it
+     * is rather than by its position in the call order.
+     *
+     * @var (\Closure(string, array<int|string, mixed>): mixed)|null
+     */
+    public static ?\Closure $responder = null;
+
+    /** Returned by a responder to fall through to the FIFO queue. */
+    public const PASS = "__claimrev_stub_pass__";
+
     /** @var list<array{sql: string, binds: array<int|string, mixed>}> Every query attempted. */
     public static array $queries = [];
 
@@ -56,6 +69,7 @@ final class ClaimRevStubState
         self::$globals = [];
         self::$logs = [];
         self::$queryResults = [];
+        self::$responder = null;
         self::$queries = [];
         self::$pnotes = [];
         self::$missingTables = [];
@@ -68,6 +82,22 @@ final class ClaimRevStubState
     public static function nextSequence(): int
     {
         return self::$sequence++;
+    }
+
+    /**
+     * The responder's answer for this query, else the next queued result.
+     *
+     * @param array<int|string, mixed> $binds
+     */
+    public static function resultFor(string $sql, array $binds, mixed $default): mixed
+    {
+        if (self::$responder !== null) {
+            $answer = (self::$responder)($sql, $binds);
+            if ($answer !== self::PASS) {
+                return $answer;
+            }
+        }
+        return self::nextQueryResult($default);
     }
 
     /** Take the next queued query result, or the given default when the queue is dry. */
