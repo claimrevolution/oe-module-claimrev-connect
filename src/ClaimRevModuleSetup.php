@@ -161,6 +161,8 @@ class ClaimRevModuleSetup
      *
      * Supports: CREATE/INSERT/ALTER/UPDATE/DELETE statements,
      * #IfNotRow, #IfNotColumnType, #IfNotTable, #EndIf directives.
+     * #IfNotColumnType runs its block only when the column exists with
+     * another type (unlike core's, it skips a missing table or column).
      */
     public static function runMigrations(): void
     {
@@ -207,7 +209,9 @@ class ClaimRevModuleSetup
                     'COLUMN_TYPE',
                     [$matches[1], $matches[2]]
                 );
-                $skipping = $columnType !== null && stripos(TypeCoerce::asString($columnType), $matches[3]) !== false;
+                // No such table or column: nothing to alter (CHANGE/MODIFY would fail), and a
+                // table this run creates already has the right type from its CREATE TABLE.
+                $skipping = $columnType === null || stripos(TypeCoerce::asString($columnType), $matches[3]) !== false;
                 continue;
             } elseif (preg_match('/^#(EndIf|Endif)/i', $line)) {
                 $skipping = false;
@@ -231,6 +235,8 @@ class ClaimRevModuleSetup
         }
 
         fclose($fd);
+        // A column type may just have changed (mod_claimrev_automation_state.value).
+        AutomationState::resetMemo();
 
         // One-time data steps that need the tables above. Logged, not thrown:
         // ZitadelKeyStore calls this too, and ClaimUpload retries the seed on

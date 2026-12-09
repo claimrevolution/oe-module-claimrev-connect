@@ -76,6 +76,8 @@ final class ClaimRevStubState
         self::$sleobCalls = [];
         self::$sleobPayerId = 0;
         self::$sequence = 0;
+        // Request-scoped memos in module code start fresh with each test.
+        \OpenEMR\Modules\ClaimRevConnector\AutomationState::resetMemo();
     }
 
     /** The next value in the shared ordering counter. */

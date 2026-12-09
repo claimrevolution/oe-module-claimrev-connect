@@ -17,7 +17,7 @@ final class SetupChecklistFactsTest extends TestCase
     private const FACT_KEYS = [
         'environment', 'activeHasKey', 'keyEnvironments', 'hasClientCredentials', 'connectionTest', 'networkCheck',
         'partnerExists', 'partnerSftp', 'payers', 'repointBlocked', 'autoSend', 'autoBill', 'autoPost',
-        'services', 'missingTables', 'missingColumns', 'automationUserId', 'automationUser',
+        'services', 'missingTables', 'missingColumns', 'staleColumns', 'automationUserId', 'automationUser',
         'uploadErrors', 'uploadsWaitingStuck',
     ];
 
@@ -86,6 +86,9 @@ final class SetupChecklistFactsTest extends TestCase
                     ['name' => 'ClaimRev_Receive', 'active' => '0'],
                     ['name' => 'X12_SFTP', 'active' => '1'],
                 ];
+            }
+            if (str_contains($sql, 'COLUMN_TYPE')) {
+                return 'text';
             }
             if (str_contains($sql, 'information_schema.columns')) {
                 return [['column_name' => 'claim_token'], ['column_name' => 'UPLOADED_BYTES']];
@@ -205,6 +208,25 @@ final class SetupChecklistFactsTest extends TestCase
         self::assertArrayHasKey('repointBlocked', $facts);
     }
 
+    public function testAVarcharStateColumnIsStale(): void
+    {
+        self::respond();
+        $inner = \ClaimRevStubState::$responder;
+        \ClaimRevStubState::$responder = static fn (string $sql, array $binds): mixed => str_contains($sql, 'COLUMN_TYPE')
+            ? 'varchar(255)'
+            : $inner($sql, $binds);
+        $facts = SetupChecklistFacts::gather(self::config());
+        self::assertSame(['mod_claimrev_automation_state.value (varchar(255), needs TEXT)'], $facts['staleColumns']);
+    }
+
+    public function testAMissingStateTableHasNoStaleColumns(): void
+    {
+        self::respond();
+        \ClaimRevStubState::$missingTables = ['mod_claimrev_automation_state'];
+        $facts = SetupChecklistFacts::gather(self::config());
+        self::assertSame([], $facts['staleColumns'], 'missingTables reports it');
+    }
+
     public function testNoPartnerMeansNoSftpRowAndNothingRouted(): void
     {
         self::respond();
@@ -232,7 +254,9 @@ final class SetupChecklistFactsTest extends TestCase
         self::assertContains('mod_claimrev_uploads', $facts['missingTables']);
         self::assertSame([], $facts['missingColumns']);
         foreach (\ClaimRevStubState::$queries as $q) {
-            self::assertStringNotContainsString('information_schema', $q['sql']);
+            if (str_contains($q['sql'], 'information_schema')) {
+                self::assertNotContains('mod_claimrev_uploads', $q['binds']);
+            }
         }
     }
 

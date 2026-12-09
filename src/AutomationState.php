@@ -22,6 +22,8 @@ use OpenEMR\Common\Database\QueryUtils;
  */
 final class AutomationState
 {
+    public const TABLE = 'mod_claimrev_automation_state';
+
     public const AUTO_BILL_LAST_RUN = 'auto_bill_last_run';
     /** Date (Y-m-d) the last auto-bill configuration-problem notice was sent. */
     public const AUTO_BILL_CONFIG_NOTICE = 'auto_bill_config_notice';
@@ -65,13 +67,74 @@ final class AutomationState
         return $value === null ? null : TypeCoerce::asString($value);
     }
 
+    /**
+     * Before 2.3.0 `value` was VARCHAR(255); the Setup checklist's JSON
+     * results are longer. Run Upgrade (table.sql) makes it TEXT.
+     */
+    public const LEGACY_VALUE_MAX = 255;
+
+    /** null: not looked up yet this request. */
+    private static ?bool $valueIsText = null;
+
+    /**
+     * The `value` column's COLUMN_TYPE (e.g. "text", "varchar(255)"), or
+     * null when the table or column doesn't exist. Throws when
+     * information_schema can't be read.
+     */
+    public static function valueColumnType(): ?string
+    {
+        $type = QueryUtils::fetchSingleValue(
+            'SELECT COLUMN_TYPE AS column_type FROM information_schema.columns '
+            . 'WHERE table_schema = DATABASE() AND table_name = ? AND column_name = ?',
+            'column_type',
+            [self::TABLE, 'value']
+        );
+        return is_string($type) && $type !== '' ? strtolower($type) : null;
+    }
+
+    /** Forget the memoized column type (after Run Upgrade, and between tests). */
+    public static function resetMemo(): void
+    {
+        self::$valueIsText = null;
+    }
+
+    /**
+     * @throws \RuntimeException when $value is longer than the column still
+     *         allows before Run Upgrade (it would be cut off, or refused), or
+     *         the write fails
+     */
     public static function set(string $name, string $value): void
     {
+        if (mb_strlen($value) > self::LEGACY_VALUE_MAX && !self::valueColumnIsText()) {
+            throw new \RuntimeException(
+                'The module database is not up to date: ' . self::TABLE . '.value is still VARCHAR(' . self::LEGACY_VALUE_MAX
+                . ') and this ' . mb_strlen($value) . '-character value would not fit. Click Run Upgrade on the ClaimRev Connect Setup tab.'
+            );
+        }
         QueryUtils::sqlStatementThrowException(
             'INSERT INTO mod_claimrev_automation_state (`name`, `value`, `updated_at`) VALUES (?, ?, NOW()) '
             . 'ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), `updated_at` = NOW()',
             [$name, $value]
         );
+    }
+
+    /**
+     * Whether `value` holds more than LEGACY_VALUE_MAX characters, looked up
+     * once per request. Unknown (no table yet, or information_schema not
+     * readable) counts as yes, so the write itself reports the real problem;
+     * a failed lookup is not remembered.
+     */
+    private static function valueColumnIsText(): bool
+    {
+        if (self::$valueIsText !== null) {
+            return self::$valueIsText;
+        }
+        try {
+            $type = self::valueColumnType();
+        } catch (\Throwable) {
+            return true;
+        }
+        return self::$valueIsText = $type === null || str_contains($type, 'text');
     }
 
     /**

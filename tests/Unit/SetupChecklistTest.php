@@ -53,6 +53,7 @@ final class SetupChecklistTest extends TestCase
             ],
             'missingTables' => [],
             'missingColumns' => [],
+            'staleColumns' => [],
             'automationUserId' => 0,
             'automationUser' => null,
             'uploadErrors' => [],
@@ -533,9 +534,19 @@ final class SetupChecklistTest extends TestCase
         self::assertSame(SetupChecklist::ACTION_RUN_UPGRADE, $item['fix']['action'] ?? null);
     }
 
+    public function testAColumnStillOfItsOldTypeFailsWithRunUpgrade(): void
+    {
+        $item = SetupChecklist::database(self::facts(['staleColumns' => ['mod_claimrev_automation_state.value (varchar(255), needs TEXT)']]), self::LINKS);
+        self::assertSame(SetupChecklist::FAIL, $item['status']);
+        self::assertStringContainsString('mod_claimrev_automation_state.value (varchar(255), needs TEXT)', $item['detail']);
+        self::assertStringContainsString('Click Run Upgrade', $item['detail']);
+        self::assertSame(SetupChecklist::ACTION_RUN_UPGRADE, $item['fix']['action'] ?? null);
+    }
+
     public function testDatabaseUnknownWhenFactMissing(): void
     {
         self::assertSame(SetupChecklist::UNKNOWN, SetupChecklist::database(self::without(self::facts(), 'missingColumns'), self::LINKS)['status']);
+        self::assertSame(SetupChecklist::UNKNOWN, SetupChecklist::database(self::without(self::facts(), 'staleColumns'), self::LINKS)['status']);
     }
 
     // --- Automation User -------------------------------------------------

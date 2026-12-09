@@ -98,6 +98,53 @@ final class ClaimRevModuleSetupTest extends TestCase
         self::assertSame(['ClaimRev_Watchdog', 20, 50], [$watchdog[0], $watchdog[4], $watchdog[5]]);
     }
 
+    /**
+     * @param array<string, string|null> $types "table.column" => COLUMN_TYPE (null: no such column)
+     * @return list<string> the column-type ALTERs (CHANGE / MODIFY) runMigrations() ran
+     */
+    private static function migrateWithColumnTypes(array $types): array
+    {
+        \ClaimRevStubState::$responder = static function (string $sql, array $binds) use ($types): mixed {
+            if (str_contains($sql, 'COLUMN_TYPE')) {
+                return $types[$binds[0] . '.' . $binds[1]] ?? null;
+            }
+            // #IfNotRow lookups: every service row exists, so no INSERTs.
+            return str_contains($sql, 'SELECT 1 AS x') ? 1 : \ClaimRevStubState::PASS;
+        };
+        ClaimRevModuleSetup::runMigrations();
+        return array_values(array_filter(
+            array_column(\ClaimRevStubState::$queries, 'sql'),
+            static fn (string $sql): bool => str_starts_with(ltrim($sql), 'ALTER TABLE') && preg_match('/ (CHANGE|MODIFY) /', $sql) === 1
+        ));
+    }
+
+    public function testColumnTypeDirectiveRunsOnlyWhenTheColumnHasAnotherType(): void
+    {
+        $alters = self::migrateWithColumnTypes([
+            'mod_claimrev_eligibility.response_json' => 'longtext',
+            'mod_claimrev_eligibility.eligibility_json' => 'longtext',
+            'mod_claimrev_eligibility.individual_json' => 'longtext',
+            'mod_claimrev_eligibility.raw271' => 'longtext',
+            'mod_claimrev_automation_state.value' => 'varchar(255)',
+        ]);
+        self::assertSame(['ALTER TABLE `mod_claimrev_automation_state` MODIFY `value` TEXT NOT NULL'], $alters);
+    }
+
+    public function testColumnTypeDirectiveSkipsAColumnOrTableThatDoesNotExist(): void
+    {
+        // A missing table or column can't be altered (CHANGE/MODIFY would fail the upgrade);
+        // a table created by this run already has the right type from its CREATE TABLE.
+        \ClaimRevStubState::$missingTables = ['mod_claimrev_automation_state'];
+        $alters = self::migrateWithColumnTypes([]);
+        self::assertSame([], $alters);
+        $creates = array_filter(
+            array_column(\ClaimRevStubState::$queries, 'sql'),
+            static fn (string $sql): bool => str_contains($sql, 'CREATE TABLE `mod_claimrev_automation_state`')
+        );
+        self::assertCount(1, $creates, 'first install: the CREATE TABLE makes value TEXT');
+        self::assertStringContainsString('`value` TEXT NOT NULL', (string) reset($creates));
+    }
+
     public function testSetDefaultsFallbackPropagatesADatabaseError(): void
     {
         \ClaimRevStubState::$queryResults = [new \RuntimeException('Table background_services is read-only')];

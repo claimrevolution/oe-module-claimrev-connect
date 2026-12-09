@@ -498,12 +498,13 @@ final class SetupChecklist
     {
         $title = 'Database up to date';
         $key = 'database';
-        if (!self::has($facts, 'missingTables', 'missingColumns')) {
+        if (!self::has($facts, 'missingTables', 'missingColumns', 'staleColumns')) {
             return self::unknown($key, $title);
         }
         $tables = self::stringList($facts['missingTables']);
         $columns = self::stringList($facts['missingColumns']);
-        if ($tables === [] && $columns === []) {
+        $stale = self::stringList($facts['staleColumns']);
+        if ($tables === [] && $columns === [] && $stale === []) {
             return self::item($key, self::PASS, $title, 'All module tables and columns exist.', null);
         }
         $parts = [];
@@ -512,6 +513,9 @@ final class SetupChecklist
         }
         if ($columns !== []) {
             $parts[] = 'Missing columns on ' . ClaimUploadRepository::TABLE . ': ' . implode(', ', $columns) . '.';
+        }
+        if ($stale !== []) {
+            $parts[] = 'Columns not upgraded yet: ' . implode(', ', $stale) . '.';
         }
         return self::item(
             $key,

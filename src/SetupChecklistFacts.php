@@ -72,6 +72,7 @@ final class SetupChecklistFacts
             $tableSqlPath ?? dirname(__DIR__) . '/table.sql'
         ));
         self::fact($facts, 'missingColumns', static fn (): array => self::missingUploadColumns());
+        self::fact($facts, 'staleColumns', static fn (): array => self::staleColumns());
 
         self::fact(
             $facts,
@@ -199,6 +200,27 @@ final class SetupChecklistFacts
             }
         }
         return $missing;
+    }
+
+    /**
+     * Columns table.sql changes the type of that still have their old type,
+     * described for the checklist. Today: mod_claimrev_automation_state.value
+     * must be TEXT (it was VARCHAR(255) before 2.3.0, too short for the
+     * checklist's stored results). Empty when the table is missing
+     * (missingTables reports that).
+     *
+     * @return list<string>
+     */
+    private static function staleColumns(): array
+    {
+        if (!QueryUtils::existsTable(AutomationState::TABLE)) {
+            return [];
+        }
+        $type = AutomationState::valueColumnType();
+        if ($type === null || str_contains($type, 'text')) {
+            return [];
+        }
+        return [AutomationState::TABLE . '.value (' . $type . ', needs TEXT)'];
     }
 
     /** @return array<string, int> problem status => row count (statuses with rows only) */

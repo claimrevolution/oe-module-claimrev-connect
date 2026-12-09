@@ -77,6 +77,7 @@ if (ModuleInput::isPostRequest() && ModuleInput::postString('action') === 'check
             NetworkCheck::save($networkRun);
         } catch (\Throwable $e) {
             error_log('ClaimRev Connect: saving the network check failed: ' . $e->getMessage());
+            $networkError = xl("The result could not be saved for the Setup checklist. Click Run Upgrade on the Setup tab, then check again.");
         }
     } catch (\Throwable $e) {
         error_log('ClaimRev Connect: the network check failed: ' . $e->getMessage());
