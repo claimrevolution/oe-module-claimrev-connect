@@ -57,7 +57,7 @@ if (ModuleInput::postExists('SubmitButton')) {
         <div class="container-fluid">
             <?php require '../templates/navbar.php'; ?>
             <p class="mt-3">
-                <?php echo xlt("Claim files the module sends to ClaimRev, and the status of each upload. Failed uploads are retried automatically up to 5 times; after that, use Retry."); ?>
+                <?php echo xlt("Claim files the module sends to ClaimRev, and the status of each upload. Failed uploads are retried automatically up to 5 times, waiting longer after each failure; after that, use Retry. A file that changed after it was sent is never re-sent automatically."); ?>
             </p>
             <form method="post" action="x12Tracker.php">
                 <div class="card">
@@ -116,6 +116,8 @@ if (ModuleInput::postExists('SubmitButton')) {
                             $status = TypeCoerce::asString($data['status'] ?? '');
                             $rowId = TypeCoerce::asString($data['id'] ?? '');
                             $isError = str_contains($status, 'error');
+                            $isChanged = $status === 'changed-after-upload';
+                            $canRetry = X12TrackerPage::canRetry($status);
                             $badgeClass = 'badge-secondary';
                             if ($status === 'success') {
                                 $badgeClass = 'badge-success';
@@ -123,7 +125,7 @@ if (ModuleInput::postExists('SubmitButton')) {
                                 $badgeClass = 'badge-warning';
                             } elseif ($status === 'in-progress') {
                                 $badgeClass = 'badge-info';
-                            } elseif ($isError) {
+                            } elseif ($isError || $isChanged) {
                                 $badgeClass = 'badge-danger';
                             }
                             ?>
@@ -136,8 +138,8 @@ if (ModuleInput::postExists('SubmitButton')) {
                                 <td><?php echo text(TypeCoerce::asString($data["updated_at"] ?? '')); ?></td>
                                 <td><?php echo text(TypeCoerce::asString($data["uploaded_at"] ?? '')); ?></td>
                                 <td>
-                                    <?php if ($isError) { ?>
-                                        <button type="button" class="btn btn-sm btn-outline-primary" onclick="retryFile(<?php echo attr_js($rowId); ?>)">
+                                    <?php if ($canRetry) { ?>
+                                        <button type="button" class="btn btn-sm btn-outline-primary" onclick="retryFile(<?php echo attr_js($rowId); ?>, <?php echo $isChanged ? 'true' : 'false'; ?>)">
                                             <i class="fa fa-redo"></i> <?php echo xlt("Retry"); ?>
                                         </button>
                                     <?php } ?>
@@ -149,8 +151,11 @@ if (ModuleInput::postExists('SubmitButton')) {
             <?php } ?>
 
             <script>
-                function retryFile(id) {
-                    if (!confirm(<?php echo xlj("Reset this file to waiting so it will be resent?"); ?>)) {
+                function retryFile(id, changed) {
+                    var prompt = changed
+                        ? <?php echo xlj("More claims were added to this file after it was sent. ClaimRev will process the whole file as new, so claims already sent may be submitted twice. Send the whole file again?"); ?>
+                        : <?php echo xlj("Reset this file to waiting so it will be resent?"); ?>;
+                    if (!confirm(prompt)) {
                         return;
                     }
                     $.ajax({

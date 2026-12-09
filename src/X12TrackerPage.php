@@ -30,4 +30,35 @@ class X12TrackerPage
         $endDate = TypeCoerce::asString($postData['endDate'] ?? '') . ' 23:59:59';
         return ClaimUploadRepository::search($startDate, $endDate);
     }
+
+    /** True when the tracker page offers Retry for this status. */
+    public static function canRetry(string $status): bool
+    {
+        return in_array($status, ClaimUploadRepository::RETRYABLE_BY_HAND, true);
+    }
+
+    /**
+     * The Retry button (x12_retry.php): read the row, refuse unless it is in
+     * an error status, then reset it with an UPDATE guarded on that status.
+     *
+     * @return array{success: bool, message?: string}
+     */
+    public static function retry(int $id): array
+    {
+        $row = ClaimUploadRepository::find($id);
+        if ($row === null) {
+            return ['success' => false, 'message' => 'This upload was not found.'];
+        }
+        $status = TypeCoerce::asString($row['status'] ?? '');
+        if (!self::canRetry($status)) {
+            return ['success' => false, 'message' => match ($status) {
+                ClaimUpload::STATUS_SUCCESS => 'This file was already sent to ClaimRev.',
+                ClaimUpload::STATUS_IN_PROGRESS => 'This file is being sent to ClaimRev right now (in progress).',
+                ClaimUpload::STATUS_WAITING => 'This file is already waiting to be sent.',
+                default => 'This file cannot be retried (status: ' . $status . ').',
+            }];
+        }
+        ClaimUploadRepository::resetForRetry($id);
+        return ['success' => true];
+    }
 }

@@ -15,9 +15,9 @@ declare(strict_types=1);
 require_once "../../../../globals.php";
 
 use OpenEMR\Common\Acl\AclMain;
-use OpenEMR\Modules\ClaimRevConnector\ClaimUploadRepository;
 use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
 use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
+use OpenEMR\Modules\ClaimRevConnector\X12TrackerPage;
 
 header('Content-Type: application/json');
 
@@ -37,13 +37,14 @@ if ($id === 0) {
     exit;
 }
 
-// Back to waiting with a fresh set of upload attempts (mod_claimrev_uploads).
+// Back to waiting with a fresh set of upload attempts (mod_claimrev_uploads),
+// only from an error status: a file already sent or being sent is refused.
 try {
-    ClaimUploadRepository::resetForRetry($id);
+    $result = X12TrackerPage::retry($id);
 } catch (\Throwable $e) {
     error_log('ClaimRev Connect: retrying a claim file upload failed: ' . $e->getMessage());
     echo json_encode(['success' => false, 'message' => 'Could not retry the file. If you just upgraded the module, click Run Upgrade on the Setup page.']);
     exit;
 }
 
-echo json_encode(['success' => true]);
+echo json_encode($result);
