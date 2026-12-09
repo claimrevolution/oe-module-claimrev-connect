@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
 
+use OpenEMR\Modules\ClaimRevConnector\AutoBillFacts;
 use OpenEMR\Modules\ClaimRevConnector\ClaimRevModuleSetup;
+use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
 use PHPUnit\Framework\TestCase;
 
 final class ClaimRevModuleSetupTest extends TestCase
@@ -27,5 +29,79 @@ final class ClaimRevModuleSetupTest extends TestCase
     {
         ClaimRevModuleSetup::activateServices(['X12_SFTP', 'Other']);
         self::assertSame([], \ClaimRevStubState::$queries);
+    }
+
+    public function testPartnerNameFallsBackToClaimRevWhenTheGlobalIsEmpty(): void
+    {
+        self::assertSame('ClaimRev', ClaimRevModuleSetup::partnerName());
+        \ClaimRevStubState::$globals[GlobalConfig::CONFIG_X12_PARTNER_NAME] = '';
+        self::assertSame('ClaimRev', ClaimRevModuleSetup::partnerName());
+        \ClaimRevStubState::$globals[GlobalConfig::CONFIG_X12_PARTNER_NAME] = 'ClaimRev West';
+        self::assertSame('ClaimRev West', ClaimRevModuleSetup::partnerName());
+    }
+
+    public function testDoesPartnerExistsAndClaimRevPartnerIdAskTheSameQuestion(): void
+    {
+        \ClaimRevStubState::$globals[GlobalConfig::CONFIG_X12_PARTNER_NAME] = '';
+        \ClaimRevStubState::$queryResults = [4, 4];
+
+        self::assertTrue(ClaimRevModuleSetup::doesPartnerExists());
+        self::assertSame(4, AutoBillFacts::claimRevPartnerId());
+
+        self::assertCount(2, \ClaimRevStubState::$queries);
+        self::assertSame(\ClaimRevStubState::$queries[0]['sql'], \ClaimRevStubState::$queries[1]['sql']);
+        self::assertSame(['ClaimRev'], \ClaimRevStubState::$queries[0]['binds']);
+        self::assertSame(['ClaimRev'], \ClaimRevStubState::$queries[1]['binds']);
+    }
+
+    public function testNoPartnerRowMeansThePartnerDoesNotExist(): void
+    {
+        self::assertFalse(ClaimRevModuleSetup::doesPartnerExists());
+        self::assertSame(0, ClaimRevModuleSetup::partnerId());
+    }
+
+    public function testSetDefaultsWithoutCoresRegistryUpsertsEveryServiceKeepingItsActiveFlag(): void
+    {
+        // The stubs have no BackgroundServiceRegistry, as on OpenEMR 7.0.2 and 8.0.0.
+        ClaimRevModuleSetup::createBackGroundServices();
+
+        $names = array_column(ClaimRevModuleSetup::backgroundServiceDefinitions(), 'name');
+        self::assertSame(
+            ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Notifications',
+                'ClaimRev_Watchdog', 'ClaimRev_Auto_Bill', 'ClaimRev_Auto_Post'],
+            $names
+        );
+        self::assertCount(count($names), \ClaimRevStubState::$queries);
+        foreach (\ClaimRevStubState::$queries as $i => $q) {
+            $sql = (string) preg_replace('/\s+/', ' ', $q['sql']);
+            self::assertStringStartsWith(
+                'INSERT INTO `background_services` (`name`, `title`, `function`, `require_once`, `execute_interval`, `sort_order`, `active`) VALUES (?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE',
+                trim($sql)
+            );
+            [, $update] = explode('ON DUPLICATE KEY UPDATE', $sql);
+            self::assertStringContainsString('`title` = VALUES(`title`)', $update);
+            self::assertStringContainsString('`function` = VALUES(`function`)', $update);
+            self::assertStringContainsString('`require_once` = VALUES(`require_once`)', $update);
+            self::assertStringContainsString('`execute_interval` = VALUES(`execute_interval`)', $update);
+            self::assertStringNotContainsString('`active`', $update, "an admin's on/off toggle is kept");
+            self::assertSame($names[$i], $q['binds'][0]);
+            self::assertCount(7, $q['binds']);
+            self::assertSame(1, $q['binds'][6]);
+        }
+        $send = \ClaimRevStubState::$queries[0]['binds'];
+        self::assertSame(
+            ['ClaimRev_Send', 'Send Claims To ClaimRev', 'start_X12_Claimrev_send_files',
+                '/interface/modules/custom_modules/oe-module-claimrev-connect/src/Billing_Claimrev_Service.php', 1, 100, 1],
+            $send
+        );
+        $watchdog = \ClaimRevStubState::$queries[4]['binds'];
+        self::assertSame(['ClaimRev_Watchdog', 20, 50], [$watchdog[0], $watchdog[4], $watchdog[5]]);
+    }
+
+    public function testSetDefaultsFallbackPropagatesADatabaseError(): void
+    {
+        \ClaimRevStubState::$queryResults = [new \RuntimeException('Table background_services is read-only')];
+        $this->expectException(\RuntimeException::class);
+        ClaimRevModuleSetup::createBackGroundServices();
     }
 }

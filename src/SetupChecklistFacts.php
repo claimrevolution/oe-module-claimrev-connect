@@ -45,11 +45,13 @@ final class SetupChecklistFacts
         self::fact($facts, 'hasClientCredentials', static fn (): bool => $config->hasClientCredentials());
         self::fact($facts, 'connectionTest', static fn (): ?array => SetupConnectionCheck::load());
 
-        self::fact($facts, 'partnerExists', static fn (): bool => ClaimRevModuleSetup::doesPartnerExists());
+        // One lookup for every partner fact (ClaimRevModuleSetup::partnerId(),
+        // the same one auto-bill and uploads use), so they can never disagree.
         $partner = [];
-        self::fact($partner, 'id', static fn (): int => AutoBillFacts::claimRevPartnerId());
+        self::fact($partner, 'id', static fn (): int => ClaimRevModuleSetup::partnerId());
         if (array_key_exists('id', $partner)) {
             $partnerId = TypeCoerce::asInt($partner['id']);
+            $facts['partnerExists'] = $partnerId > 0;
             self::fact($facts, 'partnerSftp', static fn (): ?array => self::partnerSftp($partnerId));
             self::fact($facts, 'payers', static fn (): array => self::payers($partnerId));
         }

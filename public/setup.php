@@ -53,8 +53,13 @@ if (ModuleInput::isPostRequest()) {
         CsrfUtils::csrfNotVerified();
     }
     if (ModuleInput::postExists('backgroundService')) {
-        ClaimRevModuleSetup::createBackGroundServices();
-        $actionMessage = xlt("Background services have been reset to defaults.");
+        try {
+            ClaimRevModuleSetup::createBackGroundServices();
+            $actionMessage = xlt("Background services have been reset to defaults.");
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: Set Defaults for background services failed: ' . $e->getMessage());
+            $errorMessage = xlt("The background services were not reset. Details are in the server error log.");
+        }
     }
     if (ModuleInput::postExists('runMigrations')) {
         ClaimRevModuleSetup::runMigrations();

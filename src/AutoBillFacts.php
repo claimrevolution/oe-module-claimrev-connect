@@ -32,15 +32,7 @@ final class AutoBillFacts
 
     public static function claimRevPartnerId(): int
     {
-        $name = OEGlobalsBag::getInstance()->getString(GlobalConfig::CONFIG_X12_PARTNER_NAME, 'ClaimRev');
-        if ($name === '') {
-            $name = 'ClaimRev';
-        }
-        return TypeCoerce::asInt(QueryUtils::fetchSingleValue(
-            'SELECT id FROM x12_partners WHERE name = ? LIMIT 1',
-            'id',
-            [$name]
-        ));
+        return ClaimRevModuleSetup::partnerId();
     }
 
     /**

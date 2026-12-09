@@ -28,15 +28,31 @@ class ClaimRevModuleSetup
     {
     }
 
+    /**
+     * The ClaimRev X12 partner's name: the X12 Partner Name global, or
+     * 'ClaimRev' (its default) when that is empty. Every partner lookup goes
+     * through here so the Setup card, the checklist, auto-bill and uploads
+     * always agree on which partner is ClaimRev's.
+     */
+    public static function partnerName(): string
+    {
+        $name = OEGlobalsBag::getInstance()->getString(GlobalConfig::CONFIG_X12_PARTNER_NAME, 'ClaimRev');
+        return $name === '' ? 'ClaimRev' : $name;
+    }
+
+    /** The ClaimRev X12 partner's id, or 0 when there is no partner with partnerName(). */
+    public static function partnerId(): int
+    {
+        return TypeCoerce::asInt(QueryUtils::fetchSingleValue(
+            'SELECT id FROM x12_partners WHERE name = ? LIMIT 1',
+            'id',
+            [self::partnerName()]
+        ));
+    }
+
     public static function doesPartnerExists(): bool
     {
-        $x12Name = OEGlobalsBag::getInstance()->get('oe_claimrev_x12_partner_name');
-        $count = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
-            "SELECT COUNT(*) AS cnt FROM x12_partners WHERE name = ?",
-            'cnt',
-            [$x12Name]
-        ));
-        return $count > 0;
+        return self::partnerId() > 0;
     }
     /**
      * Create the X12 partner record for ClaimRev.
@@ -49,7 +65,7 @@ class ClaimRevModuleSetup
      */
     public static function createPartnerRecord(string $idNumber = '', string $senderId = ''): void
     {
-        $x12Name = OEGlobalsBag::getInstance()->get(GlobalConfig::CONFIG_X12_PARTNER_NAME) ?: 'ClaimRev';
+        $x12Name = self::partnerName();
 
         // Don't create if it already exists
         if (self::doesPartnerExists()) {
@@ -241,91 +257,119 @@ class ClaimRevModuleSetup
         }
         return $out;
     }
-    public static function createBackGroundServices(): void
+
+    private const SERVICE_DIR = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/';
+
+    /**
+     * Core's BackgroundServiceRegistry::register() SQL (8.1+): inserts a
+     * missing row (active from the definition), and on an existing row
+     * updates everything except `active`, so an admin's on/off toggle
+     * survives. Used directly where the Registry doesn't exist (7.0.2 and
+     * 8.0.x). `name` is background_services' primary key on every version.
+     */
+    public const UPSERT_SERVICE_SQL = 'INSERT INTO `background_services` '
+        . '(`name`, `title`, `function`, `require_once`, `execute_interval`, `sort_order`, `active`) '
+        . 'VALUES (?, ?, ?, ?, ?, ?, ?) '
+        . 'ON DUPLICATE KEY UPDATE `title` = VALUES(`title`), `function` = VALUES(`function`), '
+        . '`require_once` = VALUES(`require_once`), `execute_interval` = VALUES(`execute_interval`), '
+        . '`sort_order` = VALUES(`sort_order`)';
+
+    /**
+     * The module's background services, in registration order.
+     *
+     * @return list<array{name: string, title: string, function: string, requireOnce: string, executeInterval: int, sortOrder: int, active: bool}>
+     */
+    public static function backgroundServiceDefinitions(): array
     {
-        // Use BackgroundServiceRegistry so module upgrades don't silently
-        // reset an admin's enable/disable toggle. The Registry's "first
-        // install wins" policy preserves the active flag on upsert;
-        // reinstalling this module no longer wipes admin preferences the
-        // way the previous DELETE-then-INSERT pattern did.
-        $registry = new BackgroundServiceRegistry();
-        $billingPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/Billing_Claimrev_Service.php';
-        $eligibilityPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/Eligibility_ClaimRev_Service.php';
-        $notificationPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Notification_Service.php';
-        $watchdogPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Watchdog_Service.php';
-        $autoBillPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Bill_Service.php';
-        $autoPostPath = '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Post_Service.php';
+        $billing = self::SERVICE_DIR . 'Billing_Claimrev_Service.php';
+        $service = static fn (string $name, string $title, string $function, string $requireOnce, int $interval, int $sortOrder = 100): array => [
+            'name' => $name,
+            'title' => $title,
+            'function' => $function,
+            'requireOnce' => $requireOnce,
+            'executeInterval' => $interval,
+            'sortOrder' => $sortOrder,
+            'active' => true,
+        ];
+        return [
+            $service('ClaimRev_Send', 'Send Claims To ClaimRev', 'start_X12_Claimrev_send_files', $billing, 1),
+            $service('ClaimRev_Receive', 'Get Reports from ClaimRev', 'start_X12_Claimrev_get_reports', $billing, 240),
+            $service(
+                'ClaimRev_Elig_Send_Receive',
+                'Send and Receive Eligibility from ClaimRev',
+                'start_send_eligibility',
+                self::SERVICE_DIR . 'Eligibility_ClaimRev_Service.php',
+                1
+            ),
+            $service(
+                'ClaimRev_Notifications',
+                'ClaimRev Notification Check',
+                'start_claimrev_notifications',
+                self::SERVICE_DIR . 'ClaimRev_Notification_Service.php',
+                60
+            ),
+            $service(
+                'ClaimRev_Watchdog',
+                'ClaimRev Stuck Service Watchdog',
+                'start_claimrev_watchdog',
+                self::SERVICE_DIR . 'ClaimRev_Watchdog_Service.php',
+                20,
+                50
+            ),
+            // Same values as table.sql: both tick every 5 minutes and gate
+            // themselves on their own on/off switch and interval setting.
+            $service(
+                'ClaimRev_Auto_Bill',
+                'ClaimRev Auto-bill (Ready to bill)',
+                'start_claimrev_auto_bill',
+                self::SERVICE_DIR . 'ClaimRev_Auto_Bill_Service.php',
+                5
+            ),
+            $service(
+                'ClaimRev_Auto_Post',
+                'ClaimRev ERA Auto-post',
+                'start_claimrev_auto_post',
+                self::SERVICE_DIR . 'ClaimRev_Auto_Post_Service.php',
+                5
+            ),
+        ];
+    }
 
-        $registry->register(new BackgroundServiceDefinition(
-            name: 'ClaimRev_Send',
-            title: 'Send Claims To ClaimRev',
-            function: 'start_X12_Claimrev_send_files',
-            requireOnce: $billingPath,
-            executeInterval: 1,
-            sortOrder: 100,
-            active: true,
-        ));
-
-        $registry->register(new BackgroundServiceDefinition(
-            name: 'ClaimRev_Receive',
-            title: 'Get Reports from ClaimRev',
-            function: 'start_X12_Claimrev_get_reports',
-            requireOnce: $billingPath,
-            executeInterval: 240,
-            sortOrder: 100,
-            active: true,
-        ));
-
-        $registry->register(new BackgroundServiceDefinition(
-            name: 'ClaimRev_Elig_Send_Receive',
-            title: 'Send and Receive Eligibility from ClaimRev',
-            function: 'start_send_eligibility',
-            requireOnce: $eligibilityPath,
-            executeInterval: 1,
-            sortOrder: 100,
-            active: true,
-        ));
-
-        $registry->register(new BackgroundServiceDefinition(
-            name: 'ClaimRev_Notifications',
-            title: 'ClaimRev Notification Check',
-            function: 'start_claimrev_notifications',
-            requireOnce: $notificationPath,
-            executeInterval: 60,
-            sortOrder: 100,
-            active: true,
-        ));
-
-        $registry->register(new BackgroundServiceDefinition(
-            name: 'ClaimRev_Watchdog',
-            title: 'ClaimRev Stuck Service Watchdog',
-            function: 'start_claimrev_watchdog',
-            requireOnce: $watchdogPath,
-            executeInterval: 20,
-            sortOrder: 50,
-            active: true,
-        ));
-
-        // Same values as table.sql: both tick every 5 minutes and gate
-        // themselves on their own on/off switch and interval setting.
-        $registry->register(new BackgroundServiceDefinition(
-            name: 'ClaimRev_Auto_Bill',
-            title: 'ClaimRev Auto-bill (Ready to bill)',
-            function: 'start_claimrev_auto_bill',
-            requireOnce: $autoBillPath,
-            executeInterval: 5,
-            sortOrder: 100,
-            active: true,
-        ));
-
-        $registry->register(new BackgroundServiceDefinition(
-            name: 'ClaimRev_Auto_Post',
-            title: 'ClaimRev ERA Auto-post',
-            function: 'start_claimrev_auto_post',
-            requireOnce: $autoPostPath,
-            executeInterval: 5,
-            sortOrder: 100,
-            active: true,
-        ));
+    /**
+     * Create or refresh the module's background service rows without
+     * resetting an admin's enable/disable toggle ("first install wins" for
+     * `active`). Uses core's BackgroundServiceRegistry where it exists
+     * (8.1+); on 7.0.2 and 8.0.x, which don't have it, runs the same upsert
+     * directly.
+     *
+     * @param bool|null $useRegistry test seam; null detects the Registry
+     */
+    public static function createBackGroundServices(?bool $useRegistry = null): void
+    {
+        $useRegistry ??= class_exists(BackgroundServiceRegistry::class);
+        $registry = $useRegistry ? new BackgroundServiceRegistry() : null;
+        foreach (self::backgroundServiceDefinitions() as $def) {
+            if ($registry !== null) {
+                $registry->register(new BackgroundServiceDefinition(
+                    name: $def['name'],
+                    title: $def['title'],
+                    function: $def['function'],
+                    requireOnce: $def['requireOnce'],
+                    executeInterval: $def['executeInterval'],
+                    sortOrder: $def['sortOrder'],
+                    active: $def['active'],
+                ));
+                continue;
+            }
+            QueryUtils::sqlStatementThrowException(self::UPSERT_SERVICE_SQL, [
+                $def['name'],
+                $def['title'],
+                $def['function'],
+                $def['requireOnce'],
+                $def['executeInterval'],
+                $def['sortOrder'],
+                $def['active'] ? 1 : 0,
+            ]);
+        }
     }
 }

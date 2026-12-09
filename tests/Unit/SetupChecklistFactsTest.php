@@ -70,9 +70,6 @@ final class SetupChecklistFactsTest extends TestCase
                     ['environment' => 'S', 'zitadel_key_id' => 'kid-s', 'zitadel_user_id' => 'u', 'zitadel_key_expires' => '', 'updated_at' => ''],
                 ];
             }
-            if (str_contains($sql, 'COUNT(*) AS cnt FROM x12_partners')) {
-                return 1;
-            }
             if (str_contains($sql, 'SELECT id FROM x12_partners')) {
                 return 4;
             }
@@ -155,6 +152,12 @@ final class SetupChecklistFactsTest extends TestCase
             }
         }
         self::assertSame([[4], [4]], $binds);
+        $lookups = array_values(array_filter(
+            \ClaimRevStubState::$queries,
+            static fn (array $q): bool => str_contains($q['sql'], 'FROM x12_partners WHERE name')
+        ));
+        self::assertCount(1, $lookups, 'the partner is looked up once, by one rule');
+        self::assertSame(['ClaimRev'], $lookups[0]['binds'], 'empty X12 Partner Name falls back to ClaimRev');
     }
 
     public function testUploadStatusQueryAsksForEveryProblemStatus(): void
@@ -193,9 +196,9 @@ final class SetupChecklistFactsTest extends TestCase
     {
         self::respond(['SELECT id FROM x12_partners']);
         $facts = SetupChecklistFacts::gather(self::config());
+        self::assertArrayNotHasKey('partnerExists', $facts, 'one partner lookup: no second opinion');
         self::assertArrayNotHasKey('partnerSftp', $facts);
         self::assertArrayNotHasKey('payers', $facts);
-        self::assertArrayHasKey('partnerExists', $facts);
         self::assertArrayHasKey('repointBlocked', $facts);
     }
 
@@ -210,6 +213,7 @@ final class SetupChecklistFactsTest extends TestCase
             return $inner($sql, $binds);
         };
         $facts = SetupChecklistFacts::gather(self::config());
+        self::assertFalse($facts['partnerExists']);
         self::assertNull($facts['partnerSftp']);
         self::assertSame(['routed' => 0, 'total' => 5], $facts['payers']);
         foreach (\ClaimRevStubState::$queries as $q) {
