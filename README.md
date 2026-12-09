@@ -123,24 +123,42 @@ overrides. The values come from `GlobalConfig::URL_CONFIGS`.
 - The portal hosts (`portal.claimrev.com`, `testportal.claimrev.com`) are
   only opened by users' browsers (claim editor links); the server never
   connects to them.
+- **A firewall that filters by hostname** (it lets the connection start,
+  reads the TLS SNI name and then resets anything not on its list) must
+  allow exactly the names in the table above: they are the SNI names the
+  server sends. If one is missing, Check network reports that host as
+  blocked: "the connection was cut off during the secure handshake".
+- **Web filters and proxies** must allow the same names. A filter that
+  answers with its own block page or a proxy that refuses the host (HTTP
+  403 / 407 / 451) is reported as "answered, but not by ClaimRev"; a DNS
+  filter that resolves the names to a sinkhole address (0.0.0.0, a private
+  or loopback address) as "resolves to a blocked/sinkhole address".
 - A proxy or firewall that inspects HTTPS (re-signs certificates) breaks
   sign-in unless the server trusts its CA; exempt the hosts above from
   inspection, or keep the server's CA bundle current.
 - Behind a proxy, set `HTTPS_PROXY` (and `NO_PROXY` for local hosts) in
   the web server's and cron's environment; the module's HTTP client uses
-  them.
+  them. `HTTP_PROXY` is never used for these HTTPS hosts (and is ignored
+  under a web server).
 
 **Check network** (Setup checklist, and the Connectivity tab, which can
 also check every environment) tests each host: a DNS lookup, then one
 plain HTTPS request to a harmless URL (the sign-in service's OpenID
 discovery document, the API's base URL). It never sends a key, secret or
-token. Each host is reported as reachable, DNS lookup failed, blocked
-(connection refused or timed out: most likely an outbound firewall), TLS
-failed (HTTPS inspection or an outdated CA bundle) or error, with the IP
-addresses it resolved to and the proxy variables PHP sees (credentials
-masked). When saving a key or **Test connection** fails, the module runs
+token. Each host is reported as reachable, DNS lookup failed, DNS
+filtered (a sinkhole address), blocked (connection refused, timed out, cut
+off during the TLS handshake by a hostname filter, or refused by the
+proxy), intercepted (something other than ClaimRev answered: a web
+filter's block page or a proxy's denial), TLS failed (HTTPS inspection or
+an outdated CA bundle) or error, with the IP addresses it resolved to and
+the proxy variables PHP sees (credentials masked). A sign-in host counts as
+reachable only when it serves its own OpenID discovery document. When saving a key or **Test connection** fails, the module runs
 the same check and the error names the host it couldn't reach, or says
-the network is not what is blocking ClaimRev.
+the network is not what is blocking ClaimRev. These on-screen sign-ins wait
+at most 5 seconds to connect and don't retry a host that can't be reached,
+so a blocked server gets its answer in seconds; while the last check shows
+the sign-in host blocked, the Connectivity tab skips its sign-in for 10
+minutes.
 
 ---
 

@@ -452,20 +452,23 @@ server can't reach ClaimRev" apart from "it reached ClaimRev and ClaimRev reject
     that isn't configured (Custom (D) without its overrides) is left out.
   - **Per host, stopping at the first failure:** (a) DNS, `gethostbynamel()` (IPv6 via
     `dns_get_record(DNS_AAAA)` when there is no A record), the addresses recorded; no address is
-    `dns_failed`, except behind a proxy (`HTTPS_PROXY`/`ALL_PROXY` set), where the proxy resolves
-    names and the request is tried anyway. (b) One `GET` with `connect_timeout` 5, `timeout` 8,
+    `dns_failed`, and an address no public host has (0.0.0.0, 127.0.0.0/8, ::1, RFC 1918 / IPv6 ULA,
+    link-local) is `dns_filtered` (a DNS filter's sinkhole; no request is made); neither applies
+    behind a proxy (`HTTPS_PROXY`/`ALL_PROXY` set), where the proxy resolves names and the request is
+    tried anyway. (b) One `GET` with `connect_timeout` 5, `timeout` 8,
     `http_errors` false, no redirects, to a harmless URL: the authority's
     `/.well-known/openid-configuration` (for B2C the policy's
     `.../v2.0/.well-known/openid-configuration`, never the token endpoint), the API's base URL. No key,
-    secret, token or Authorization header is ever sent. Any HTTP response is `reachable` (status code
-    recorded).
+    secret, token or Authorization header is ever sent. A sign-in host is `reachable` only when it
+    serves its own discovery document; the API host on any HTTP answer except a denial or a block
+    page (see "Review fixes" below for `intercepted`). The status code is recorded either way.
   - **Classification** of a transport failure by cURL errno from `getHandlerContext()['errno']`
-    (or the `cURL error N` in the message when a handler gave no context): 5, 6 → `dns_failed`;
-    7, 28 → `blocked` (refused / timed out: an outbound firewall); 35, 51, 53, 54, 58, 59, 60, 64, 66,
-    77, 80, 82, 83, 90, 91 → `tls_failed` (HTTPS inspection, outdated CA bundle); anything else →
-    `error`. Without an errno, only a `ConnectException` is classified from its text.
+    (or the `cURL error N` in the message when a handler gave no context) and its error text; the
+    table is under "Review fixes" below. Without an errno, only a `ConnectException` is classified
+    from its text.
   - **Result** per host: host, port, purpose (`zitadel`/`b2c`/`api`), environments, URL, status, IPs,
-    HTTP status, errno, error text (one line, at most 200 characters). `describe()` rebuilds the
+    HTTP status, errno, error text (one line, at most 200 characters; for `intercepted` the status,
+    content type and HTML title), and for `blocked` a `reason` code. `describe()` rebuilds the
     plain-English message and fix from those facts, e.g. "This server can't connect to
     auth.claimrev.com on port 443 (connection timed out). Its outbound firewall is probably blocking
     it." / "Allow outbound HTTPS (443) from this server to the hosts listed below. Allowlist by
@@ -477,14 +480,17 @@ server can't reach ClaimRev" apart from "it reached ClaimRev and ClaimRev reject
     or the Client ID / Secret) or on ClaimRev's side."
   - **Known failures.** `run(..., $knownFailures)` reuses exceptions from requests that just failed:
     a target whose host a failure's request was for is not asked again (a transport failure is
-    classified as is; an HTTP error response means reachable). So a blocked host costs one timeout,
+    classified as is; an HTTP error response means reachable unless it is a denial or block page). So a blocked host costs one timeout,
     not two, while a person waits. `checkEnvironmentAfter()` and `diagnoseFailure()` wrap this for a
     failed sign-in or API call; `diagnoseFailure()` only runs for failures the network could explain
     (`worthChecking()`: `ClaimRevAuthenticationException`, `ClaimRevApiException` or a Guzzle exception
     in the chain, not missing settings or a bad key file), stores the run, and never throws.
   - **Proxy.** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms as PHP
-    sees them, `user:pass@` masked to `***@`; a lowercase variable with its uppercase twin's value
-    (Windows `getenv` is case-insensitive) is listed once.
+    sees them (`$_SERVER` first, then `getenv`, as Guzzle reads them), everything up to the last `@`
+    masked to `***@` (so a password with an unencoded `/` or `@` never shows); a lowercase variable
+    with its uppercase twin's value (Windows `getenv` is case-insensitive) is listed once. Under a
+    web SAPI `HTTP_PROXY`/`http_proxy` are not read at all: a request's `Proxy:` header arrives as
+    `HTTP_PROXY` (httpoxy), Guzzle ignores it there, and it never applies to HTTPS.
   - **Stored** as JSON `{scope, at, results, proxy}` under AutomationState `setup_last_network_check`
     (scope is the environment code or `all`). Messages aren't stored. `mod_claimrev_automation_state.value`
     is widened from `VARCHAR(255)` to `TEXT` by table.sql (`#IfNotColumnType ... TEXT`), which the
@@ -510,10 +516,88 @@ server can't reach ClaimRev" apart from "it reached ClaimRev and ClaimRev reject
   (active environment) and **Check all environments** (POST + CSRF), a table per host
   (`ConnectivityInfo::networkRows()`: host, used for, environments, result badge, IPs, HTTP status,
   message and fix) and the proxy variables; with no POST it shows the last stored run. Everything is
-  escaped with `text()`/`attr()`. (The page's existing Client Connection card still signs in on load,
-  as before.)
+  escaped with `text()`/`attr()`. The Client Connection card signs in on load (interactive timeouts),
+  except as described under "Skipped sign-in" below.
 - **README "Network requirements"**: the hosts per environment and sign-in kind from `URL_CONFIGS`,
   portal hosts are browser-only, allowlist by hostname, HTTPS inspection and proxy notes.
+
+### Review fixes (release/2.3.0)
+
+The customer's firewall allowlisted **by hostname**: it let the TCP connection through and reset it
+once it saw the TLS SNI. The first version called that a TLS problem, and Test connection took about
+100 seconds to say anything. These fixes are what it does now.
+
+**Classification** (`classify()`, `statusFor()`; the `reason` drives the message):
+
+| cURL errno | Error text | Status | Reason / message |
+| --- | --- | --- | --- |
+| 5 | | `dns_failed` | can't look up the proxy server |
+| 6 | | `dns_failed` | DNS lookup failed |
+| 7 | through a configured proxy and not naming the target host, or "to proxy" | `blocked` | `proxy_unreachable`: can't connect to the proxy server |
+| 7 | "Network is unreachable" | `blocked` | `net_unreachable` |
+| 7 | "refused" / "no route" | `blocked` | `refused` / `no_route` |
+| 28 | "Operation timed out after N ms with 0 bytes received" | `blocked` | `no_response`: connected but got no response — a firewall or proxy may be holding the connection |
+| 28 | other ("Connection timed out after …") | `blocked` | `timeout`: connection timed out |
+| 56 | "from proxy after CONNECT" (proxy 403/407) | `blocked` | `proxy_refused`: the proxy refused this host; fix "ask your proxy administrator to allow these hosts" |
+| 35 | certificate, alert, "wrong version number" | `tls_failed` | HTTPS inspection or an outdated CA bundle |
+| 35, 52, 55, 56 | reset by peer, `SSL_ERROR_SYSCALL`, unexpected eof, connection was reset, failed to receive handshake, connection closed | `blocked` | `handshake_cut`: the connection was cut off during the secure handshake — typically a firewall that filters by hostname; the fix adds that a hostname filter must allow these exact (SNI) names |
+| 35 (other text), 51, 53, 54, 58, 59, 60, 64, 66, 77, 80, 82, 83, 90, 91 | | `tls_failed` | |
+| anything else (52 "Empty reply", 56 other) | | `error` | |
+
+The no-errno fallback strips Guzzle 7's trailing ` for <url>` after cURL's `(see …)` pointer. Runs
+stored before `reason` existed get one inferred from errno and text when read.
+
+**`intercepted`** ("answered, but not by ClaimRev — a web filter or proxy may be blocking it"; fix:
+ask whoever manages the web filter or proxy to allow the hosts and exempt them from HTTPS
+inspection). A sign-in host (ZITADEL or B2C) is `reachable` only on HTTP 200 with a JSON body whose
+`issuer` host is the target host (both real discovery documents qualify: ZITADEL's issuer is
+`https://auth.claimrev.com`, B2C's `https://<tenant>.b2clogin.com/<guid>/v2.0/`); anything else,
+including a redirect, is `intercepted`. The API host is `intercepted` on 403, 407 or 451, or an HTML
+body (first 64 KB) with typical block-page markers (FortiGuard, Zscaler, "Web Page Blocked", …);
+any other code stays `reachable` (`api.claimrev.com/` answers 401, `testapi.claimrev.com/` 301). A
+known failure's response (a token POST) gets the API rule, since it isn't a discovery document. Both
+fail the checklist's Network row; the Connectivity tab labels them "Intercepted" and "DNS filtered".
+
+**Timeouts.**
+
+- `ClaimRevApi::requestToken` no longer retries a `ConnectException` with errno 6, 7 or 28 (it fails
+  the same way every time) nor a 4xx (the same refusal). TLS resets and other transport errors, 5xx
+  and 429 are still retried twice with the 200/400 ms backoff, the Cloud Run wake-up case the retry
+  was written for.
+- `makeFromGlobals(true)` (`httpOptions(true)`) is for interactive callers: a 5-second connect timeout
+  for the token request and the API client (the 60-second response timeout stays; a cold start
+  delays the answer, not the connect). Used by Test connection, the key save's verification and the
+  Connectivity tab. Background services keep 30 seconds.
+- With the sign-in host blackholed, Test connection is now one 5-second token connect plus the
+  network check's API probe (the sign-in host is not asked again), about 10 seconds, down from about
+  100.
+
+**Skipped sign-in.**
+
+- `ZitadelKeyEnrollmentResult::$networkBlocked` is `NetworkCheck::signInBlocked()` of the
+  enrollment's run, and the run is stored (`NetworkCheck::save()`), so the checklist's Network row
+  reflects a key save. For `SAVED_UNVERIFIED` with the sign-in host unreachable, setup.php skips the
+  post-save `getDefaultAccount()` and the second diagnosis and shows the stored diagnosis once.
+  Otherwise the enrollment's own network note is not shown next to the post-save diagnosis (no
+  duplicate).
+- Connectivity tab: `ConnectivityInfo::signInSkipReason()` (pure). Never signs in on the Check
+  network POST; skips, showing "skipped: sign-in host unreachable (see Network)", while a stored run
+  under 10 minutes old (PHP clock) found the active environment's sign-in host (for how it signs in)
+  not reachable; an all-environments run counts.
+
+**Stored results before Run Upgrade.** `AutomationState::set()` checks the `value` column's
+`COLUMN_TYPE` once per request (information_schema, memoized; unknown counts as fine so the write
+reports the real problem) for a value over 255 characters, and throws "… Click Run Upgrade …" while
+it is still `varchar`, which setup.php's save handlers already turn into their Run Upgrade message
+(the Connectivity tab's Check network now says so too). New `staleColumns` fact: the Database row
+fails with Run Upgrade while it is not `text`. `#IfNotColumnType` now skips a missing table or
+column (nothing to alter; every table table.sql creates has the right type in its CREATE TABLE).
+
+**Also:** `SetupConnectionCheck` says "Sign-in was refused:" only when the exception chain holds a
+`RequestException` with a response, else "Sign-in failed:". `partnerId()` orders by id.
+`backgroundServiceDefinitions()` includes `ClaimRev_Elig_Sweep` (table.sql's values; a test holds
+every table.sql service to a definition). Checklist links to core and module pages call
+`top.restoreSession()`.
 
 ### Also fixed alongside
 
