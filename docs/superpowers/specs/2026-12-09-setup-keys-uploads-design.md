@@ -183,6 +183,55 @@ appended a second batch under the same name) is not deduplicated, so it is never
   partner whose file is now `waiting` in `mod_claimrev_uploads` are set to `in-progress` (guarded: a
   failure is logged, never fails discovery).
 
+#### Review fixes: follow-up (release/2.3.0)
+
+- **Named locks are scoped per database.** MySQL's `GET_LOCK`/`RELEASE_LOCK` namespace is server-wide,
+  not per-database, so two sites sharing a MySQL server would otherwise contend for the exact same lock
+  name and silently block each other's run. `NamedLock::acquire`/`release` now wrap every name in
+  `CONCAT('claimrev.', SHA1(CONCAT(DATABASE(), '/', ?)))` (49 characters, under MySQL's 64-character
+  limit), so a name is automatically scoped to the connection's current database. `acquire()` also takes
+  an optional wait-timeout (seconds; default 0, try-once) and logs a warning when `GET_LOCK` returns
+  `NULL` (an error) rather than `0` (busy) — those are different conditions worth distinguishing in the
+  log. `PaymentAdvicePostingService::post()`'s per-advice lock (`claimrev_post_<paymentAdviceId>`) now
+  goes through the same `NamedLock` helper instead of its own inline `GET_LOCK(…, 5)` /
+  `RELEASE_LOCK(…)`, so it is scoped the same way.
+- **Retry does not send changed content.** Each claim attempt (first try or retry) records the sha256 and
+  size of the bytes it is about to send in new columns `attempt_bytes` / `attempt_sha256`, at claim time
+  (same `UPDATE` that sets `status = 'in-progress'`). Before a retry sends, the current file is compared
+  against the *previous* attempt's recorded hash; if it differs (core appended to the file between
+  attempts), the row is marked `changed-after-upload` with the same message the success-path check uses,
+  instead of being sent — sending the whole file now could resubmit claims already sent under the
+  appended content.
+- **Cheaper change-check.** `uploaded_mtime` (filesystem mtime at the time of upload) is now recorded
+  alongside `uploaded_bytes`/`uploaded_sha256`. `flagChangedFiles()` compares size first (a mismatch is
+  always a change, no hash needed), then mtime: when both size and mtime still match what was recorded,
+  the file is assumed unchanged without reading it at all. The file is actually hashed only when the size
+  matches but the mtime does not — core only appends when two claims land on the same batch filename in
+  the same second, which always changes the mtime, so this is rare. The changed-file check now runs on
+  the same 5-minute cadence as discovery (previously every run), and its window is 2 hours, not 24 —
+  long enough to catch a same-second append, not long enough to re-hash a day of old files for nothing.
+- **Discovery and the changed-file check are fault-isolated.** `ClaimUploadMigration::prepare()`'s column
+  check and `ClaimUpload`'s discovery step are each wrapped in their own try/catch that logs a warning and
+  continues, separately from the changed-file check's own try/catch. A failure in any one of the three
+  does not stop the other two, and none of them stop already-queued waiting rows from uploading.
+- **Discovery window capped at 90 days.** The high-water-mark widening (for a long `ClaimRev_Send`
+  outage) is still `LEAST(NOW() - INTERVAL 90 DAY, last_discovery - INTERVAL 1 DAY)` — raised from 30 to
+  90 — so a very long outage still doesn't scan a full year of `claims`. Within that window, a file whose
+  claim's `process_time` is more than 7 days old when first discovered is inserted parked
+  (`upload-error`, attempts = 5, "Found more than 7 days after it was billed — retry if it was never
+  sent") instead of `waiting`, the same bound the upgrade seed already uses — the wider window exists to
+  not miss a file after an outage, not to bulk auto-send an old backlog without a person looking first.
+- **`ensureColumns()` survives a concurrent ALTER.** Two PHP workers can both see a column missing and
+  both `ALTER TABLE … ADD COLUMN` at once; MySQL lets one through and fails the other with error 1060
+  ("Duplicate column name"). That failure is now swallowed (it means the column exists, not that the
+  check failed), and the present-columns set is re-queried from `information_schema` before continuing
+  the loop, so a worker that lost one race doesn't also retry, and fail, on a column the other worker
+  already won.
+- **More transitions mirror to core's tracker.** The `changed-after-upload` transition
+  (`flagChangedFiles`) and the stuck-row → `upload-error` transition (`resetInterrupted`, once a row is
+  out of attempts) now call the same guarded `mirrorToCoreTracker` helper every other status change uses,
+  so core's `x12_remote_tracker` / Billing Manager view doesn't fall out of step with these two paths.
+
 ---
 
 ## Part 2: One ZITADEL key per environment
