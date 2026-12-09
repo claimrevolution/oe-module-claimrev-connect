@@ -31,10 +31,14 @@ final class AutomationDashboardService
         foreach (QueryUtils::fetchRecords('SELECT state, COUNT(*) AS n FROM mod_claimrev_ready_to_bill GROUP BY state') as $row) {
             $states[TypeCoerce::asString($row['state'] ?? '')] = TypeCoerce::asInt($row['n'] ?? 0);
         }
+        // Last 30 days only: an all-time count only ever grows. Each level
+        // counts the claims sent to that payer level inside the window.
         $sent = QueryUtils::querySingleRow(
-            "SELECT COUNT(sent_level_1_at) AS l1, COUNT(sent_level_2_at) AS l2, COUNT(sent_level_3_at) AS l3 "
+            "SELECT COALESCE(SUM(sent_level_1_at >= DATE_SUB(NOW(), INTERVAL ? DAY)), 0) AS l1, "
+            . "COALESCE(SUM(sent_level_2_at >= DATE_SUB(NOW(), INTERVAL ? DAY)), 0) AS l2, "
+            . "COALESCE(SUM(sent_level_3_at >= DATE_SUB(NOW(), INTERVAL ? DAY)), 0) AS l3 "
             . "FROM mod_claimrev_ready_to_bill WHERE state = 'sent'",
-            []
+            [self::SENT_WINDOW_DAYS, self::SENT_WINDOW_DAYS, self::SENT_WINDOW_DAYS]
         );
         $days = max(1, TypeCoerce::asInt($globals->get(GlobalConfig::CONFIG_AUTO_BILL_UNFLAGGED_DAYS) ?? 3, 3));
         // Driven from form_encounter (one row per pid/encounter) rather than
@@ -72,6 +76,58 @@ final class AutomationDashboardService
             ],
             'notFlagged' => $notFlagged,
         ];
+    }
+
+    /** The dashboard's Sent row, and the Sent list's default range, cover this many days. */
+    public const SENT_WINDOW_DAYS = 30;
+
+    /** Sent rows shown per list page. */
+    public const SENT_LIST_LIMIT = 500;
+
+    /**
+     * A flag's latest send across payer levels. GREATEST() is NULL if any
+     * argument is NULL, so unsent levels are floored first.
+     */
+    private const LATEST_SENT_SQL = "GREATEST(COALESCE(r.sent_level_1_at, '1000-01-01'), "
+        . "COALESCE(r.sent_level_2_at, '1000-01-01'), COALESCE(r.sent_level_3_at, '1000-01-01'))";
+
+    /**
+     * The Sent list's date range from the request: Y-m-d dates, defaulting to
+     * the last SENT_WINDOW_DAYS days ending today; reversed dates are swapped.
+     *
+     * @return array{from: string, to: string}
+     */
+    public static function sentDateRange(string $from, string $to, string $today): array
+    {
+        $valid = static fn (string $d): bool => preg_match('/^\d{4}-\d{2}-\d{2}$/', $d) === 1
+            && checkdate((int) substr($d, 5, 2), (int) substr($d, 8, 2), (int) substr($d, 0, 4));
+        $todayTs = strtotime($today) ?: time();
+        $to = $valid($to) ? $to : date('Y-m-d', $todayTs);
+        $from = $valid($from) ? $from : date('Y-m-d', strtotime('-' . self::SENT_WINDOW_DAYS . ' days', $todayTs) ?: $todayTs);
+        if ($from > $to) {
+            [$from, $to] = [$to, $from];
+        }
+        return ['from' => $from, 'to' => $to];
+    }
+
+    /**
+     * Sent flags whose latest send falls in the range (inclusive), newest
+     * first, plus the total in range so the page can say when it is capped.
+     *
+     * @return array{rows: list<array<string, mixed>>, total: int}
+     */
+    public static function sentInRange(string $from, string $to): array
+    {
+        $where = "FROM mod_claimrev_ready_to_bill r JOIN patient_data p ON p.pid = r.pid "
+            . "WHERE r.state = ? AND " . self::LATEST_SENT_SQL . " BETWEEN ? AND ?";
+        $binds = [ReadyToBillState::SENT, $from . ' 00:00:00', $to . ' 23:59:59'];
+        $rows = QueryUtils::fetchRecords(
+            "SELECT r.*, CONCAT(p.lname, ', ', p.fname) AS patient, " . self::LATEST_SENT_SQL . " AS latest_sent_at "
+            . $where . " ORDER BY latest_sent_at DESC LIMIT " . self::SENT_LIST_LIMIT,
+            $binds
+        );
+        $total = TypeCoerce::asInt(QueryUtils::fetchSingleValue("SELECT COUNT(*) AS n " . $where, 'n', $binds));
+        return ['rows' => $rows, 'total' => $total];
     }
 
     /** Waiting flags checked per page load; there are normally only a handful. */

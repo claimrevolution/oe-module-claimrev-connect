@@ -40,6 +40,8 @@ $state = ModuleInput::getString('state', 'waiting');
 $reason = ModuleInput::getString('reason');
 $rows = [];
 $heading = '';
+$sentRange = null;
+$sentTotal = 0;
 // A render fault here (e.g. a table missing before the SQL upgrade has run)
 // must show an explanatory banner, not a fatal — same fault-boundary
 // rationale as the dashboard cards in public/index.php.
@@ -69,8 +71,18 @@ try {
             . "ORDER BY fe.date LIMIT 500",
             [$days]
         );
+    } elseif ($state === ReadyToBillState::SENT) {
+        $sentRange = AutomationDashboardService::sentDateRange(
+            ModuleInput::getString('from'),
+            ModuleInput::getString('to'),
+            date('Y-m-d')
+        );
+        $heading = xl('Sent');
+        $sent = AutomationDashboardService::sentInRange($sentRange['from'], $sentRange['to']);
+        $rows = $sent['rows'];
+        $sentTotal = $sent['total'];
     } else {
-        $heading = $state === ReadyToBillState::SENT ? xl('Sent') : (AutomationDashboardService::stateLabels()[$state] ?? $state);
+        $heading = AutomationDashboardService::stateLabels()[$state] ?? $state;
         // Waiting flags whose lines changed are listed under Changed since
         // Ready, matching the dashboard count and the Ready-to-bill panel.
         $listStates = $state === ReadyToBillState::HELD_CHANGED
@@ -113,6 +125,25 @@ $csrf = CsrfHelper::collectCsrfToken('automation');
             <?php require '../templates/navbar.php'; ?>
             <p class="mt-3"><a href="index.php">&larr; <?php echo xlt("Dashboard"); ?></a></p>
             <h5><?php echo text($heading); ?></h5>
+            <?php if ($sentRange !== null) { ?>
+                <form method="get" action="automation.php" class="form-inline mb-2">
+                    <input type="hidden" name="view" value="bill">
+                    <input type="hidden" name="state" value="sent">
+                    <label class="mr-1" for="sent-from"><?php echo xlt("From"); ?></label>
+                    <input type="date" class="form-control form-control-sm mr-2" id="sent-from" name="from" value="<?php echo attr($sentRange['from']); ?>">
+                    <label class="mr-1" for="sent-to"><?php echo xlt("To"); ?></label>
+                    <input type="date" class="form-control form-control-sm mr-2" id="sent-to" name="to" value="<?php echo attr($sentRange['to']); ?>">
+                    <button type="submit" class="btn btn-sm btn-secondary"><?php echo xlt("Show"); ?></button>
+                </form>
+                <?php if (!$dataUnavailable) { ?>
+                    <p class="small text-muted mb-2">
+                        <?php echo text(sprintf(xl('%d sent between %s and %s, by latest send date.'), $sentTotal, $sentRange['from'], $sentRange['to'])); ?>
+                        <?php if ($sentTotal > count($rows)) { ?>
+                            <?php echo text(sprintf(xl('Showing the most recent %d — narrow the dates to see the rest.'), count($rows))); ?>
+                        <?php } ?>
+                    </p>
+                <?php } ?>
+            <?php } ?>
             <?php if ($dataUnavailable) { ?>
                 <div class="alert alert-warning">
                     <?php if ($view === 'era') { ?>
@@ -146,7 +177,7 @@ $csrf = CsrfHelper::collectCsrfToken('automation');
                         </tr>
                     <?php } ?>
                 <?php } else { ?>
-                    <thead><tr><th><?php echo xlt("Patient"); ?></th><th><?php echo xlt("Encounter"); ?></th><th><?php echo xlt("Reason"); ?></th><th><?php echo xlt("Attempts"); ?></th><th><?php echo xlt("Last file"); ?></th><th><?php echo xlt("Updated"); ?></th><th></th></tr></thead>
+                    <thead><tr><th><?php echo xlt("Patient"); ?></th><th><?php echo xlt("Encounter"); ?></th><th><?php echo xlt("Reason"); ?></th><th><?php echo xlt("Attempts"); ?></th><th><?php echo xlt("Last file"); ?></th><th><?php echo $sentRange !== null ? xlt("Last sent") : xlt("Updated"); ?></th><th></th></tr></thead>
                     <?php foreach ($rows as $r) {
                         $rowState = TypeCoerce::asString($r['state'] ?? '');
                         // Clearing a generating row would race the batch run reading
@@ -160,7 +191,7 @@ $csrf = CsrfHelper::collectCsrfToken('automation');
                             <td><?php echo text(TypeCoerce::asString($r['state_reason'] ?? '')); ?></td>
                             <td><?php echo text((string) TypeCoerce::asInt($r['attempts'] ?? 0)); ?></td>
                             <td><?php echo text(TypeCoerce::asString($r['last_x12_filename'] ?? '')); ?></td>
-                            <td><?php echo text(TypeCoerce::asString($r['updated_at'] ?? '')); ?></td>
+                            <td><?php echo text(TypeCoerce::asString($sentRange !== null ? ($r['latest_sent_at'] ?? '') : ($r['updated_at'] ?? ''))); ?></td>
                             <td>
                                 <?php if ($canClear) { ?>
                                     <button class="btn btn-sm btn-secondary claimrev-act" data-action="clear_flag" data-pid="<?php echo attr(TypeCoerce::asString($r['pid'] ?? '')); ?>" data-encounter="<?php echo attr(TypeCoerce::asString($r['encounter'] ?? '')); ?>"><?php echo xlt("Clear flag"); ?></button>

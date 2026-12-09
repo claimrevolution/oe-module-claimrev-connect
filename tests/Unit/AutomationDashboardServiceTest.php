@@ -115,4 +115,42 @@ final class AutomationDashboardServiceTest extends TestCase
     {
         self::assertSame([], AutomationDashboardService::changedWaitingRows(fn (int $p, int $e): string => 'x'));
     }
+
+    public function testAutoBillSentCountsOnlyTheLast30Days(): void
+    {
+        \ClaimRevStubState::$queryResults = [[], false];
+        AutomationDashboardService::autoBill();
+        $q = self::queryContaining('sent_level_1_at');
+        self::assertStringContainsString('sent_level_1_at >= DATE_SUB(NOW(), INTERVAL ? DAY)', $q['sql']);
+        self::assertSame([30, 30, 30], $q['binds']);
+    }
+
+    public function testSentDateRangeDefaultsToTheLast30Days(): void
+    {
+        self::assertSame(['from' => '2026-11-09', 'to' => '2026-12-09'], AutomationDashboardService::sentDateRange('', '', '2026-12-09'));
+    }
+
+    public function testSentDateRangeKeepsValidDatesAndSwapsReversedOnes(): void
+    {
+        self::assertSame(['from' => '2026-03-01', 'to' => '2026-03-31'], AutomationDashboardService::sentDateRange('2026-03-01', '2026-03-31', '2026-12-09'));
+        self::assertSame(['from' => '2026-03-01', 'to' => '2026-03-31'], AutomationDashboardService::sentDateRange('2026-03-31', '2026-03-01', '2026-12-09'));
+    }
+
+    public function testSentDateRangeRejectsJunk(): void
+    {
+        self::assertSame(['from' => '2026-11-09', 'to' => '2026-12-09'], AutomationDashboardService::sentDateRange("2026-02-30", "x' OR 1=1", '2026-12-09'));
+    }
+
+    public function testSentInRangeFiltersByLatestSendAndCountsTheTotal(): void
+    {
+        \ClaimRevStubState::$queryResults = [[['pid' => 1, 'encounter' => 5, 'latest_sent_at' => '2026-12-01 10:00:00']], 7];
+        $result = AutomationDashboardService::sentInRange('2026-11-09', '2026-12-09');
+        self::assertCount(1, $result['rows']);
+        self::assertSame(7, $result['total']);
+        $list = \ClaimRevStubState::$queries[0];
+        self::assertStringContainsString('GREATEST(COALESCE(r.sent_level_1_at', $list['sql']);
+        self::assertStringContainsString('ORDER BY latest_sent_at DESC LIMIT 500', $list['sql']);
+        self::assertSame(['sent', '2026-11-09 00:00:00', '2026-12-09 23:59:59'], $list['binds']);
+        self::assertSame($list['binds'], \ClaimRevStubState::$queries[1]['binds']);
+    }
 }

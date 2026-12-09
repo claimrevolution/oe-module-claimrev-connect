@@ -219,7 +219,7 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                                     </tr>
                                 <?php } ?>
                                 <tr>
-                                    <td><a href="automation.php?view=bill&amp;state=sent"><?php echo xlt("Sent (primary / secondary / tertiary)"); ?></a></td>
+                                    <td><a href="automation.php?view=bill&amp;state=sent"><?php echo xlt("Sent, last 30 days (primary / secondary / tertiary)"); ?></a></td>
                                     <td class="text-right"><?php echo text($autoBill['sentByLevel'][1] . ' / ' . $autoBill['sentByLevel'][2] . ' / ' . $autoBill['sentByLevel'][3]); ?></td>
                                 </tr>
                                 <tr>
