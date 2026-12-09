@@ -19,6 +19,8 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Exception\GuzzleException;
+use GuzzleHttp\Exception\RequestException;
+use OpenEMR\BC\ServiceContainer;
 
 /**
  * For each host an environment needs (its sign-in authority and its API
@@ -152,18 +154,83 @@ final class NetworkCheck
     /**
      * Check each target in order.
      *
+     * $knownFailures are exceptions from requests that just failed (a
+     * sign-in, a key probe). A target whose host one of them already
+     * answers for is not asked again: a transport failure is classified as
+     * it is, and an HTTP error response means the host was reached. This
+     * saves another 5-second wait per blocked host while a person waits.
+     *
      * @param list<Target> $targets
      * @param string $scope the environment code checked, or SCOPE_ALL
      * @param string $now PHP-clock timestamp (date('Y-m-d H:i:s'))
+     * @param list<\Throwable> $knownFailures
      * @return Run
      */
-    public function run(array $targets, string $scope, string $now): array
+    public function run(array $targets, string $scope, string $now, array $knownFailures = []): array
     {
         $results = [];
         foreach ($targets as $target) {
-            $results[] = $this->checkTarget($target);
+            $results[] = $this->fromKnownFailure($target, $knownFailures) ?? $this->checkTarget($target);
         }
         return ['scope' => $scope, 'at' => $now, 'results' => $results, 'proxy' => $this->proxySettings()];
+    }
+
+    /**
+     * After a sign-in or API call for $environment failed with $failure:
+     * check that environment's hosts, reusing what $failure already says.
+     *
+     * @return Run
+     */
+    public function checkEnvironmentAfter(\Throwable $failure, GlobalConfig $config, string $environment, bool $usesKey, string $now): array
+    {
+        return $this->run(
+            self::targetsFor($config, $environment, $usesKey),
+            ClaimRevEnvironment::normalize($environment),
+            $now,
+            [$failure]
+        );
+    }
+
+    /**
+     * For an error message after a sign-in or API call for $environment
+     * failed: check that environment's hosts (checkEnvironmentAfter), store
+     * the run for the Setup checklist, and return diagnosis(). '' when the
+     * failure is not one the network could explain (worthChecking()). Never
+     * throws: it only adds detail to an error that is already being shown.
+     */
+    public function diagnoseFailure(\Throwable $failure, GlobalConfig $config, string $environment, bool $usesKey, string $now): string
+    {
+        if (!self::worthChecking($failure)) {
+            return '';
+        }
+        try {
+            $run = $this->checkEnvironmentAfter($failure, $config, $environment, $usesKey, $now);
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->warning('ClaimRev network check failed', ['exception' => $e]);
+            return '';
+        }
+        try {
+            self::save($run);
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->warning('ClaimRev network check could not be saved', ['exception' => $e]);
+        }
+        return self::diagnosis($run['results']);
+    }
+
+    /**
+     * Whether a failure could be the network's fault, so a network check
+     * would say something: a sign-in failure, an API failure, or a
+     * transport error anywhere in the chain. Not for missing settings or a
+     * bad key file.
+     */
+    public static function worthChecking(\Throwable $e): bool
+    {
+        for ($x = $e; $x !== null; $x = $x->getPrevious()) {
+            if ($x instanceof ClaimRevAuthenticationException || $x instanceof ClaimRevApiException || $x instanceof GuzzleException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
@@ -183,6 +250,35 @@ final class NetworkCheck
             return self::result($target, $status, $ips, null, $errno, $error);
         }
         return self::result($target, self::REACHABLE, $ips, $response->getStatusCode(), null, '');
+    }
+
+    /**
+     * The result $failures already give for $target's host, or null.
+     *
+     * @param Target $target
+     * @param list<\Throwable> $failures
+     * @return Result|null
+     */
+    private function fromKnownFailure(array $target, array $failures): ?array
+    {
+        foreach ($failures as $failure) {
+            for ($x = $failure; $x !== null; $x = $x->getPrevious()) {
+                if (!$x instanceof RequestException && !$x instanceof ConnectException) {
+                    continue;
+                }
+                if (strtolower($x->getRequest()->getUri()->getHost()) !== $target['host']) {
+                    continue;
+                }
+                $ips = ($this->resolver)($target['host']);
+                $response = $x instanceof RequestException ? $x->getResponse() : null;
+                if ($response !== null) {
+                    return self::result($target, self::REACHABLE, $ips, $response->getStatusCode(), null, '');
+                }
+                [$status, $errno, $error] = self::classify($x);
+                return self::result($target, $status, $ips, null, $errno, $error);
+            }
+        }
+        return null;
     }
 
     /**
@@ -312,7 +408,8 @@ final class NetworkCheck
             $hosts = array_column($results, 'host');
             $last = array_pop($hosts);
             $list = $hosts === [] ? $last : implode(', ', $hosts) . ' and ' . $last;
-            return "This server reached {$list}, so the network is not the problem: ClaimRev answered and turned the request down.";
+            return "This server reached {$list}, so the network is not blocking ClaimRev; "
+                . "the problem is in the request itself (the key or the Client ID / Secret) or on ClaimRev's side.";
         }
         if (isset($fixes['blocked'])) {
             $allow = [];
@@ -400,7 +497,17 @@ final class NetworkCheck
         if ($json === null || $json === '') {
             return null;
         }
-        $data = json_decode($json, true);
+        return self::fromArray(json_decode($json, true));
+    }
+
+    /**
+     * A run from decoded JSON (or a facts array), every field typed; null
+     * when it is not a run.
+     *
+     * @return Run|null
+     */
+    public static function fromArray(mixed $data): ?array
+    {
         if (!is_array($data) || !isset($data['scope'], $data['results']) || !is_array($data['results'])) {
             return null;
         }

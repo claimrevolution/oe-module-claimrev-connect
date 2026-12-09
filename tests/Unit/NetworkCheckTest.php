@@ -308,7 +308,8 @@ final class NetworkCheckTest extends TestCase
         $run = $network->run(NetworkCheck::targetsFor(self::config(), 'P', true), 'P', '2026-12-09 10:00:00');
 
         self::assertSame(
-            'This server reached auth.claimrev.com and api.claimrev.com, so the network is not the problem: ClaimRev answered and turned the request down.',
+            'This server reached auth.claimrev.com and api.claimrev.com, so the network is not blocking ClaimRev; '
+            . "the problem is in the request itself (the key or the Client ID / Secret) or on ClaimRev's side.",
             NetworkCheck::diagnosis($run['results'])
         );
         self::assertSame('', NetworkCheck::diagnosis([]));
@@ -334,6 +335,110 @@ final class NetworkCheckTest extends TestCase
             NetworkCheck::explain("Couldn't get a token.", "Couldn't reach auth.claimrev.com: DNS lookup failed.")
         );
         self::assertSame("Couldn't get a token.", NetworkCheck::explain("Couldn't get a token.", ''));
+    }
+
+    public function testAKnownTransportFailureIsUsedInsteadOfAskingThatHostAgain(): void
+    {
+        // The sign-in that just failed already timed out on auth.claimrev.com; only the API is asked.
+        $network = $this->network([new Response(401)], ['auth.claimrev.com' => ['34.1.2.3'], 'api.claimrev.com' => ['20.1.1.1']]);
+        $failure = new \RuntimeException(
+            'Failed to acquire ClaimRev access token after 3 attempts',
+            0,
+            self::curlFailure(28, 'Connection timed out after 5001 milliseconds')
+        );
+        $run = $network->run(NetworkCheck::targetsFor(self::config(), 'P', true), 'P', '2026-12-09 10:00:00', [$failure]);
+
+        self::assertSame(['https://api.claimrev.com/'], $this->requestedUrls());
+        self::assertSame([NetworkCheck::BLOCKED, NetworkCheck::REACHABLE], array_column($run['results'], 'status'));
+        self::assertSame(28, $run['results'][0]['errno']);
+        self::assertSame(['34.1.2.3'], $run['results'][0]['ips']);
+    }
+
+    public function testAKnownHttpErrorMeansThatHostWasReached(): void
+    {
+        $network = $this->network([new Response(200)], ['auth.claimrev.com' => ['34.1.2.3'], 'api.claimrev.com' => ['20.1.1.1']]);
+        $request = new Request('POST', 'https://auth.claimrev.com/oauth/v2/token');
+        $failure = new \RuntimeException('token failed', 0, new RequestException('400 Bad Request', $request, new Response(400)));
+        $run = $network->run(NetworkCheck::targetsFor(self::config(), 'P', true), 'P', '2026-12-09 10:00:00', [$failure]);
+
+        self::assertSame(['https://api.claimrev.com/'], $this->requestedUrls());
+        self::assertSame(NetworkCheck::REACHABLE, $run['results'][0]['status']);
+        self::assertSame(400, $run['results'][0]['httpStatus']);
+    }
+
+    public function testCheckEnvironmentAfterAFailedSignIn(): void
+    {
+        $network = $this->network(
+            [new Response(200)],
+            ['portalclaimrev.b2clogin.com' => ['40.1.1.1'], 'api.claimrev.com' => ['20.1.1.1']]
+        );
+        $failure = new ConnectException(
+            'cURL error 7: Failed to connect to portalclaimrev.b2clogin.com port 443: Connection refused',
+            new Request('POST', 'https://portalclaimrev.b2clogin.com/portalclaimrev.onmicrosoft.com/B2C_1_sign-in-service/oauth2/v2.0/token'),
+            null,
+            ['errno' => 7, 'error' => 'Failed to connect to portalclaimrev.b2clogin.com port 443: Connection refused']
+        );
+        $run = $network->checkEnvironmentAfter($failure, self::config(), 'p', false, '2026-12-09 10:00:00');
+
+        self::assertSame('P', $run['scope']);
+        self::assertSame(['portalclaimrev.b2clogin.com', 'api.claimrev.com'], array_column($run['results'], 'host'));
+        self::assertSame([NetworkCheck::BLOCKED, NetworkCheck::REACHABLE], array_column($run['results'], 'status'));
+        self::assertSame(['https://api.claimrev.com/'], $this->requestedUrls());
+    }
+
+    public function testWorthCheckingOnlyForSignInAndTransportFailures(): void
+    {
+        self::assertTrue(NetworkCheck::worthChecking(new \OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException('x')));
+        self::assertTrue(NetworkCheck::worthChecking(new \OpenEMR\Modules\ClaimRevConnector\ClaimRevApiException('x', 503, '', '/api')));
+        self::assertTrue(NetworkCheck::worthChecking(new \RuntimeException('wrapped', 0, self::curlFailure(6, 'Could not resolve host'))));
+        self::assertFalse(NetworkCheck::worthChecking(new \OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException('x')));
+        self::assertFalse(NetworkCheck::worthChecking(new \InvalidArgumentException('x')));
+    }
+
+    public function testDiagnoseFailureChecksRemembersAndExplains(): void
+    {
+        $network = $this->network([new Response(401)], ['auth.claimrev.com' => ['34.1.2.3'], 'api.claimrev.com' => ['20.1.1.1']]);
+        $failure = new \OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException(
+            'Failed to acquire ClaimRev access token after 3 attempts',
+            0,
+            self::curlFailure(28, 'Connection timed out after 5001 milliseconds')
+        );
+        $text = $network->diagnoseFailure($failure, self::config(), 'P', true, '2026-12-09 10:00:00');
+
+        self::assertStringStartsWith("Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall.", $text);
+        $write = end(\ClaimRevStubState::$queries);
+        self::assertIsArray($write);
+        self::assertSame(AutomationState::SETUP_LAST_NETWORK_CHECK, $write['binds'][0], 'the checklist sees it too');
+        self::assertSame('P', NetworkCheck::parse((string) $write['binds'][1])['scope'] ?? null);
+    }
+
+    public function testDiagnoseFailureSkipsFailuresTheNetworkCannotExplain(): void
+    {
+        $network = $this->network([]);
+        $text = $network->diagnoseFailure(
+            new \OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException('ClaimRev client ID is not configured'),
+            self::config(),
+            'P',
+            false,
+            '2026-12-09 10:00:00'
+        );
+        self::assertSame('', $text);
+        self::assertSame([], $this->history);
+        self::assertSame([], \ClaimRevStubState::$queries);
+    }
+
+    public function testDiagnoseFailureStillExplainsWhenItCannotBeStored(): void
+    {
+        $network = $this->network([new Response(200), new Response(200)], ['auth.claimrev.com' => ['1.1.1.1'], 'api.claimrev.com' => ['2.2.2.2']]);
+        \ClaimRevStubState::$queryResults = [new \RuntimeException("Table 'mod_claimrev_automation_state' doesn't exist")];
+        $text = $network->diagnoseFailure(
+            new \OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException('invalid_grant'),
+            self::config(),
+            'P',
+            true,
+            '2026-12-09 10:00:00'
+        );
+        self::assertStringStartsWith('This server reached auth.claimrev.com and api.claimrev.com', $text);
     }
 
     // --- proxy -------------------------------------------------------------

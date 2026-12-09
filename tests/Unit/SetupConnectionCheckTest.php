@@ -24,7 +24,7 @@ final class SetupConnectionCheckTest extends TestCase
             return ['accountNumber' => 'DEMO1'];
         }, 'S', '2026-12-09 10:00:00');
         self::assertSame(1, $calls);
-        self::assertSame(['ok' => true, 'environment' => 'S', 'at' => '2026-12-09 10:00:00', 'message' => ''], $result);
+        self::assertSame(['ok' => true, 'environment' => 'S', 'at' => '2026-12-09 10:00:00', 'message' => '', 'network' => ''], $result);
     }
 
     public function testAuthenticationFailureIsRecordedAsSignInRefused(): void
@@ -53,9 +53,52 @@ final class SetupConnectionCheckTest extends TestCase
         self::assertLessThanOrEqual(SetupConnectionCheck::MESSAGE_MAX, mb_strlen($result['message']));
     }
 
+    public function testAFailureIsDiagnosedAndTheDiagnosisKept(): void
+    {
+        $seen = null;
+        $result = SetupConnectionCheck::run(
+            static fn () => throw new ClaimRevAuthenticationException('Failed to acquire ClaimRev access token after 3 attempts: cURL error 28'),
+            'P',
+            '2026-12-09 10:00:00',
+            static function (\Throwable $e) use (&$seen): string {
+                $seen = $e;
+                return "Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall.";
+            }
+        );
+        self::assertFalse($result['ok']);
+        self::assertInstanceOf(ClaimRevAuthenticationException::class, $seen);
+        self::assertSame("Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall.", $result['network']);
+        self::assertStringStartsWith('Sign-in was refused', $result['message']);
+    }
+
+    public function testASuccessIsNeverDiagnosed(): void
+    {
+        $result = SetupConnectionCheck::run(
+            static fn (): array => [],
+            'P',
+            '2026-12-09 10:00:00',
+            static fn (\Throwable $e): string => throw new \LogicException('not called')
+        );
+        self::assertTrue($result['ok']);
+        self::assertSame('', $result['network']);
+    }
+
+    public function testADiagnosisThatFailsLeavesTheResultIntact(): void
+    {
+        $result = SetupConnectionCheck::run(
+            static fn () => throw new \RuntimeException('boom'),
+            'P',
+            '2026-12-09 10:00:00',
+            static fn (\Throwable $e): string => throw new \RuntimeException('network check broke')
+        );
+        self::assertFalse($result['ok']);
+        self::assertSame('boom', $result['message']);
+        self::assertSame('', $result['network']);
+    }
+
     public function testSaveStoresJsonUnderTheStateKey(): void
     {
-        $result = ['ok' => true, 'environment' => 'P', 'at' => '2026-12-09 10:00:00', 'message' => ''];
+        $result = ['ok' => false, 'environment' => 'P', 'at' => '2026-12-09 10:00:00', 'message' => 'x', 'network' => "Couldn't reach auth.claimrev.com: DNS lookup failed."];
         SetupConnectionCheck::save($result);
         $write = end(\ClaimRevStubState::$queries);
         self::assertIsArray($write);
@@ -68,8 +111,9 @@ final class SetupConnectionCheckTest extends TestCase
     {
         \ClaimRevStubState::$queryResults = ['{"ok":false,"environment":"S","at":"2026-12-09 09:00:00","message":"nope"}'];
         self::assertSame(
-            ['ok' => false, 'environment' => 'S', 'at' => '2026-12-09 09:00:00', 'message' => 'nope'],
-            SetupConnectionCheck::load()
+            ['ok' => false, 'environment' => 'S', 'at' => '2026-12-09 09:00:00', 'message' => 'nope', 'network' => ''],
+            SetupConnectionCheck::load(),
+            'a result stored before the network check existed reads with no network text'
         );
         self::assertSame([AutomationState::SETUP_LAST_CONNECTION_TEST], \ClaimRevStubState::$queries[0]['binds']);
     }

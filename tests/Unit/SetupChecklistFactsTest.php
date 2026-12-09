@@ -121,7 +121,7 @@ final class SetupChecklistFactsTest extends TestCase
         self::assertTrue($facts['activeHasKey']);
         self::assertSame(['P', 'S'], $facts['keyEnvironments']);
         self::assertTrue($facts['hasClientCredentials']);
-        self::assertSame(['ok' => true, 'environment' => 'P', 'at' => '2026-12-09 10:00:00', 'message' => ''], $facts['connectionTest']);
+        self::assertSame(['ok' => true, 'environment' => 'P', 'at' => '2026-12-09 10:00:00', 'message' => '', 'network' => ''], $facts['connectionTest']);
         self::assertTrue($facts['partnerExists']);
         self::assertSame(['host' => 'sftp.example.com', 'login' => ''], $facts['partnerSftp']);
         self::assertSame(['routed' => 2, 'total' => 5], $facts['payers']);

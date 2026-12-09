@@ -38,13 +38,19 @@ final class ZitadelKeyEnrollment
     /** Not saved: the chosen environment refused the key (worksIn says where it does work, if anywhere). */
     public const REJECTED = 'rejected';
 
-    public function __construct(private readonly ZitadelEnvironmentCheck $check)
-    {
+    /**
+     * @param NetworkCheck|null $network when set, an instance that could not be
+     *        reached is network-checked and the result says why (null: not checked)
+     */
+    public function __construct(
+        private readonly ZitadelEnvironmentCheck $check,
+        private readonly ?NetworkCheck $network = null,
+    ) {
     }
 
     public static function make(): self
     {
-        return new self(ZitadelEnvironmentCheck::make());
+        return new self(ZitadelEnvironmentCheck::make(), NetworkCheck::make());
     }
 
     /**
@@ -59,10 +65,13 @@ final class ZitadelKeyEnrollment
         if ($choice === self::DETECT) {
             $found = $this->check->detect($keyFile);
             if ($found['environment'] === null) {
-                $outcome = in_array(ZitadelEnvironmentCheck::UNREACHABLE, $found['statuses'], true)
-                    ? self::UNREACHABLE
-                    : self::NOT_ACCEPTED;
-                return new ZitadelKeyEnrollmentResult($outcome);
+                $unreachable = array_keys(array_filter(
+                    $found['statuses'],
+                    static fn (string $status): bool => $status === ZitadelEnvironmentCheck::UNREACHABLE
+                ));
+                return $unreachable === []
+                    ? new ZitadelKeyEnrollmentResult(self::NOT_ACCEPTED)
+                    : new ZitadelKeyEnrollmentResult(self::UNREACHABLE, null, null, $this->diagnose($unreachable, $config));
             }
             ZitadelKeyStore::saveKeyFile($json, $found['environment']);
             return new ZitadelKeyEnrollmentResult(self::SAVED, $found['environment']);
@@ -80,9 +89,38 @@ final class ZitadelKeyEnrollment
             return new ZitadelKeyEnrollmentResult(self::REJECTED, $choice, $this->check->findEnvironment($keyFile, $choice));
         }
         ZitadelKeyStore::saveKeyFile($json, $choice);
-        return new ZitadelKeyEnrollmentResult(
-            $status === ZitadelEnvironmentCheck::ACCEPTED ? self::SAVED : self::SAVED_UNVERIFIED,
-            $choice
-        );
+        if ($status === ZitadelEnvironmentCheck::ACCEPTED) {
+            return new ZitadelKeyEnrollmentResult(self::SAVED, $choice);
+        }
+        return new ZitadelKeyEnrollmentResult(self::SAVED_UNVERIFIED, $choice, null, $this->diagnose([$choice], $config));
+    }
+
+    /**
+     * Why these environments' sign-in services could not be reached
+     * (NetworkCheck::diagnosis()), reusing the probes' own failures. Never
+     * throws: it only adds detail to an outcome that is already decided.
+     *
+     * @param list<string> $environments
+     */
+    private function diagnose(array $environments, GlobalConfig $config): string
+    {
+        if ($this->network === null) {
+            return '';
+        }
+        try {
+            $targets = [];
+            foreach ($environments as $env) {
+                foreach (NetworkCheck::targetsFor($config, $env, true) as $target) {
+                    if ($target['purpose'] === NetworkCheck::PURPOSE_ZITADEL) {
+                        $targets[] = $target;
+                    }
+                }
+            }
+            $scope = count($environments) === 1 ? $environments[0] : NetworkCheck::SCOPE_ALL;
+            $run = $this->network->run($targets, $scope, date('Y-m-d H:i:s'), $this->check->failures());
+            return NetworkCheck::diagnosis($run['results']);
+        } catch (\Throwable) {
+            return '';
+        }
     }
 }

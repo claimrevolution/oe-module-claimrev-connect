@@ -19,6 +19,7 @@ use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
 use OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException;
+use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
 use OpenEMR\Modules\ClaimRevConnector\Tests\Support\FakeAuthTables;
 use OpenEMR\Modules\ClaimRevConnector\Tests\Support\TestKeys;
 use OpenEMR\Modules\ClaimRevConnector\ZitadelEnvironmentCheck;
@@ -47,6 +48,43 @@ final class ZitadelKeyEnrollmentTest extends TestCase
         $stack = HandlerStack::create(new MockHandler($responses));
         $stack->push(Middleware::history($this->history));
         return new ZitadelKeyEnrollment(new ZitadelEnvironmentCheck(new Client(['handler' => $stack])));
+    }
+
+    /** @var list<array<string, mixed>> */
+    private array $networkHistory = [];
+
+    /**
+     * An enrollment that also runs the network check when a sign-in service can't be reached.
+     *
+     * @param list<Response|\Throwable> $responses key probes
+     * @param list<Response|\Throwable> $networkResponses network check GETs
+     */
+    private function enrollmentWithNetwork(array $responses, array $networkResponses = []): ZitadelKeyEnrollment
+    {
+        $this->history = [];
+        $this->networkHistory = [];
+        $stack = HandlerStack::create(new MockHandler($responses));
+        $stack->push(Middleware::history($this->history));
+        $networkStack = HandlerStack::create(new MockHandler($networkResponses));
+        $networkStack->push(Middleware::history($this->networkHistory));
+        return new ZitadelKeyEnrollment(
+            new ZitadelEnvironmentCheck(new Client(['handler' => $stack])),
+            new NetworkCheck(
+                new Client(['handler' => $networkStack]),
+                static fn (string $host): array => ['10.0.0.1'],
+                static fn (string $name): string|false => false
+            )
+        );
+    }
+
+    private static function timedOut(string $host): ConnectException
+    {
+        return new ConnectException(
+            'cURL error 28: Connection timed out after 5001 milliseconds',
+            new Request('POST', "https://{$host}/oauth/v2/token"),
+            null,
+            ['errno' => 28, 'error' => 'Connection timed out after 5001 milliseconds']
+        );
     }
 
     /** @return list<string> */
@@ -183,6 +221,71 @@ final class ZitadelKeyEnrollmentTest extends TestCase
         self::assertTrue($result->saved);
         self::assertSame(ZitadelKeyEnrollment::SAVED_UNVERIFIED, $result->outcome);
         self::assertSame(['S'], array_keys($this->tables->keys));
+    }
+
+    public function testDetectWithBothInstancesBlockedNamesEachHostAndTheFirewall(): void
+    {
+        $result = $this->enrollmentWithNetwork([self::timedOut('auth.claimrev.com'), self::timedOut('auth-staging.claimrev.com')])
+            ->enroll(TestKeys::keyFileJson(), ZitadelKeyEnrollment::DETECT, self::config());
+
+        self::assertSame(ZitadelKeyEnrollment::UNREACHABLE, $result->outcome);
+        self::assertSame([], $this->networkHistory, 'the probes already said why; nothing is asked twice');
+        self::assertStringContainsString(
+            "Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall.",
+            $result->network
+        );
+        self::assertStringContainsString(
+            "Couldn't reach auth-staging.claimrev.com: connection timed out — likely an outbound firewall.",
+            $result->network
+        );
+        self::assertStringContainsString(
+            'Allow outbound HTTPS (443) from this server to auth.claimrev.com, auth-staging.claimrev.com.',
+            $result->network
+        );
+    }
+
+    public function testDetectChecksOnlyTheInstanceThatCouldNotBeReached(): void
+    {
+        $result = $this->enrollmentWithNetwork([self::timedOut('auth.claimrev.com'), self::rejected()])
+            ->enroll(TestKeys::keyFileJson(), ZitadelKeyEnrollment::DETECT, self::config());
+
+        self::assertSame(ZitadelKeyEnrollment::UNREACHABLE, $result->outcome);
+        self::assertStringContainsString("Couldn't reach auth.claimrev.com", $result->network);
+        self::assertStringNotContainsString('auth-staging', $result->network);
+    }
+
+    public function testAServerErrorFromTheChosenInstanceIsNotBlamedOnTheNetwork(): void
+    {
+        $result = $this->enrollmentWithNetwork([new Response(503)], [new Response(200)])
+            ->enroll(TestKeys::keyFileJson(), 'S', self::config());
+
+        self::assertSame(ZitadelKeyEnrollment::SAVED_UNVERIFIED, $result->outcome);
+        self::assertCount(1, $this->networkHistory);
+        self::assertSame(
+            'https://auth-staging.claimrev.com/.well-known/openid-configuration',
+            (string) $this->networkHistory[0]['request']->getUri()
+        );
+        self::assertStringStartsWith('This server reached auth-staging.claimrev.com, so the network is not blocking ClaimRev', $result->network);
+    }
+
+    public function testAcceptedAndRejectedKeysRunNoNetworkCheck(): void
+    {
+        $saved = $this->enrollmentWithNetwork([self::accepted()])->enroll(TestKeys::keyFileJson(), 'P', self::config());
+        self::assertSame('', $saved->network);
+        $refused = $this->enrollmentWithNetwork([self::rejected(), self::rejected()])
+            ->enroll(TestKeys::keyFileJson(), ZitadelKeyEnrollment::DETECT, self::config());
+        self::assertSame(ZitadelKeyEnrollment::NOT_ACCEPTED, $refused->outcome);
+        self::assertSame('', $refused->network);
+        self::assertSame([], $this->networkHistory);
+    }
+
+    public function testANetworkCheckThatBreaksNeverHidesTheOutcome(): void
+    {
+        // An empty mock queue makes the network check's own request throw a non-Guzzle error.
+        $result = $this->enrollmentWithNetwork([new Response(503)], [])
+            ->enroll(TestKeys::keyFileJson(), 'S', self::config());
+        self::assertSame(ZitadelKeyEnrollment::SAVED_UNVERIFIED, $result->outcome);
+        self::assertSame('', $result->network);
     }
 
     public function testAnInvalidKeyFileIsRejectedBeforeAnyNetworkCall(): void

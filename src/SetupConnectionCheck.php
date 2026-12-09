@@ -17,33 +17,48 @@ namespace OpenEMR\Modules\ClaimRevConnector;
 
 /**
  * Runs only when someone clicks Test connection (never on page load), and
- * stores {ok, environment, at, message} as JSON in AutomationState so the
- * checklist can show the last result and when it was taken. The environment
- * is stored so a test of another environment is never shown as this one's.
+ * stores {ok, environment, at, message, network} as JSON in AutomationState so
+ * the checklist can show the last result and when it was taken. The
+ * environment is stored so a test of another environment is never shown as
+ * this one's. `network` is what a network check found after a failure
+ * (NetworkCheck::diagnosis()), '' when none ran.
  *
- * @phpstan-type Result array{ok: bool, environment: string, at: string, message: string}
+ * @phpstan-type Result array{ok: bool, environment: string, at: string, message: string, network: string}
  */
 final class SetupConnectionCheck
 {
     public const MESSAGE_MAX = 300;
+    public const NETWORK_MAX = 1000;
 
     /**
      * @param callable(): mixed $probe e.g. fn () => ClaimRevApi::makeFromGlobals()->getDefaultAccount()
      * @param string $now PHP-clock timestamp (date('Y-m-d H:i:s'))
+     * @param (callable(\Throwable): string)|null $diagnose after a failure, e.g. a network check of the
+     *        environment's hosts; its text is kept as `network`. A diagnosis that throws is ignored.
      * @return Result
      */
-    public static function run(callable $probe, string $environment, string $now): array
+    public static function run(callable $probe, string $environment, string $now, ?callable $diagnose = null): array
     {
         $env = ClaimRevEnvironment::normalize($environment);
         try {
             $probe();
-            return ['ok' => true, 'environment' => $env, 'at' => $now, 'message' => ''];
+            return ['ok' => true, 'environment' => $env, 'at' => $now, 'message' => '', 'network' => ''];
         } catch (ClaimRevAuthenticationException $e) {
             $message = 'Sign-in was refused: ' . $e->getMessage();
+            $failure = $e;
         } catch (\Throwable $e) {
             $message = $e->getMessage() !== '' ? $e->getMessage() : get_class($e);
+            $failure = $e;
         }
-        return ['ok' => false, 'environment' => $env, 'at' => $now, 'message' => self::oneLine($message)];
+        $network = '';
+        if ($diagnose !== null) {
+            try {
+                $network = self::oneLine($diagnose($failure), self::NETWORK_MAX);
+            } catch (\Throwable) {
+                $network = '';
+            }
+        }
+        return ['ok' => false, 'environment' => $env, 'at' => $now, 'message' => self::oneLine($message), 'network' => $network];
     }
 
     /** @param Result $result */
@@ -78,12 +93,13 @@ final class SetupConnectionCheck
             'environment' => ClaimRevEnvironment::normalize($data['environment'] ?? null),
             'at' => TypeCoerce::asString($data['at'] ?? ''),
             'message' => TypeCoerce::asString($data['message'] ?? ''),
+            'network' => TypeCoerce::asString($data['network'] ?? ''),
         ];
     }
 
-    private static function oneLine(string $message): string
+    private static function oneLine(string $message, int $max = self::MESSAGE_MAX): string
     {
         $flat = trim((string) preg_replace('/\s+/u', ' ', $message));
-        return mb_strlen($flat) > self::MESSAGE_MAX ? mb_substr($flat, 0, self::MESSAGE_MAX - 1) . '…' : $flat;
+        return mb_strlen($flat) > $max ? mb_substr($flat, 0, $max - 1) . '…' : $flat;
     }
 }

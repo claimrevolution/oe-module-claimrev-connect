@@ -43,8 +43,22 @@ final class ZitadelEnvironmentCheck
      */
     public const HTTP_OPTIONS = ['connect_timeout' => 5, 'timeout' => 8];
 
+    /** @var list<GuzzleException> transport failures of this instance's probes, for NetworkCheck */
+    private array $failures = [];
+
     public function __construct(private readonly ClientInterface $client)
     {
+    }
+
+    /**
+     * The transport failures probe() has seen (oldest first), so a network
+     * check can say why an instance was UNREACHABLE without asking again.
+     *
+     * @return list<GuzzleException>
+     */
+    public function failures(): array
+    {
+        return $this->failures;
     }
 
     public static function make(): self
@@ -65,7 +79,8 @@ final class ZitadelEnvironmentCheck
                 'form_params' => ZitadelAuth::tokenRequestForm($keyFile, $authority, $projectId, time()),
                 'http_errors' => false,
             ]);
-        } catch (GuzzleException) {
+        } catch (GuzzleException $e) {
+            $this->failures[] = $e;
             return self::UNREACHABLE;
         }
         $status = $response->getStatusCode();

@@ -22,11 +22,14 @@ final class ZitadelKeyEnrollmentResult
      * @param string      $outcome     one of the ZitadelKeyEnrollment outcome constants
      * @param string|null $environment where the key was saved, or the environment that refused it
      * @param string|null $worksIn     for REJECTED: the built-in environment that does accept the key
+     * @param string      $network     for UNREACHABLE and SAVED_UNVERIFIED: what the network check found
+     *                                 (NetworkCheck::diagnosis()), '' when it was not run
      */
     public function __construct(
         public readonly string $outcome,
         public readonly ?string $environment = null,
         public readonly ?string $worksIn = null,
+        public readonly string $network = '',
     ) {
         $this->saved = in_array($outcome, [ZitadelKeyEnrollment::SAVED, ZitadelKeyEnrollment::SAVED_UNVERIFIED], true);
     }
