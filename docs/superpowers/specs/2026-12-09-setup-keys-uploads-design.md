@@ -239,6 +239,41 @@ Under the table, a key upload form: textarea or file, an environment select (Det
 Production / Staging / Custom (D)), and Save. On save, the connection is verified as today
 (`getDefaultAccount`) for that environment.
 
+### As built (2.3.0)
+
+Where the build adds to or differs from the design above:
+
+- **Classes.** `ClaimRevEnvironment` holds the codes (`P`, `S`, `D`), the active environment (the
+  global through `OEGlobalsBag`; anything unset or unknown counts as `P`) and `switchTo()`.
+  `ZitadelKeyEnrollment` (with `ZitadelKeyEnrollmentResult`) does the save-with-detection.
+  `GlobalConfig::zitadelInstanceFor($env)` gives any environment's ZITADEL authority and project
+  (D from its overrides) without changing the active one.
+- **Switching** upserts core's `globals` row (`INSERT … (gl_name, 0, ?) ON DUPLICATE KEY UPDATE`),
+  because the row exists only once someone has saved the Globals page, then sets `$GLOBALS` and
+  `OEGlobalsBag::set()` (the 7.x shim has `set()` too) and clears `ZitadelKeyStore`'s per-request memo.
+  Tokens are cached per environment, so switching never reuses the other environment's token.
+- **Explicit environment.** A chosen environment is probed before saving. If its instance refuses the
+  key, the key is **not** saved (the built-ins are then probed so the message can say where it works).
+  If its instance can't be reached (network error or 5xx), the key is saved and the message says it
+  wasn't checked first. Detect automatically with no instance accepting the key and at least one
+  unreachable is reported as "could not be reached", not "works nowhere". D must be chosen; choosing it
+  without the D ZITADEL overrides is refused with a message.
+- **Detection** (`ZitadelEnvironmentCheck::detect()`) probes P then S and stops at the first that issues
+  a token; `probe()` reports accepted / rejected / unreachable. `findEnvironment()` no longer skips the
+  current environment. `mismatchHint()` stays for the Connectivity tab: when the active environment's
+  key fails to sign in and works on the other built-in instance (most likely a migrated key that was on
+  the wrong environment), it says to remove it and load it again with Detect automatically.
+- **Migration** runs inside `ZitadelKeyStore` on the first lookup of a request, once the new table
+  exists: if `mod_claimrev_auth` row 1 has a key and `mod_claimrev_auth_keys` is empty, `INSERT IGNORE
+  … SELECT` copies key and token to the active environment's row, the copy is read back, and only then
+  are the old row's key and token cleared. If the copy fails, that request keeps signing in from the old
+  row and the next request tries again. If the new table already has rows, an old key is left alone.
+- **Before Run Upgrade** (no `mod_claimrev_auth_keys`), the old row serves as the active environment's
+  key for reads, token caching and Remove, and other environments have no key. Saving a key runs
+  `runMigrations()` first when the new table is missing, then saves into it.
+- **Remove** deletes the environment's row. **Use this environment** is hidden on the active row, and
+  Remove only shows where there is a key. The Connectivity tab adds an Environment line.
+
 ---
 
 ## Part 3: Setup checklist
