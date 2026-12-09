@@ -234,9 +234,15 @@ CREATE TABLE `mod_claimrev_era_exceptions` (
 #IfNotTable mod_claimrev_automation_state
 CREATE TABLE `mod_claimrev_automation_state` (
     `name` VARCHAR(64) PRIMARY KEY NOT NULL,
-    `value` VARCHAR(255) NOT NULL DEFAULT '',
+    `value` TEXT NOT NULL,
     `updated_at` DATETIME DEFAULT NULL
 ) ENGINE=InnoDB;
+#EndIf
+
+-- 2.3.0: JSON values (the Setup checklist's last connection test and network
+-- check) outgrow VARCHAR(255). Every write supplies a value, so no default.
+#IfNotColumnType mod_claimrev_automation_state value TEXT
+ALTER TABLE `mod_claimrev_automation_state` MODIFY `value` TEXT NOT NULL;
 #EndIf
 
 -- Payer NPI overrides for eligibility requests (one rule per insurance company)

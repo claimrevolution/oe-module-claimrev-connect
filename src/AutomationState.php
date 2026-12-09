@@ -46,6 +46,8 @@ final class AutomationState
     public const UPLOADS_REPOINT_BLOCKED = 'uploads_repoint_blocked';
     /** JSON {ok, environment, at, message} of the Setup checklist's last Test connection (SetupConnectionCheck). */
     public const SETUP_LAST_CONNECTION_TEST = 'setup_last_connection_test';
+    /** JSON {scope, at, results, proxy} of the last network check (NetworkCheck). */
+    public const SETUP_LAST_NETWORK_CHECK = 'setup_last_network_check';
     /**
      * Set once the 2.2 singleton ZITADEL key has been dealt with
      * (ZitadelKeyStore): the environment it was copied into, or '' when the
