@@ -113,12 +113,75 @@ Where the build adds to or differs from the design above:
   seeded as `upload-error` with attempts = 5 and a message saying why. A person retries them.
 - **Sign-in failures don't use up attempts.** `attempts` counts upload attempts only. `login-error` rows go
   back to `waiting` every run until sign-in works.
-- **File not written yet.** Core marks claims billed before it writes the batch, so a missing file, or one
-  with no `IEA` segment yet, stays `waiting` (with a note) for 60 minutes before it becomes
-  `claim-file-error`.
+- **File not written yet.** Core marks claims billed before it writes the batch, so a missing or
+  incomplete file stays `waiting` (with a note) for 60 minutes before it becomes `claim-file-error`.
+  Complete means the file ends with an `IEA*<n>*<9 digits>` segment (optionally followed by `~` and
+  whitespace) **and** has as many `ISA*` as `IEA*` segment starts. An incomplete copy in the partner's
+  local directory does not stop the edi directory being tried.
 - The mirror to `x12_remote_tracker` is limited to rows for the ClaimRev partner.
-- The discovery query scans core's `claims` table, which has no index on `process_time` or
-  `x12_partner_id`. It runs once a minute. Watch it on large sites.
+- Discovery reads only `claims.status = 2` (billed). A status 7 (denied) row stores the denial reason in
+  `process_file`, not a batch filename.
+
+#### Review fixes: duplicate-safety
+
+**The ClaimRev fact the design rests on.** ClaimRev hashes every uploaded file and marks an upload whose
+content hash matches a previous file as `Duplicate` without processing it
+(`ClaimRev.Business/Inbound/FileHandlingLogic.cs`, around line 242). So re-sending an **identical** file
+is harmless, and every automatic retry below relies on that. A file whose **content changed** (core
+appended a second batch under the same name) is not deduplicated, so it is never re-sent automatically.
+
+- **One send run at a time.** `ClaimUpload::run()` takes the MySQL named lock `openemr.claimrev_send`
+  (`NamedLock`, `GET_LOCK(…, 0)`), returns at once if another run holds it, and releases it in `finally`.
+- **Atomic row claim.** Each row is claimed with `UPDATE … SET status = 'in-progress', claim_token = ?,
+  attempts = attempts + 1, updated_at = NOW() WHERE id = ? AND status = 'waiting'`, then read back; the
+  file is uploaded only when the row is `in-progress` with this run's random token. Affected-row counts
+  are not used: `QueryUtils::affectedRows()` exists only from OpenEMR 8.4. At most 25 files per run.
+- **New columns** `claim_token`, `uploaded_bytes`, `uploaded_sha256`: in table.sql's `CREATE` for new
+  installs. `runMigrations()` has no add-column directive (`#IfNotRow`, `#IfNotTable`,
+  `#IfNotColumnType` only), so `ClaimUploadMigration::ensureColumns()` adds missing ones after an
+  `information_schema.columns` check, on Run Upgrade and at the start of every send run.
+- **Interrupted runs.** Under the lock, rows `in-progress` with `updated_at` older than 15 minutes go back
+  to `waiting` ("Previous upload attempt was interrupted"), or to `upload-error` when they have no
+  attempts left, so a run that crashes on one file can't loop forever.
+- **Retry with backoff.** `upload-error` rows go back to `waiting` only once
+  `TIMESTAMPDIFF(MINUTE, updated_at, NOW()) >= 5 * 2^(attempts - 1)` (5, 10, 20, 40 minutes), up to 5
+  attempts. `login-error` rows still go back every run and don't count attempts. A failure where ClaimRev
+  may have received the file (an unreadable reply after HTTP 200, a 5xx, a transport error, anything
+  unexpected) is recorded as "Upload may have reached ClaimRev; resending is safe (ClaimRev ignores
+  identical files)", with the detail, and takes the same retry path. Only a definite answer (an
+  `isError` reply, or a 4xx) reads "Could not upload file: …".
+- **Retry button guard.** `x12_retry.php` reads the row first and refuses `success` ("already sent"),
+  `in-progress` and `waiting`; `resetForRetry` is itself guarded to `upload-error`, `login-error`,
+  `claim-file-error` and `changed-after-upload`.
+- **Appended batches.** Each success stores `uploaded_bytes` and `uploaded_sha256` of exactly what was
+  sent. Every run checks `success` rows uploaded in the last 24 hours (rows seeded from core's tracker
+  have no hash and are skipped): if the file on disk no longer matches (size first, then hash), the row
+  becomes `changed-after-upload` with a message that Retry sends the whole file, ClaimRev processes it
+  as new, and claims already sent may be submitted twice. It is never sent automatically; the X12
+  Tracker page shows Retry for it with that warning in the confirm prompt. A missing file is not a
+  change.
+- **Discovery window and cost.** `AutomationState` `uploads_last_discovery` (database clock) is a
+  high-water mark: the window is `process_time >= LEAST(NOW() - INTERVAL 30 DAY, last_discovery -
+  INTERVAL 1 DAY)`, so after a long outage it widens to cover the gap; the first run after the seed
+  uses 30 days. The mark never advances when the ClaimRev partner isn't found. The scan of core's
+  unindexed `claims` table now runs at most every 5 minutes, unless `uploads_discover_now` is set:
+  `AutoBillService` calls `ClaimUpload::requestDiscovery()` after it generates a file, so auto-billed
+  claims still go out on the next run. Waiting rows are uploaded every minute regardless.
+- **Seed bound.** Tracker `waiting` / `in-progress` rows become `waiting` only when under 7 days old,
+  the same bound as error rows. Older ones are parked as `upload-error` with attempts = 5 ("Queued
+  before the 2.3.0 upgrade and older than 7 days — retry if it was never sent"), so a large backlog is
+  never bulk-sent.
+- **Repoint only when safe.** The upgrade points `X12_SFTP` back at core's file only when the ClaimRev
+  partner's `x12_sftp_host` and `x12_sftp_login` are both empty; otherwise core's real service would
+  also SFTP every file to ClaimRev. First it sets the partner's `waiting` tracker rows to `in-progress`
+  so core's service never picks them up (the seed still treats them as unsent). When blocked (SFTP
+  credentials, or the partner isn't found) the no-op mock stays in place, a warning is logged, and
+  `AutomationState` `uploads_repoint_blocked` holds the reason (`''` once repointed) for the Part 3
+  checklist. It is retried on the next Run Upgrade. Removing the module repoints unconditionally
+  (`restoreCoreSftpService`).
+- **Core tracker rows on discovery.** After discovery inserts rows, core's `waiting` tracker rows for the
+  partner whose file is now `waiting` in `mod_claimrev_uploads` are set to `in-progress` (guarded: a
+  failure is logged, never fails discovery).
 
 ---
 
@@ -190,7 +253,7 @@ check", never a broken page.
 | Sign-in | Active environment signs in (cached result: on-demand "Test connection" button, not on every page load) | Fail: link to the keys card |
 | Environment has a key | Key for active env, or Client ID/Secret set | Fail: load a key |
 | ClaimRev X12 partner | Exists (`ClaimRevModuleSetup::doesPartnerExists`) | Fail: the existing Create partner form |
-| Partner has no SFTP credentials | `x12_sftp_host` and `x12_sftp_login` empty on the ClaimRev partner | Warn: "Core would also SFTP files to this partner and ClaimRev would receive them twice — clear the SFTP fields" |
+| Partner has no SFTP credentials | `x12_sftp_host` and `x12_sftp_login` empty on the ClaimRev partner | Warn: "Core would also SFTP files to this partner and ClaimRev would receive them twice — clear the SFTP fields". Also warn when `AutomationState` `uploads_repoint_blocked` is non-empty (show the reason; fix: clear the fields, then Run Upgrade) |
 | Payers routed to ClaimRev | N active insurance companies use the ClaimRev partner as default | Warn when 0, or show "N of M" (info). Fix: link to core's insurance company admin |
 | Auto Send Claim Files | On | Warn: link to Globals |
 | Background services | `ClaimRev_Send`, `ClaimRev_Receive`, `ClaimRev_Elig_Send_Receive` active (plus Auto_Bill / Auto_Post when enabled) | Warn: existing reset button |
