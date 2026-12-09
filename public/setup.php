@@ -18,6 +18,7 @@ declare(strict_types=1);
     use OpenEMR\Common\Acl\AclMain;
     use OpenEMR\Common\Csrf\CsrfUtils;
     use OpenEMR\Core\Header;
+    use OpenEMR\Core\OEGlobalsBag;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevEnvironment;
@@ -29,7 +30,11 @@ declare(strict_types=1);
     use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
     use OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException;
     use OpenEMR\Modules\ClaimRevConnector\ModuleSession;
+    use OpenEMR\Modules\ClaimRevConnector\ModuleWeb;
     use OpenEMR\Modules\ClaimRevConnector\NpiValidator;
+    use OpenEMR\Modules\ClaimRevConnector\SetupChecklist;
+    use OpenEMR\Modules\ClaimRevConnector\SetupChecklistFacts;
+    use OpenEMR\Modules\ClaimRevConnector\SetupConnectionCheck;
     use OpenEMR\Modules\ClaimRevConnector\TypeCoerce;
     use OpenEMR\Modules\ClaimRevConnector\ZitadelKeyEnrollment;
     use OpenEMR\Modules\ClaimRevConnector\ZitadelKeyStore;
@@ -54,6 +59,45 @@ if (ModuleInput::isPostRequest()) {
     if (ModuleInput::postExists('runMigrations')) {
         ClaimRevModuleSetup::runMigrations();
         $actionMessage = xlt("Upgrade complete. New tables and services have been applied.");
+    }
+    if (ModuleInput::postExists('activateServices')) {
+        try {
+            // Creates any missing rows (keeping admins' off toggles), then turns the required ones on.
+            ClaimRevModuleSetup::createBackGroundServices();
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: creating background services failed: ' . $e->getMessage());
+        }
+        try {
+            $oeGlobals = OEGlobalsBag::getInstance();
+            ClaimRevModuleSetup::activateServices(SetupChecklist::requiredServices(
+                TypeCoerce::asBool($oeGlobals->get(GlobalConfig::CONFIG_ENABLE_AUTO_BILL)),
+                TypeCoerce::asBool($oeGlobals->get(GlobalConfig::CONFIG_ENABLE_AUTO_POST))
+            ));
+            $actionMessage = xlt("The required background services are turned on.");
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: turning on background services failed: ' . $e->getMessage());
+            $errorMessage = xlt("The background services were not changed. Details are in the server error log.");
+        }
+    }
+    if (ModuleInput::postExists('testConnection')) {
+        // On demand only: the checklist never calls ClaimRev on page load.
+        $tested = SetupConnectionCheck::run(
+            static fn (): array => ClaimRevApi::makeFromGlobals()->getDefaultAccount(),
+            ClaimRevEnvironment::active(),
+            date('Y-m-d H:i:s')
+        );
+        $testedName = text(xl(ClaimRevEnvironment::name($tested['environment'])));
+        if ($tested['ok']) {
+            $actionMessage = xlt("Signed in to") . ' ' . $testedName . '. ' . xlt("The connection to ClaimRev works.");
+        } else {
+            $errorMessage = xlt("Signing in to") . ' ' . $testedName . ' ' . xlt("failed.") . '<br><small>' . text($tested['message']) . '</small>';
+        }
+        try {
+            SetupConnectionCheck::save($tested);
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: saving the connection test result failed: ' . $e->getMessage());
+            $errorMessage .= ($errorMessage !== '' ? '<br>' : '') . xlt("The result could not be saved for the Setup checklist. Click Run Upgrade, then test again.");
+        }
     }
     if (ModuleInput::postExists('saveZitadelKey')) {
         /** @var array<string, mixed> $globalsForKey */
@@ -211,6 +255,27 @@ $hasNpiBillAccess = AclMain::aclCheckCore('acct', 'bill');
 
 $services = ClaimRevModuleSetup::getBackgroundServices();
 
+// The checklist reads facts only (no API call); each fact is guarded in
+// SetupChecklistFacts, and this outer guard keeps any surprise off the page.
+$checklistItems = null;
+try {
+    /** @var array<string, mixed> $globalsForChecklist */
+    $globalsForChecklist = $GLOBALS;
+    $checklistItems = SetupChecklist::evaluate(
+        SetupChecklistFacts::gather(new GlobalConfig($globalsForChecklist)),
+        SetupChecklist::links(ModuleWeb::webroot())
+    );
+} catch (\Throwable $e) {
+    error_log('ClaimRev Connect: building the Setup checklist failed: ' . $e->getMessage());
+}
+$checklistBadges = [
+    SetupChecklist::PASS => ['badge-success', xl("Pass")],
+    SetupChecklist::WARN => ['badge-warning', xl("Warning")],
+    SetupChecklist::FAIL => ['badge-danger', xl("Fail")],
+    SetupChecklist::INFO => ['badge-info', xl("Info")],
+    SetupChecklist::UNKNOWN => ['badge-secondary', xl("Couldn't check")],
+];
+
 ?>
 <html>
     <head>
@@ -241,13 +306,61 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
 
             <h3 class="mt-3"><?php echo xlt("Setup"); ?></h3>
 
+            <div class="card mt-3 mb-3" id="claimrev-checklist">
+                <div class="card-header d-flex justify-content-between align-items-center">
+                    <h6 class="mb-0">
+                        <?php echo xlt("Setup checklist"); ?>
+                        <?php if ($checklistItems !== null) {
+                            $checklistSummary = SetupChecklist::summary($checklistItems); ?>
+                            <small class="text-muted ml-2"><?php echo text($checklistSummary['passing'] . ' ' . xl("of") . ' ' . $checklistSummary['total'] . ' ' . xl("checks passing")); ?></small>
+                        <?php } ?>
+                    </h6>
+                    <form method="post" action="setup.php" class="mb-0">
+                        <button type="submit" name="<?php echo attr(SetupChecklist::ACTION_TEST_CONNECTION); ?>" class="btn btn-outline-primary btn-sm"><?php echo xlt("Test connection"); ?></button>
+                        <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                    </form>
+                </div>
+                <?php if ($checklistItems === null) { ?>
+                    <div class="card-body">
+                        <p class="text-warning mb-0"><?php echo xlt("The setup checklist could not be built. Details are in the server error log."); ?></p>
+                    </div>
+                <?php } else { ?>
+                    <ul class="list-group list-group-flush">
+                        <?php foreach ($checklistItems as $checklistItem) {
+                            [$badgeClass, $badgeLabel] = $checklistBadges[$checklistItem['status']] ?? $checklistBadges[SetupChecklist::UNKNOWN];
+                            $checklistFix = $checklistItem['fix'];
+                            ?>
+                            <li class="list-group-item d-flex justify-content-between align-items-start">
+                                <div class="mr-3">
+                                    <span class="badge <?php echo attr($badgeClass); ?> mr-2"><?php echo text($badgeLabel); ?></span>
+                                    <strong><?php echo text(xl($checklistItem['title'])); ?></strong>
+                                    <div class="small text-muted"><?php echo text($checklistItem['detail']); ?></div>
+                                </div>
+                                <?php if ($checklistFix !== null) { ?>
+                                    <div class="text-nowrap">
+                                        <?php if (isset($checklistFix['action'])) { ?>
+                                            <form method="post" action="setup.php" class="d-inline">
+                                                <button type="submit" name="<?php echo attr($checklistFix['action']); ?>" class="btn btn-outline-secondary btn-sm"><?php echo text(xl($checklistFix['label'])); ?></button>
+                                                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                                            </form>
+                                        <?php } elseif (isset($checklistFix['href'])) { ?>
+                                            <a href="<?php echo attr($checklistFix['href']); ?>" class="btn btn-outline-secondary btn-sm"><?php echo text(xl($checklistFix['label'])); ?></a>
+                                        <?php } ?>
+                                    </div>
+                                <?php } ?>
+                            </li>
+                        <?php } ?>
+                    </ul>
+                <?php } ?>
+            </div>
+
             <div class="row mt-3">
                 <div class="col-lg-6">
                     <?php
                     $zitadelKeys = ZitadelKeyStore::listKeys();
                     $activeEnvironment = ClaimRevEnvironment::active();
                     ?>
-                    <div class="card mb-3">
+                    <div class="card mb-3" id="claimrev-keys">
                         <div class="card-header">
                             <h6 class="mb-0"><?php echo xlt("ClaimRev Sign-In Keys (ZITADEL)"); ?></h6>
                         </div>
@@ -331,7 +444,7 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
                         </div>
                     </div>
 
-                    <div class="card mb-3">
+                    <div class="card mb-3" id="claimrev-partner">
                         <div class="card-header">
                             <h6 class="mb-0"><?php echo xlt("x12 Partner Record"); ?></h6>
                         </div>

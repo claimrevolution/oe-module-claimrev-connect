@@ -117,6 +117,29 @@ class ClaimRevModuleSetup
     }
 
     /**
+     * Turn on the named ClaimRev background services (the Setup checklist's
+     * "Turn them on"). createBackGroundServices() keeps an admin's off toggle
+     * on purpose, so it can't do this. Names not starting with ClaimRev_ are
+     * ignored: this never touches core's services.
+     *
+     * @param list<string> $names
+     */
+    public static function activateServices(array $names): void
+    {
+        $names = array_values(array_unique(array_filter(
+            $names,
+            static fn (string $name): bool => str_starts_with($name, 'ClaimRev_')
+        )));
+        if ($names === []) {
+            return;
+        }
+        QueryUtils::sqlStatementThrowException(
+            'UPDATE background_services SET active = 1 WHERE name IN (' . implode(', ', array_fill(0, count($names), '?')) . ')',
+            $names
+        );
+    }
+
+    /**
      * Run our module's table.sql directly without the core SQLUpgradeService,
      * which fires events that trigger unrelated core upgrade scripts.
      *
