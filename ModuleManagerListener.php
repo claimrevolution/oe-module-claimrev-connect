@@ -23,7 +23,7 @@ declare(strict_types=1);
 use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Database\QueryUtils;
 use OpenEMR\Core\AbstractModuleActionListener;
-use OpenEMR\Modules\ClaimRevConnector\ClaimRevModuleSetup;
+use OpenEMR\Modules\ClaimRevConnector\ClaimUploadMigration;
 
 /* Allows maintenance of background tasks depending on Module Manager action. */
 
@@ -104,10 +104,8 @@ class ModuleManagerListener extends AbstractModuleActionListener
         );
         ServiceContainer::getLogger()->info('ClaimRev background tasks enabled');
 
-        // One-time persistence: opt the install into core SFTP claim flow if
-        // it has never been configured. Respects an explicit '0' set by an
-        // admin who has deliberately disabled core SFTP.
-        ClaimRevModuleSetup::ensureCoreSftpEnabled();
+        // Claim uploads no longer depend on core's SFTP setting or its
+        // X12_SFTP service (2.3.0), so enabling the module leaves both alone.
 
         // Return the current action status from Module Manager in case of error from its action.
         return $currentActionStatus;
@@ -141,6 +139,14 @@ class ModuleManagerListener extends AbstractModuleActionListener
             ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Watchdog', 'ClaimRev_Notifications', 'ClaimRev_Elig_Sweep', 'ClaimRev_Auto_Bill', 'ClaimRev_Auto_Post']
         );
         ServiceContainer::getLogger()->info('ClaimRev background tasks removed');
+        // Before 2.3.0 the module pointed core's X12_SFTP at a file inside
+        // the module. Point it back so removing the module never leaves core
+        // requiring a missing file.
+        try {
+            ClaimUploadMigration::repointCoreSftpService();
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->error('ClaimRev could not restore core X12_SFTP service', ['exception' => $e]);
+        }
         return $currentActionStatus;
     }
 }

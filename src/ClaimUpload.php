@@ -17,62 +17,49 @@ declare(strict_types=1);
 namespace OpenEMR\Modules\ClaimRevConnector;
 
 use OpenEMR\BC\ServiceContainer;
-use OpenEMR\Billing\BillingProcessor\X12RemoteTracker;
 use OpenEMR\Core\OEGlobalsBag;
 
 /**
- * Uploads waiting X12 claim files to ClaimRev.
+ * Uploads ClaimRev batch files to ClaimRev.
  *
- * Does not extend BaseService: nothing here used it — every entry point is
- * static and the class was never instantiated — and its constructor queries
- * the database and calls OEGlobalsBag::getKernel(), which does not exist on
- * OpenEMR 8.0.x.
+ * The list of files comes from core's claims table (claims billed to the
+ * ClaimRev X12 partner), and upload state lives in mod_claimrev_uploads.
+ * Core's x12_remote_tracker is not needed, so core's "Automatically SFTP
+ * Claims To X12 Partner" setting can be on or off. When core did queue a
+ * file, its tracker row is kept in step with ours.
+ *
+ * Does not extend BaseService: its constructor queries the database and
+ * calls OEGlobalsBag::getKernel(), which does not exist on OpenEMR 8.0.x.
  */
 class ClaimUpload
 {
     public const STATUS_WAITING = 'waiting';
-    public const STATUS_PARAMETER_ERROR = 'parameter-error';
     public const STATUS_CLAIM_FILE_ERROR = 'claim-file-error';
     public const STATUS_LOGIN_ERROR = 'login-error';
-    public const STATUS_CHDIR_ERROR = 'chdir-error';
     public const STATUS_IN_PROGRESS = 'in-progress';
     public const STATUS_UPLOAD_ERROR = 'upload-error';
     public const STATUS_SUCCESS = 'success';
 
-    public const TABLE_NAME = 'x12_remote_tracker';
+    public const TABLE_NAME = ClaimUploadRepository::TABLE;
 
-
-    /** @var array<string, string> */
-    protected static array $x12_partner_field_keys = [
-        'x12_sftp_host' => 'X12 SFTP Host',
-        'x12_sftp_port' => 'X12 SFTP Port',
-        'x12_sftp_login' => 'X12 SFTP Login',
-        'x12_sftp_pass' => 'X12 SFTP Password',
-        'x12_sftp_remote_dir' => 'X12 SFTP Remote Dir',
-        'x12_sftp_local_dir' => 'X12 SFTP Local Dir',
-    ];
-
-    public const SELECT = "SELECT R.id, R.x12_filename, R.status, R.messages, R.claims, R.created_at, R.updated_at,
-        P.name, P.id AS x12_partner_id, P.x12_sftp_host, P.x12_sftp_port, P.x12_sftp_login, P.x12_sftp_pass,
-        P.x12_sftp_remote_dir, P.x12_sftp_local_dir FROM x12_remote_tracker R";
-
-    /** @var list<string> */
-    protected array $validationMessages = [];
-
-    public function __construct(private readonly ClaimRevApi $api)
-    {
-    }
+    /** Upload attempts before an upload-error stays put until a person retries it. */
+    public const MAX_ATTEMPTS = 5;
 
     /**
-     * Static entry point. Resolves the API client from globals and delegates.
-     *
-     * Ordering matters and is preserved exactly: the tracker is built and the
-     * waiting rows fetched BEFORE the client is resolved, because the
-     * authentication-failure path marks those already-fetched rows with the
-     * login-error status. Construction stays inside the try for the same
-     * reason. Only ClaimRevAuthenticationException is caught, matching the
-     * original — a ModuleNotConfiguredException still propagates.
+     * Core marks claims billed before it writes the batch file, so a file
+     * can be discovered before it is on disk. A missing or incomplete file
+     * stays waiting this long before it becomes a claim-file-error.
      */
+    public const FILE_GRACE_MINUTES = 60;
+
+    public function __construct(
+        private readonly ClaimRevApi $api,
+        private readonly int $claimRevPartnerId = 0,
+        private readonly string $partnerLocalDir = '',
+    ) {
+    }
+
+    /** Background service entry point (ClaimRev_Send). */
     public static function sendWaitingFiles(): void
     {
         // Best-effort version check on the 24h throttle. ClaimRev may flag
@@ -86,67 +73,135 @@ class ClaimUpload
             return;
         }
 
-        $remoteTracker = new X12RemoteTracker();
-        $x12_remotes = $remoteTracker->fetchByStatus(self::STATUS_WAITING);
+        self::run(ClaimRevApi::makeFromGlobals(...));
+    }
+
+    /**
+     * One send run: requeue retryable rows, discover new files, upload
+     * everything waiting.
+     *
+     * The client is made only when something is waiting, and after the
+     * waiting rows are read, because a sign-in failure marks those rows
+     * login-error. Only ClaimRevAuthenticationException is caught there; a
+     * ModuleNotConfiguredException still propagates.
+     *
+     * @param callable(): ClaimRevApi $makeApi
+     */
+    public static function run(callable $makeApi): void
+    {
+        try {
+            $seeded = ClaimUploadMigration::prepare();
+            ClaimUploadRepository::requeueRetryable();
+            $partnerId = AutoBillFacts::claimRevPartnerId();
+            // Until the upgrade has seeded the table from core's tracker,
+            // discovery could re-send files that already went out.
+            if ($seeded) {
+                ClaimUploadRepository::discover($partnerId);
+            }
+            $rows = ClaimUploadRepository::fetchWaiting();
+            $localDir = $rows === [] ? '' : ClaimUploadRepository::partnerLocalDir($partnerId);
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->error(
+                'ClaimRev claim upload could not read its queue. If the module was just upgraded, click Run Upgrade on the ClaimRev Setup page.',
+                ['exception' => $e]
+            );
+            return;
+        }
+        if ($rows === []) {
+            return;
+        }
 
         try {
-            $service = new self(ClaimRevApi::makeFromGlobals());
+            $api = $makeApi();
         } catch (ClaimRevAuthenticationException) {
-            // Mark all waiting files as login error
-            foreach ($x12_remotes as $x12_remote) {
-                $x12_remote['status'] = self::STATUS_LOGIN_ERROR;
-                $x12_remote['messages'] = 'Invalid Username or Password.';
-                $remoteTracker->update($x12_remote);
+            // Not an upload attempt: nothing reached ClaimRev, so these go
+            // back to waiting next run without using up their attempts.
+            foreach ($rows as $row) {
+                $id = TypeCoerce::asInt($row['id'] ?? 0);
+                $file = TypeCoerce::asString($row['x12_filename'] ?? '');
+                $message = 'Invalid Username or Password.';
+                ClaimUploadRepository::markError($id, self::STATUS_LOGIN_ERROR, $message);
+                ClaimUploadRepository::mirrorToCoreTracker($file, $partnerId, self::STATUS_LOGIN_ERROR, $message);
             }
             return;
         }
 
-        $service->uploadWaitingFiles($remoteTracker, $x12_remotes);
+        (new self($api, $partnerId, $localDir))->uploadWaitingFiles($rows);
     }
 
     /**
      * Upload each waiting claim file and record its outcome.
      *
-     * @param list<array<string, mixed>> $x12_remotes Rows already fetched by the caller
+     * @param list<array<string, mixed>> $rows ClaimUploadRepository::fetchWaiting()
      */
-    public function uploadWaitingFiles(X12RemoteTracker $remoteTracker, array $x12_remotes): void
+    public function uploadWaitingFiles(array $rows): void
     {
-        foreach ($x12_remotes as $x12_remote) {
-            /** @var string */
-            $x12_remoteFilename = $x12_remote['x12_filename'];
-            // Make sure local claim file exists and we have permission to read it
-            /** @var string */
-            $localDir = $x12_remote['x12_sftp_local_dir'];
-            $claim_file = $localDir . $x12_remoteFilename;
-            if (!file_exists($claim_file)) {
-                $claim_file = OEGlobalsBag::getInstance()->get('OE_SITE_DIR') . '/documents/edi/' . $x12_remoteFilename;
-            }
+        foreach ($rows as $row) {
+            $id = TypeCoerce::asInt($row['id'] ?? 0);
+            $filename = TypeCoerce::asString($row['x12_filename'] ?? '');
+            $ageMinutes = TypeCoerce::asInt($row['age_minutes'] ?? 0);
 
-            $claim_file_contents = file_get_contents($claim_file);
-            if ($claim_file_contents === false) {
-                $x12_remote['status'] = self::STATUS_CLAIM_FILE_ERROR;
-                $x12_remote['messages'] = "Could not open local claim file: `$claim_file`";
-                $remoteTracker->update($x12_remote);
+            $contents = $this->readClaimFile($filename);
+            if ($contents === null) {
+                if ($ageMinutes < self::FILE_GRACE_MINUTES) {
+                    ClaimUploadRepository::noteWaiting($id, "Waiting for the claim file `$filename` to be written.");
+                    continue;
+                }
+                $this->record($id, $filename, self::STATUS_CLAIM_FILE_ERROR, "Could not open a complete local claim file: `$filename`");
                 continue;
             }
 
-            // Change status from waiting to in-progress
-            $x12_remote['status'] = self::STATUS_IN_PROGRESS;
-            $remoteTracker->update($x12_remote);
+            ClaimUploadRepository::markInProgress($id);
+            ClaimUploadRepository::mirrorToCoreTracker($filename, $this->claimRevPartnerId, self::STATUS_IN_PROGRESS, null);
 
-            // Upload the file
             try {
-                $this->api->uploadClaimFile($claim_file_contents, $x12_remoteFilename);
-            } catch (ClaimRevApiException) {
-                $x12_remote['status'] = self::STATUS_UPLOAD_ERROR;
-                $x12_remote['messages'] = 'Could not upload file.';
-                $remoteTracker->update($x12_remote);
+                $this->api->uploadClaimFile($contents, $filename);
+            } catch (\Throwable $e) {
+                $this->record($id, $filename, self::STATUS_UPLOAD_ERROR, 'Could not upload file: ' . $e->getMessage());
                 continue;
             }
 
-            // Change status to success
-            $x12_remote['status'] = self::STATUS_SUCCESS;
-            $remoteTracker->update($x12_remote);
+            ClaimUploadRepository::markSuccess($id);
+            ClaimUploadRepository::mirrorToCoreTracker($filename, $this->claimRevPartnerId, self::STATUS_SUCCESS, null);
         }
+    }
+
+    private function record(int $id, string $filename, string $status, string $message): void
+    {
+        ClaimUploadRepository::markError($id, $status, $message);
+        ClaimUploadRepository::mirrorToCoreTracker($filename, $this->claimRevPartnerId, $status, $message);
+    }
+
+    /**
+     * The file's contents from the partner's local directory, else
+     * OE_SITE_DIR/documents/edi (the same lookup core uses). Null when it is
+     * missing, unreadable, or has no IEA trailer yet (still being written).
+     */
+    private function readClaimFile(string $filename): ?string
+    {
+        $name = basename($filename);
+        if ($name === '') {
+            return null;
+        }
+        $dirs = [];
+        if ($this->partnerLocalDir !== '') {
+            $dirs[] = rtrim($this->partnerLocalDir, '/\\');
+        }
+        $siteDir = OEGlobalsBag::getInstance()->getString('OE_SITE_DIR');
+        if ($siteDir !== '') {
+            $dirs[] = $siteDir . '/documents/edi';
+        }
+        foreach ($dirs as $dir) {
+            $path = $dir . '/' . $name;
+            if (!is_file($path) || !is_readable($path)) {
+                continue;
+            }
+            $contents = file_get_contents($path);
+            if ($contents === false || !str_contains($contents, 'IEA')) {
+                return null;
+            }
+            return $contents;
+        }
+        return null;
     }
 }

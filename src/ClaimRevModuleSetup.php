@@ -16,6 +16,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector;
 
+use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Database\QueryUtils;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Services\Background\BackgroundServiceDefinition;
@@ -81,71 +82,6 @@ class ClaimRevModuleSetup
         )";
 
         QueryUtils::sqlStatementThrowException($sql, [$nextId, $x12Name, $idNumber, $senderId, $senderId]);
-    }
-
-    public static function couldSftpServiceCauseIssues(): bool
-    {
-        $sftp = self::getServiceRecord("X12_SFTP");
-        if ($sftp === null) {
-            return false;
-        }
-        $active = TypeCoerce::asInt($sftp['active'] ?? 0);
-        $requireOnce = TypeCoerce::asString($sftp['require_once'] ?? '');
-        return $active === 1 && $requireOnce === '/library/billing_sftp_service.php';
-    }
-
-    public static function deactivateSftpService(): void
-    {
-        $require_once = "/interface/modules/custom_modules/oe-module-claimrev-connect/src/SFTP_Mock_Service.php";
-        self::updateBackGroundServiceSetRequireOnce("X12_SFTP", $require_once);
-    }
-
-    /**
-     * Set the core 'auto_sftp_claims_to_x12_partner' global to '1' and
-     * activate the X12_SFTP background service — but only when neither
-     * has ever been touched. Respects an explicit '0' that an admin set
-     * for either, and never re-activates a service the admin has
-     * deliberately disabled.
-     *
-     * Intended to be called once at module enable time (and from setup
-     * when the admin opts into auto-send), not on every request.
-     */
-    public static function ensureCoreSftpEnabled(): void
-    {
-        // Single atomic UPDATE per row so we don't race a concurrent admin
-        // edit. The WHERE clause is what makes this safe to call repeatedly.
-        QueryUtils::sqlStatementThrowException(
-            "UPDATE globals SET gl_value = '1' "
-            . "WHERE gl_name = 'auto_sftp_claims_to_x12_partner' "
-            . "AND (gl_value IS NULL OR gl_value = '')",
-            []
-        );
-        // Activate X12_SFTP on module enable. Earlier code tried to gate this
-        // on `last_run IS NULL` to avoid re-flipping a service an admin had
-        // deliberately disabled, but the `background_services` table on OE 8.x
-        // master has no `last_run` column (only `next_run`), so the query
-        // throws. Re-enabling the module reactivates X12_SFTP — same as the
-        // shipped v1.x behavior. Re-do the "don't clobber admin choices"
-        // safeguard via a separate mechanism (module_install_flags row, or
-        // checking a different column) once we agree on the right one.
-        QueryUtils::sqlStatementThrowException(
-            "UPDATE background_services SET active = 1, execute_interval = 1 "
-            . "WHERE name = 'X12_SFTP' AND active = 0",
-            []
-        );
-    }
-
-    public static function reactivateSftpService(): void
-    {
-        $require_once = "/library/billing_sftp_service.php";
-        self::updateBackGroundServiceSetRequireOnce("X12_SFTP", $require_once);
-    }
-    public static function updateBackGroundServiceSetRequireOnce(string $name, string $requireOnce): void
-    {
-        QueryUtils::sqlStatementThrowException(
-            "UPDATE background_services SET require_once = ? WHERE name = ?",
-            [$requireOnce, $name]
-        );
     }
 
     /**
@@ -256,6 +192,15 @@ class ClaimRevModuleSetup
         }
 
         fclose($fd);
+
+        // One-time data steps that need the tables above. Logged, not thrown:
+        // ZitadelKeyStore calls this too, and ClaimUpload retries the seed on
+        // its next run.
+        try {
+            ClaimUploadMigration::run();
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->error('ClaimRev upload migration failed', ['exception' => $e]);
+        }
     }
 
     /**

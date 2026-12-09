@@ -20,10 +20,9 @@ use OpenEMR\Modules\ClaimRevConnector\ReportDownload;
 
 //require_once "ClaimUpload.php";
 /**
- * This function is called by background services,
- * reads the x12_remote_tracker table and sends
- * files to x12 partners that are in the 'waiting'
- * status.
+ * Called by the ClaimRev_Send background service. Finds the batch files
+ * billed to the ClaimRev X12 partner (core's claims table) and uploads the
+ * waiting ones, tracked in mod_claimrev_uploads.
  *
  * @phpstan-ignore openemr.noGlobalNsFunctions
  */

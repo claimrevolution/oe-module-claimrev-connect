@@ -248,3 +248,22 @@ INSERT INTO `background_services` (`name`, `title`, `active`, `running`, `next_r
 INSERT INTO `background_services` (`name`, `title`, `active`, `running`, `next_run`, `execute_interval`, `function`, `require_once`, `sort_order`) VALUES
 ('ClaimRev_Auto_Post', 'ClaimRev ERA Auto-post', 1, 0, '2017-05-09 17:39:10', 5, 'start_claimrev_auto_post', '/interface/modules/custom_modules/oe-module-claimrev-connect/src/ClaimRev_Auto_Post_Service.php', 100);
 #Endif
+
+-- Claim file uploads to ClaimRev (one row per batch file)
+-- Files are found on core's claims table, so core's x12_remote_tracker is not needed.
+-- status is waiting, in-progress, success, claim-file-error, upload-error or login-error.
+#IfNotTable mod_claimrev_uploads
+CREATE TABLE `mod_claimrev_uploads` (
+    `id` INT(11) PRIMARY KEY AUTO_INCREMENT NOT NULL,
+    `x12_filename` VARCHAR(255) NOT NULL,
+    `status` VARCHAR(20) NOT NULL DEFAULT 'waiting',
+    `messages` TEXT DEFAULT NULL,
+    `attempts` TINYINT NOT NULL DEFAULT 0,
+    `first_seen_at` DATETIME NOT NULL,
+    `updated_at` DATETIME DEFAULT NULL,
+    `uploaded_at` DATETIME DEFAULT NULL,
+    UNIQUE KEY `uk_x12_filename` (`x12_filename`),
+    KEY `idx_status` (`status`),
+    KEY `idx_first_seen` (`first_seen_at`)
+) ENGINE=InnoDB;
+#EndIf

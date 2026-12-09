@@ -28,6 +28,8 @@ final class AutomationState
     public const AUTO_POST_LAST_RUN = 'auto_post_last_run';
     public const AUTO_POST_CURSOR = 'auto_post_cursor';
     public const AUTO_POST_FETCH_FAILURES = 'auto_post_fetch_failures';
+    /** When mod_claimrev_uploads was seeded from core's x12_remote_tracker (ClaimUploadMigration). */
+    public const UPLOADS_SEEDED = 'uploads_seeded';
 
     public static function get(string $name): ?string
     {

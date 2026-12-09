@@ -29,12 +29,6 @@ final class ClaimRevStubState
     /** @var list<array{sql: string, binds: array<int|string, mixed>}> Every query attempted. */
     public static array $queries = [];
 
-    /** @var list<array<string, mixed>> Rows X12RemoteTracker hands back. */
-    public static array $x12Rows = [];
-
-    /** @var list<array<string, mixed>> Rows X12RemoteTracker was asked to update. */
-    public static array $x12Updates = [];
-
     /** @var list<array<string, mixed>> Notes addPnote() was asked to create. */
     public static array $pnotes = [];
 
@@ -63,8 +57,6 @@ final class ClaimRevStubState
         self::$logs = [];
         self::$queryResults = [];
         self::$queries = [];
-        self::$x12Rows = [];
-        self::$x12Updates = [];
         self::$pnotes = [];
         self::$missingTables = [];
         self::$sleobCalls = [];
