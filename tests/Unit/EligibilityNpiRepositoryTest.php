@@ -64,6 +64,16 @@ final class EligibilityNpiRepositoryTest extends TestCase
         EligibilityNpiRepository::save(7, 'bogus', '', 5);
     }
 
+    public function testListPayersReturnsActiveInsuranceCompaniesByName(): void
+    {
+        \ClaimRevStubState::$queryResults = [[['id' => 3, 'name' => 'Aetna'], ['id' => '4', 'name' => null]]];
+        self::assertSame([['id' => 3, 'name' => 'Aetna'], ['id' => 4, 'name' => '']], EligibilityNpiRepository::listPayers());
+        $sql = \ClaimRevStubState::$queries[0]['sql'];
+        self::assertStringContainsString('FROM insurance_companies', $sql);
+        self::assertStringContainsString('inactive = 0', $sql);
+        self::assertStringContainsString('ORDER BY name', $sql);
+    }
+
     public function testDelete(): void
     {
         EligibilityNpiRepository::delete(7);

@@ -53,6 +53,27 @@ final class EligibilityNpiRepository
         return $out;
     }
 
+    /**
+     * Active insurance companies for the Setup page's payer dropdown.
+     *
+     * @return list<array{id: int, name: string}>
+     */
+    public static function listPayers(): array
+    {
+        $rows = QueryUtils::fetchRecords(
+            'SELECT id, name FROM insurance_companies WHERE inactive = 0 ORDER BY name, id',
+            []
+        );
+        $out = [];
+        foreach ($rows as $row) {
+            $out[] = [
+                'id' => TypeCoerce::asInt($row['id'] ?? 0),
+                'name' => TypeCoerce::asString($row['name'] ?? ''),
+            ];
+        }
+        return $out;
+    }
+
     /** Add the payer's rule, or replace the one it has. The NPI is kept only for a custom rule. */
     public static function save(int $insuranceCompanyId, string $source, string $npi, int $userId): void
     {
