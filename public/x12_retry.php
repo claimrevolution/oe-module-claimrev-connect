@@ -15,7 +15,7 @@ declare(strict_types=1);
 require_once "../../../../globals.php";
 
 use OpenEMR\Common\Acl\AclMain;
-use OpenEMR\Common\Database\QueryUtils;
+use OpenEMR\Modules\ClaimRevConnector\ClaimUploadRepository;
 use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
 use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
 
@@ -37,9 +37,13 @@ if ($id === 0) {
     exit;
 }
 
-QueryUtils::sqlStatementThrowException(
-    "UPDATE x12_remote_tracker SET status = 'waiting', messages = NULL, updated_at = NOW() WHERE id = ?",
-    [$id]
-);
+// Back to waiting with a fresh set of upload attempts (mod_claimrev_uploads).
+try {
+    ClaimUploadRepository::resetForRetry($id);
+} catch (\Throwable $e) {
+    error_log('ClaimRev Connect: retrying a claim file upload failed: ' . $e->getMessage());
+    echo json_encode(['success' => false, 'message' => 'Could not retry the file. If you just upgraded the module, click Run Upgrade on the Setup page.']);
+    exit;
+}
 
 echo json_encode(['success' => true]);

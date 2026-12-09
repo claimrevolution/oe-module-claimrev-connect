@@ -16,11 +16,11 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector;
 
-use OpenEMR\Common\Database\QueryUtils;
-
 class X12TrackerPage
 {
     /**
+     * Claim file uploads (mod_claimrev_uploads) first seen in the date range.
+     *
      * @param  array<string, mixed> $postData
      * @return list<array<string, mixed>>
      */
@@ -28,15 +28,6 @@ class X12TrackerPage
     {
         $startDate = TypeCoerce::asString($postData['startDate'] ?? '') . ' 00:00:00';
         $endDate = TypeCoerce::asString($postData['endDate'] ?? '') . ' 23:59:59';
-
-        $sql = "SELECT * FROM x12_remote_tracker where created_at BETWEEN ? AND ?";
-        $rows = QueryUtils::fetchRecordsNoLog($sql, [$startDate, $endDate]);
-
-        $out = [];
-        foreach ($rows as $row) {
-            /** @var array<string, mixed> $row */
-            $out[] = $row;
-        }
-        return $out;
+        return ClaimUploadRepository::search($startDate, $endDate);
     }
 }

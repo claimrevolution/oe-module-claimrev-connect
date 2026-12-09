@@ -45,14 +45,6 @@ if (ModuleInput::isPostRequest()) {
     if (!CsrfHelper::verifyCsrfToken(ModuleInput::postString('csrf_token_form'), 'ClaimRevModule')) {
         CsrfUtils::csrfNotVerified();
     }
-    if (ModuleInput::postExists('deactivateSftp')) {
-        ClaimRevModuleSetup::deactivateSftpService();
-        $actionMessage = xlt("SFTP service has been deactivated.");
-    }
-    if (ModuleInput::postExists('reactivateSftp')) {
-        ClaimRevModuleSetup::reactivateSftpService();
-        $actionMessage = xlt("SFTP service has been reactivated.");
-    }
     if (ModuleInput::postExists('backgroundService')) {
         ClaimRevModuleSetup::createBackGroundServices();
         $actionMessage = xlt("Background services have been reset to defaults.");
@@ -267,33 +259,6 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
                                 <button type="submit" name="runMigrations" class="btn btn-secondary"><?php echo xlt("Run Upgrade"); ?></button>
                                 <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
                             </form>
-                        </div>
-                    </div>
-
-                    <div class="card mb-3">
-                        <div class="card-header">
-                            <h6 class="mb-0"><?php echo xlt("SFTP Background Service"); ?></h6>
-                        </div>
-                        <div class="card-body">
-                            <?php
-                            if (ClaimRevModuleSetup::couldSftpServiceCauseIssues()) {
-                                echo "<p>" . xlt("The SFTP service is still activated to send claims. We have noticed that this service can cause our service not to work correctly. If you would like to deactivate it, click the following button. Note: if you're sending claims elsewhere through SFTP, this would stop that.") . "</p>";
-                                ?>
-                                <form method="post" action="setup.php">
-                                    <button type="submit" name="deactivateSftp" class="btn btn-warning"><?php echo xlt("Deactivate"); ?></button>
-                                    <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                                </form>
-                                <?php
-                            } else {
-                                echo "<p>" . xlt("The SFTP Service has been disabled, this is good and will prevent the service from working against sending your claims. However if you would like to reactivate it then click this button.") . "</p>";
-                                ?>
-                                <form method="post" action="setup.php">
-                                    <button type="submit" name="reactivateSftp" class="btn btn-outline-secondary"><?php echo xlt("Reactivate"); ?></button>
-                                    <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                                </form>
-                                <?php
-                            }
-                            ?>
                         </div>
                     </div>
                 </div>

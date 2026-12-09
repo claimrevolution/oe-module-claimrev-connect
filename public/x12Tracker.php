@@ -32,12 +32,19 @@ if (!AclMain::aclCheckCore('acct', 'bill')) {
     $startDate = ModuleInput::postString('startDate');
     $endDate = ModuleInput::postString('endDate');
     $datas = [];
+    $searchFailed = false;
     //check if form was submitted
 if (ModuleInput::postExists('SubmitButton')) {
-    $datas = X12TrackerPage::searchX12Tracker([
-        'startDate' => $startDate,
-        'endDate' => $endDate,
-    ]);
+    // The uploads table may not exist until the SQL upgrade runs; never let that blank the page.
+    try {
+        $datas = X12TrackerPage::searchX12Tracker([
+            'startDate' => $startDate,
+            'endDate' => $endDate,
+        ]);
+    } catch (\Throwable $e) {
+        error_log('ClaimRev Connect: loading claim file uploads failed: ' . $e->getMessage());
+        $searchFailed = true;
+    }
 }
 ?>
 
@@ -50,7 +57,7 @@ if (ModuleInput::postExists('SubmitButton')) {
         <div class="container-fluid">
             <?php require '../templates/navbar.php'; ?>
             <p class="mt-3">
-                <?php echo xlt("This tab helps give visibility to files that are in the x12 Tracker table."); ?>
+                <?php echo xlt("Claim files the module sends to ClaimRev, and the status of each upload. Failed uploads are retried automatically up to 5 times; after that, use Retry."); ?>
             </p>
             <form method="post" action="x12Tracker.php">
                 <div class="card">
@@ -58,13 +65,13 @@ if (ModuleInput::postExists('SubmitButton')) {
                         <div class="row">
                             <div class="col">
                                 <div class="form-group">
-                                    <label for="startDate"><?php echo xlt("Created Date Start");?></label>
+                                    <label for="startDate"><?php echo xlt("First Seen Start");?></label>
                                     <input type="date" class="form-control"  id="startDate" name="startDate"  value="<?php echo attr($startDate !== '' ? $startDate : date('Y-m-d')); ?>" placeholder="yyyy-mm-dd"/>
                                 </div>
                             </div>
                             <div class="col">
                                 <div class="form-group">
-                                    <label for="endDate"><?php echo xlt("Created Date End");?></label>
+                                    <label for="endDate"><?php echo xlt("First Seen End");?></label>
                                     <input type="date" class="form-control"  id="endDate" name="endDate"  value="<?php echo attr($endDate !== '' ? $endDate : date('Y-m-d')); ?>" placeholder="yyyy-mm-dd"/>
                                 </div>
                             </div>
@@ -84,6 +91,10 @@ if (ModuleInput::postExists('SubmitButton')) {
                 </div>
             </form>
 
+            <?php if ($searchFailed) { ?>
+                <p class="text-warning mt-3"><?php echo xlt("Claim file uploads could not be loaded. If you just upgraded the module, click Run Upgrade on the Setup page."); ?></p>
+            <?php } ?>
+
             <?php
             if ($datas !== []) { ?>
                 <table class="table table-striped mt-3">
@@ -92,8 +103,10 @@ if (ModuleInput::postExists('SubmitButton')) {
                                 <th scope="col"><?php echo xlt("Filename"); ?></th>
                                 <th scope="col"><?php echo xlt("Status"); ?></th>
                                 <th scope="col"><?php echo xlt("Messages"); ?></th>
-                                <th scope="col"><?php echo xlt("Created"); ?></th>
+                                <th scope="col"><?php echo xlt("Attempts"); ?></th>
+                                <th scope="col"><?php echo xlt("First Seen"); ?></th>
                                 <th scope="col"><?php echo xlt("Updated"); ?></th>
+                                <th scope="col"><?php echo xlt("Uploaded"); ?></th>
                                 <th scope="col"><?php echo xlt("Action"); ?></th>
                             </tr>
                         </thead>
@@ -118,8 +131,10 @@ if (ModuleInput::postExists('SubmitButton')) {
                                 <td><?php echo text(TypeCoerce::asString($data["x12_filename"] ?? '')); ?></td>
                                 <td><span id="status-badge-<?php echo attr($rowId); ?>" class="badge <?php echo attr($badgeClass); ?>"><?php echo text($status); ?></span></td>
                                 <td><?php echo text(TypeCoerce::asString($data["messages"] ?? '')); ?></td>
-                                <td><?php echo text(TypeCoerce::asString($data["created_at"] ?? '')); ?></td>
+                                <td><?php echo text(TypeCoerce::asString($data["attempts"] ?? '')); ?></td>
+                                <td><?php echo text(TypeCoerce::asString($data["first_seen_at"] ?? '')); ?></td>
                                 <td><?php echo text(TypeCoerce::asString($data["updated_at"] ?? '')); ?></td>
+                                <td><?php echo text(TypeCoerce::asString($data["uploaded_at"] ?? '')); ?></td>
                                 <td>
                                     <?php if ($isError) { ?>
                                         <button type="button" class="btn btn-sm btn-outline-primary" onclick="retryFile(<?php echo attr_js($rowId); ?>)">
