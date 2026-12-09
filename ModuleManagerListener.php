@@ -143,7 +143,7 @@ class ModuleManagerListener extends AbstractModuleActionListener
         // the module. Point it back so removing the module never leaves core
         // requiring a missing file.
         try {
-            ClaimUploadMigration::repointCoreSftpService();
+            ClaimUploadMigration::restoreCoreSftpService();
         } catch (\Throwable $e) {
             ServiceContainer::getLogger()->error('ClaimRev could not restore core X12_SFTP service', ['exception' => $e]);
         }
