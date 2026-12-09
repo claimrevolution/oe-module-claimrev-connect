@@ -268,8 +268,12 @@ INSERT INTO `background_services` (`name`, `title`, `active`, `running`, `next_r
 -- Files are found on core's claims table, so core's x12_remote_tracker is not needed.
 -- status is waiting, in-progress, success, claim-file-error, upload-error, login-error
 -- or changed-after-upload. claim_token is the send run that holds an in-progress row;
--- uploaded_bytes / uploaded_sha256 describe the content that was sent.
--- Sites that created this table before those three columns get them from
+-- uploaded_bytes / uploaded_sha256 / uploaded_mtime describe the content that was
+-- sent and when the file was last modified at that time; attempt_bytes /
+-- attempt_sha256 describe the content a claim (possibly still in progress, or a
+-- failed attempt) is/was about to send, so a retry can tell whether the file
+-- changed since the last attempt before resending it.
+-- Sites that created this table before those columns get them from
 -- ClaimUploadMigration::ensureColumns() (table.sql has no add-column directive).
 #IfNotTable mod_claimrev_uploads
 CREATE TABLE `mod_claimrev_uploads` (
@@ -284,6 +288,9 @@ CREATE TABLE `mod_claimrev_uploads` (
     `claim_token` VARCHAR(32) DEFAULT NULL,
     `uploaded_bytes` BIGINT DEFAULT NULL,
     `uploaded_sha256` CHAR(64) DEFAULT NULL,
+    `uploaded_mtime` INT(11) DEFAULT NULL,
+    `attempt_bytes` BIGINT DEFAULT NULL,
+    `attempt_sha256` CHAR(64) DEFAULT NULL,
     UNIQUE KEY `uk_x12_filename` (`x12_filename`),
     KEY `idx_status` (`status`),
     KEY `idx_first_seen` (`first_seen_at`)

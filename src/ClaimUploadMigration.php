@@ -45,6 +45,9 @@ final class ClaimUploadMigration
         'claim_token' => 'VARCHAR(32) DEFAULT NULL',
         'uploaded_bytes' => 'BIGINT DEFAULT NULL',
         'uploaded_sha256' => 'CHAR(64) DEFAULT NULL',
+        'uploaded_mtime' => 'INT(11) DEFAULT NULL',
+        'attempt_bytes' => 'BIGINT DEFAULT NULL',
+        'attempt_sha256' => 'CHAR(64) DEFAULT NULL',
     ];
 
     public const REPOINT_BLOCKED_NO_PARTNER = 'The ClaimRev X12 partner was not found, so its SFTP settings could not be checked. '
@@ -78,8 +81,40 @@ final class ClaimUploadMigration
         return self::seedIfNeeded();
     }
 
-    /** Add any ADDED_COLUMNS the table is missing (information_schema check). */
+    /**
+     * Add any ADDED_COLUMNS the table is missing (information_schema check).
+     *
+     * Two PHP workers can both see a column missing and both ALTER at once;
+     * MySQL lets one through and fails the other with error 1060 (duplicate
+     * column). That failure means the column exists now, not that
+     * ensureColumns() failed, so it is swallowed — but the present-columns
+     * set is re-queried afterward (rather than trusting the snapshot taken
+     * before the race), so the loop does not also try, and fail, on a
+     * column the other worker already added.
+     */
     public static function ensureColumns(): void
+    {
+        $present = self::presentColumns();
+        foreach (self::ADDED_COLUMNS as $column => $definition) {
+            if (isset($present[$column])) {
+                continue;
+            }
+            try {
+                QueryUtils::sqlStatementThrowException(
+                    'ALTER TABLE `' . ClaimUploadRepository::TABLE . "` ADD COLUMN `$column` $definition",
+                    []
+                );
+            } catch (\Throwable $e) {
+                if (!self::isDuplicateColumnError($e)) {
+                    throw $e;
+                }
+                $present = self::presentColumns();
+            }
+        }
+    }
+
+    /** @return array<string, true> Lower-cased column names present on the uploads table. */
+    private static function presentColumns(): array
     {
         $rows = QueryUtils::fetchRecords(
             'SELECT COLUMN_NAME AS column_name FROM information_schema.columns '
@@ -90,14 +125,13 @@ final class ClaimUploadMigration
         foreach ($rows as $row) {
             $present[strtolower(TypeCoerce::asString($row['column_name'] ?? ''))] = true;
         }
-        foreach (self::ADDED_COLUMNS as $column => $definition) {
-            if (!isset($present[$column])) {
-                QueryUtils::sqlStatementThrowException(
-                    'ALTER TABLE `' . ClaimUploadRepository::TABLE . "` ADD COLUMN `$column` $definition",
-                    []
-                );
-            }
-        }
+        return $present;
+    }
+
+    /** MySQL error 1060: "Duplicate column name '...'" — another worker's ALTER won the race. */
+    private static function isDuplicateColumnError(\Throwable $e): bool
+    {
+        return preg_match('/\b1060\b|duplicate column/i', $e->getMessage()) === 1;
     }
 
     /**

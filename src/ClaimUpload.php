@@ -68,8 +68,13 @@ class ClaimUpload
     /** Discovery scans core's unindexed claims table, so it runs at most this often unless asked. */
     public const DISCOVERY_INTERVAL_MINUTES = 5;
 
-    /** How long after upload a file is watched for core appending to it. */
-    public const CHANGED_CHECK_HOURS = 24;
+    /**
+     * How long after upload a file is watched for core appending to it.
+     * Core only appends when two claims billed in the same second produce
+     * the same batch filename, so a short window after upload is enough to
+     * catch it; a day-long watch would just re-hash old files for nothing.
+     */
+    public const CHANGED_CHECK_HOURS = 2;
 
     /**
      * Core marks claims billed before it writes the batch file, so a file
@@ -85,6 +90,9 @@ class ClaimUpload
     public const MESSAGE_CHANGED_AFTER_UPLOAD = 'More claims were appended to this file after it was sent. '
         . 'Retry sends the whole file; ClaimRev will process it as a new file, so claims already sent '
         . 'may be submitted twice — review before retrying.';
+
+    /** A file discovered more than ClaimUploadRepository::DISCOVERY_STALE_DAYS after its claim was billed. */
+    public const MESSAGE_FOUND_LATE = 'Found more than 7 days after it was billed — retry if it was never sent';
 
     private readonly string $claimToken;
 
@@ -152,18 +160,20 @@ class ClaimUpload
                     return;
                 }
                 $acquired = true;
-                $seeded = ClaimUploadMigration::prepare();
-                ClaimUploadRepository::resetInterrupted();
-                ClaimUploadRepository::requeueRetryable();
+                $seeded = self::prepareQueue();
                 $partnerId = AutoBillFacts::claimRevPartnerId();
+                ClaimUploadRepository::resetInterrupted($partnerId);
+                ClaimUploadRepository::requeueRetryable();
                 // Until the upgrade has seeded the table from core's tracker,
                 // discovery could re-send files that already went out.
+                // Isolated from the rest of the run: a discovery or
+                // changed-file-check failure must not stop waiting rows
+                // below from uploading.
                 if ($seeded) {
-                    self::discoverIfDue($partnerId);
+                    self::discoverAndFlagIfDue($partnerId);
                 }
-                $recent = ClaimUploadRepository::fetchRecentlyUploaded();
                 $rows = ClaimUploadRepository::fetchWaiting();
-                $localDir = ($rows === [] && $recent === []) ? '' : ClaimUploadRepository::partnerLocalDir($partnerId);
+                $localDir = $rows === [] ? '' : ClaimUploadRepository::partnerLocalDir($partnerId);
             } catch (\Throwable $e) {
                 ServiceContainer::getLogger()->error(
                     'ClaimRev claim upload could not read its queue. If the module was just upgraded, click Run Upgrade on the Setup page.',
@@ -172,7 +182,6 @@ class ClaimUpload
                 return;
             }
 
-            self::flagChangedFiles($recent, $localDir);
             if ($rows === []) {
                 return;
             }
@@ -201,17 +210,36 @@ class ClaimUpload
     }
 
     /**
-     * Discovery scans core's claims table, which has no index on the
-     * columns it filters on, so it runs at most every
-     * DISCOVERY_INTERVAL_MINUTES unless requestDiscovery() asked for it.
-     * The previous discovery time is the high-water mark for its window.
+     * ClaimUploadMigration::prepare() runs the column check (ensureColumns)
+     * and, once a partner is known, the one-time seed. Isolated in its own
+     * try/catch: a failure here (a stuck ALTER, a transient DB error) must
+     * not stop already-queued waiting rows from uploading below. Discovery
+     * is skipped this run when it fails, same as before the table is seeded.
      */
-    private static function discoverIfDue(int $partnerId): void
+    private static function prepareQueue(): bool
     {
-        if ($partnerId <= 0) {
-            // Never advance the high-water mark without looking.
-            return;
+        try {
+            return ClaimUploadMigration::prepare();
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->warning(
+                'ClaimRev claim upload could not run its column/migration check; '
+                . 'discovery is skipped this run but waiting files still upload',
+                ['exception' => $e]
+            );
+            return false;
         }
+    }
+
+    /**
+     * Discovery scans core's claims table, which has no index on the
+     * columns it filters on, so both it and the changed-file check (which
+     * stats/hashes every recently-uploaded file off disk) run at most every
+     * DISCOVERY_INTERVAL_MINUTES, unless requestDiscovery() asked for it.
+     * Each is isolated in its own try/catch: a failure in one must not stop
+     * the other, or stop waiting rows from uploading.
+     */
+    private static function discoverAndFlagIfDue(int $partnerId): void
+    {
         $requested = AutomationState::get(AutomationState::UPLOADS_DISCOVER_NOW) === '1';
         $last = AutomationState::get(AutomationState::UPLOADS_LAST_DISCOVERY);
         $now = AutoBillFacts::dbNow();
@@ -222,8 +250,28 @@ class ClaimUpload
             // Cleared first, so a request made while this runs is kept.
             AutomationState::set(AutomationState::UPLOADS_DISCOVER_NOW, '0');
         }
-        ClaimUploadRepository::discover($partnerId, ($last === null || $last === '') ? null : $last);
-        AutomationState::set(AutomationState::UPLOADS_LAST_DISCOVERY, $now);
+
+        if ($partnerId > 0) {
+            try {
+                ClaimUploadRepository::discover($partnerId, ($last === null || $last === '') ? null : $last);
+                AutomationState::set(AutomationState::UPLOADS_LAST_DISCOVERY, $now);
+            } catch (\Throwable $e) {
+                ServiceContainer::getLogger()->warning(
+                    'ClaimRev claim file discovery failed; waiting files still upload',
+                    ['exception' => $e]
+                );
+            }
+        }
+
+        try {
+            $localDir = ClaimUploadRepository::partnerLocalDir($partnerId);
+            self::flagChangedFiles(ClaimUploadRepository::fetchRecentlyUploaded(), $localDir, $partnerId);
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->warning(
+                'ClaimRev could not check uploaded claim files for changes',
+                ['exception' => $e]
+            );
+        }
     }
 
     /** Both times are from the database clock. */
@@ -249,21 +297,24 @@ class ClaimUpload
      *
      * @param list<array<string, mixed>> $recent ClaimUploadRepository::fetchRecentlyUploaded()
      */
-    public static function flagChangedFiles(array $recent, string $localDir): void
+    public static function flagChangedFiles(array $recent, string $localDir, int $claimRevPartnerId = 0): void
     {
         foreach ($recent as $row) {
             $id = TypeCoerce::asInt($row['id'] ?? 0);
             $filename = TypeCoerce::asString($row['x12_filename'] ?? '');
             try {
+                $mtime = $row['uploaded_mtime'] ?? null;
                 if (!self::hasChangedSinceUpload(
                     $localDir,
                     $filename,
                     TypeCoerce::asInt($row['uploaded_bytes'] ?? 0),
-                    TypeCoerce::asString($row['uploaded_sha256'] ?? '')
+                    TypeCoerce::asString($row['uploaded_sha256'] ?? ''),
+                    $mtime === null ? null : TypeCoerce::asInt($mtime)
                 )) {
                     continue;
                 }
                 ClaimUploadRepository::markChangedAfterUpload($id, self::MESSAGE_CHANGED_AFTER_UPLOAD);
+                ClaimUploadRepository::mirrorToCoreTracker($filename, $claimRevPartnerId, self::STATUS_CHANGED_AFTER_UPLOAD, self::MESSAGE_CHANGED_AFTER_UPLOAD);
                 ServiceContainer::getLogger()->warning(
                     'ClaimRev claim file changed after it was uploaded; it will not be re-sent automatically',
                     ['file' => $filename]
@@ -279,10 +330,18 @@ class ClaimUpload
 
     /**
      * True when the file is on disk and no copy of it matches what was
-     * sent. A missing file is not a change. Size is compared first, so the
-     * hash is only computed when the size still matches.
+     * sent. A missing file is not a change.
+     *
+     * Size is compared first: a different size is always a change, no hash
+     * needed. When the size still matches and the mtime also still matches
+     * what was recorded at upload time, the file is assumed unchanged
+     * without reading it at all — core only appends when two claims land
+     * on the same batch filename in the same second, which always bumps
+     * the mtime. Only when the size matches but the mtime does not (a rare
+     * same-second append, or $mtime unknown for a row from before this
+     * column existed) is the file actually hashed.
      */
-    private static function hasChangedSinceUpload(string $localDir, string $filename, int $bytes, string $sha256): bool
+    private static function hasChangedSinceUpload(string $localDir, string $filename, int $bytes, string $sha256, ?int $mtime): bool
     {
         $found = false;
         foreach (self::candidatePaths($localDir, $filename) as $path) {
@@ -291,7 +350,13 @@ class ClaimUpload
                 continue;
             }
             $found = true;
-            if (filesize($path) === $bytes && hash_file('sha256', $path) === $sha256) {
+            if (filesize($path) !== $bytes) {
+                continue;
+            }
+            if ($mtime !== null && filemtime($path) === $mtime) {
+                return false;
+            }
+            if (hash_file('sha256', $path) === $sha256) {
                 return false;
             }
         }
@@ -301,6 +366,16 @@ class ClaimUpload
     /**
      * Upload each waiting claim file and record its outcome.
      *
+     * A row that already has a prior attempt's recorded hash (attempt_sha256)
+     * is a retry: before sending, the current file is compared against that
+     * prior attempt. If it differs, core appended to the file between
+     * attempts, so the row is flagged changed-after-upload — same as the
+     * success-path check in flagChangedFiles() — instead of being sent,
+     * since sending the whole file now could resubmit already-sent claims
+     * under the appended content. Either way (first attempt, or a retry
+     * whose content still matches), the bytes about to be sent are recorded
+     * on the row at claim time, so a later retry can make the same check.
+     *
      * @param list<array<string, mixed>> $rows ClaimUploadRepository::fetchWaiting()
      */
     public function uploadWaitingFiles(array $rows): void
@@ -309,9 +384,11 @@ class ClaimUpload
             $id = TypeCoerce::asInt($row['id'] ?? 0);
             $filename = TypeCoerce::asString($row['x12_filename'] ?? '');
             $ageMinutes = TypeCoerce::asInt($row['age_minutes'] ?? 0);
+            $priorSha256 = TypeCoerce::asString($row['attempt_sha256'] ?? '');
+            $priorBytes = TypeCoerce::asInt($row['attempt_bytes'] ?? 0);
 
-            $contents = self::readClaimFile($this->partnerLocalDir, $filename);
-            if ($contents === null) {
+            $file = self::readClaimFile($this->partnerLocalDir, $filename);
+            if ($file === null) {
                 if ($ageMinutes < self::FILE_GRACE_MINUTES) {
                     ClaimUploadRepository::noteWaiting($id, "Waiting for the claim file `$filename` to be written.");
                     continue;
@@ -319,9 +396,17 @@ class ClaimUpload
                 $this->record($id, $filename, self::STATUS_CLAIM_FILE_ERROR, "Could not open a complete local claim file: `$filename`");
                 continue;
             }
+            $contents = $file['contents'];
+            $bytes = strlen($contents);
+            $sha256 = hash('sha256', $contents);
+
+            if ($priorSha256 !== '' && ($priorBytes !== $bytes || $priorSha256 !== $sha256)) {
+                $this->record($id, $filename, self::STATUS_CHANGED_AFTER_UPLOAD, self::MESSAGE_CHANGED_AFTER_UPLOAD);
+                continue;
+            }
 
             // Another run, or a person, changed the row since it was read.
-            if (!ClaimUploadRepository::claim($id, $this->claimToken)) {
+            if (!ClaimUploadRepository::claim($id, $this->claimToken, $bytes, $sha256)) {
                 continue;
             }
             ClaimUploadRepository::mirrorToCoreTracker($filename, $this->claimRevPartnerId, self::STATUS_IN_PROGRESS, null);
@@ -333,7 +418,7 @@ class ClaimUpload
                 continue;
             }
 
-            ClaimUploadRepository::markSuccess($id, strlen($contents), hash('sha256', $contents));
+            ClaimUploadRepository::markSuccess($id, $bytes, $sha256, $file['mtime']);
             ClaimUploadRepository::mirrorToCoreTracker($filename, $this->claimRevPartnerId, self::STATUS_SUCCESS, null);
         }
     }
@@ -387,11 +472,16 @@ class ClaimUpload
     }
 
     /**
-     * The first complete copy of the file, or null when none is readable and
-     * complete yet (core may still be writing it). An incomplete copy in the
-     * partner directory does not stop the edi directory being tried.
+     * The first complete copy of the file, with the mtime it had when read,
+     * or null when none is readable and complete yet (core may still be
+     * writing it). An incomplete copy in the partner directory does not
+     * stop the edi directory being tried. The mtime is null only when the
+     * filesystem could not report one; flagChangedFiles() then falls back
+     * to always hashing this file.
+     *
+     * @return array{contents: string, mtime: ?int}|null
      */
-    private static function readClaimFile(string $localDir, string $filename): ?string
+    private static function readClaimFile(string $localDir, string $filename): ?array
     {
         foreach (self::candidatePaths($localDir, $filename) as $path) {
             if (!is_file($path) || !is_readable($path)) {
@@ -399,7 +489,9 @@ class ClaimUpload
             }
             $contents = file_get_contents($path);
             if ($contents !== false && self::isCompleteX12($contents)) {
-                return $contents;
+                clearstatcache(true, $path);
+                $mtime = filemtime($path);
+                return ['contents' => $contents, 'mtime' => $mtime !== false ? $mtime : null];
             }
         }
         return null;

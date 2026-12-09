@@ -22,6 +22,18 @@ final class FakeUploadsTable
     /** @var array<string, string> automation state name => value */
     public array $state = [];
 
+    /**
+     * True once a `GET_LOCK` call has succeeded and no matching
+     * `RELEASE_LOCK` has run yet. This models MySQL's real behaviour across
+     * two separate connections: GET_LOCK is re-entrant on a single
+     * connection (the same connection can "acquire" a lock it already
+     * holds), but every call here comes from a separate, independent
+     * sender, so each GET_LOCK is treated as a fresh contender for the
+     * lock rather than a reentrant call. No production code path nests
+     * ClaimUpload::run() calls on the same connection; testTwoOverlappingRunsUploadTheFileOnce
+     * models two concurrent runs (two connections), not one run calling
+     * itself.
+     */
     public bool $lockHeld = false;
 
     public int $partnerId = 4;
@@ -45,6 +57,9 @@ final class FakeUploadsTable
             'messages' => null,
             'uploaded_bytes' => null,
             'uploaded_sha256' => null,
+            'uploaded_mtime' => null,
+            'attempt_bytes' => null,
+            'attempt_sha256' => null,
         ];
     }
 
@@ -95,6 +110,9 @@ final class FakeUploadsTable
                 ['column_name' => 'claim_token'],
                 ['column_name' => 'uploaded_bytes'],
                 ['column_name' => 'uploaded_sha256'],
+                ['column_name' => 'uploaded_mtime'],
+                ['column_name' => 'attempt_bytes'],
+                ['column_name' => 'attempt_sha256'],
             ];
         }
         if (str_contains($sql, 'AS age_minutes')) {
@@ -111,19 +129,22 @@ final class FakeUploadsTable
             return $row === null ? false : ['status' => $row['status'], 'claim_token' => $row['claim_token']];
         }
         if (str_contains($sql, 'SET status = ?, claim_token = ?')) {
-            [$status, $token, $id, $from] = $binds;
+            [$status, $token, $bytes, $sha256, $id, $from] = $binds;
             if (isset($this->rows[$id]) && $this->rows[$id]['status'] === $from) {
                 $this->rows[$id]['status'] = $status;
                 $this->rows[$id]['claim_token'] = $token;
                 $this->rows[$id]['attempts']++;
+                $this->rows[$id]['attempt_bytes'] = $bytes;
+                $this->rows[$id]['attempt_sha256'] = $sha256;
             }
             return true;
         }
         if (str_contains($sql, 'uploaded_bytes = ?, uploaded_sha256 = ?')) {
-            [$status, $bytes, $sha, $id] = $binds;
+            [$status, $bytes, $sha, $mtime, $id] = $binds;
             $this->rows[$id]['status'] = $status;
             $this->rows[$id]['uploaded_bytes'] = $bytes;
             $this->rows[$id]['uploaded_sha256'] = $sha;
+            $this->rows[$id]['uploaded_mtime'] = $mtime;
             return true;
         }
         if (str_starts_with($sql, 'UPDATE mod_claimrev_uploads SET status = ?, messages = ?, updated_at = NOW() WHERE id = ?')) {

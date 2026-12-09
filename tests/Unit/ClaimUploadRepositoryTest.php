@@ -34,11 +34,22 @@ final class ClaimUploadRepositoryTest extends TestCase
         self::assertStringContainsString('c.status = 2', $q['sql']);
         self::assertStringContainsString("c.process_file <> ''", $q['sql']);
         self::assertStringContainsString(
-            'c.process_time >= LEAST(NOW() - INTERVAL 30 DAY, COALESCE(CAST(? AS DATETIME), NOW()) - INTERVAL 1 DAY)',
+            'c.process_time >= LEAST(NOW() - INTERVAL 90 DAY, COALESCE(CAST(? AS DATETIME), NOW()) - INTERVAL 1 DAY)',
             $q['sql']
         );
+        self::assertStringContainsString("CASE WHEN c.process_time < (NOW() - INTERVAL 7 DAY) THEN ? ELSE ? END", $q['sql']);
         self::assertStringContainsString('NOT EXISTS (SELECT 1 FROM mod_claimrev_uploads u WHERE u.x12_filename = c.process_file)', $q['sql']);
-        self::assertSame([ClaimUpload::STATUS_WAITING, 4, '2026-12-01 08:00:00'], $q['binds']);
+        self::assertSame(
+            [
+                ClaimUpload::STATUS_UPLOAD_ERROR,
+                ClaimUpload::STATUS_WAITING,
+                ClaimUpload::MESSAGE_FOUND_LATE,
+                ClaimUpload::MAX_ATTEMPTS,
+                4,
+                '2026-12-01 08:00:00',
+            ],
+            $q['binds']
+        );
     }
 
     public function testTheSeedStillUsesAPlainThirtyDayWindow(): void
@@ -107,12 +118,42 @@ final class ClaimUploadRepositoryTest extends TestCase
         );
     }
 
+    public function testResetInterruptedMirrorsTheOutOfAttemptsTransitionToCoreTracker(): void
+    {
+        ClaimRevStubState::$queryResults = [
+            [['x12_filename' => 'stuck.txt']], // SELECT of out-of-attempts stuck rows
+            true, // the bulk UPDATE
+            true, // mirrorToCoreTracker's UPDATE
+        ];
+
+        ClaimUploadRepository::resetInterrupted(4);
+
+        $select = ClaimRevStubState::$queries[0];
+        self::assertStringStartsWith('SELECT x12_filename FROM mod_claimrev_uploads WHERE status = ?', $select['sql']);
+        self::assertStringContainsString('AND attempts >= ?', $select['sql']);
+        self::assertSame([ClaimUpload::STATUS_IN_PROGRESS, ClaimUpload::MAX_ATTEMPTS], $select['binds']);
+
+        $mirror = ClaimRevStubState::$queries[array_key_last(ClaimRevStubState::$queries)];
+        self::assertStringStartsWith('UPDATE x12_remote_tracker SET status = ?, messages = ?', $mirror['sql']);
+        self::assertSame(
+            [ClaimUpload::STATUS_UPLOAD_ERROR, ClaimUpload::MESSAGE_INTERRUPTED, 'stuck.txt', 4],
+            $mirror['binds']
+        );
+    }
+
+    public function testResetInterruptedSkipsTheSelectWithoutAPartner(): void
+    {
+        ClaimUploadRepository::resetInterrupted();
+        self::assertCount(1, ClaimRevStubState::$queries, 'no SELECT and no mirror attempted without a partner');
+    }
+
     public function testFetchWaitingReadsOldestFirstAtMostTwentyFiveWithAgeFromTheDatabaseClock(): void
     {
         ClaimRevStubState::$queryResults = [[['id' => 1, 'x12_filename' => 'a.txt', 'attempts' => 0, 'age_minutes' => 3]]];
         $rows = ClaimUploadRepository::fetchWaiting();
         self::assertSame('a.txt', $rows[0]['x12_filename']);
         $q = self::lastQuery();
+        self::assertStringContainsString('attempt_sha256, attempt_bytes', $q['sql']);
         self::assertStringContainsString('TIMESTAMPDIFF(MINUTE, first_seen_at, NOW()) AS age_minutes', $q['sql']);
         self::assertStringEndsWith('ORDER BY first_seen_at, id LIMIT 25', $q['sql']);
         self::assertSame([ClaimUpload::STATUS_WAITING], $q['binds']);
@@ -121,11 +162,15 @@ final class ClaimUploadRepositoryTest extends TestCase
     public function testClaimTakesOnlyAWaitingRowAndCountsAnAttempt(): void
     {
         ClaimRevStubState::$queryResults = [true, ['status' => ClaimUpload::STATUS_IN_PROGRESS, 'claim_token' => 'tok']];
-        self::assertTrue(ClaimUploadRepository::claim(9, 'tok'));
+        self::assertTrue(ClaimUploadRepository::claim(9, 'tok', 120, str_repeat('a', 64)));
         $update = ClaimRevStubState::$queries[0];
         self::assertStringContainsString('attempts = attempts + 1', $update['sql']);
+        self::assertStringContainsString('attempt_bytes = ?, attempt_sha256 = ?', $update['sql']);
         self::assertStringEndsWith('WHERE id = ? AND status = ?', $update['sql']);
-        self::assertSame([ClaimUpload::STATUS_IN_PROGRESS, 'tok', 9, ClaimUpload::STATUS_WAITING], $update['binds']);
+        self::assertSame(
+            [ClaimUpload::STATUS_IN_PROGRESS, 'tok', 120, str_repeat('a', 64), 9, ClaimUpload::STATUS_WAITING],
+            $update['binds']
+        );
         self::assertSame('SELECT status, claim_token FROM mod_claimrev_uploads WHERE id = ?', ClaimRevStubState::$queries[1]['sql']);
         self::assertSame([9], ClaimRevStubState::$queries[1]['binds']);
     }
@@ -137,25 +182,34 @@ final class ClaimUploadRepositoryTest extends TestCase
             true, ['status' => ClaimUpload::STATUS_SUCCESS, 'claim_token' => 'tok'],
             true, false,
         ];
-        self::assertFalse(ClaimUploadRepository::claim(9, 'tok'), 'another run holds it');
-        self::assertFalse(ClaimUploadRepository::claim(9, 'tok'), 'no longer in progress');
-        self::assertFalse(ClaimUploadRepository::claim(9, 'tok'), 'row is gone');
+        self::assertFalse(ClaimUploadRepository::claim(9, 'tok', 1, 'x'), 'another run holds it');
+        self::assertFalse(ClaimUploadRepository::claim(9, 'tok', 1, 'x'), 'no longer in progress');
+        self::assertFalse(ClaimUploadRepository::claim(9, 'tok', 1, 'x'), 'row is gone');
     }
 
-    public function testMarkSuccessStampsUploadedAtSizeAndHash(): void
+    public function testMarkSuccessStampsUploadedAtSizeHashAndMtime(): void
     {
-        ClaimUploadRepository::markSuccess(9, 120, str_repeat('a', 64));
+        ClaimUploadRepository::markSuccess(9, 120, str_repeat('a', 64), 1765296000);
         $q = self::lastQuery();
         self::assertStringContainsString('uploaded_at = NOW()', $q['sql']);
-        self::assertSame([ClaimUpload::STATUS_SUCCESS, 120, str_repeat('a', 64), 9], $q['binds']);
+        self::assertStringContainsString('uploaded_mtime = ?', $q['sql']);
+        self::assertSame([ClaimUpload::STATUS_SUCCESS, 120, str_repeat('a', 64), 1765296000, 9], $q['binds']);
     }
 
-    public function testFetchRecentlyUploadedReadsHashedSuccessesFromTheLastDay(): void
+    public function testMarkSuccessAcceptsANullMtime(): void
+    {
+        ClaimUploadRepository::markSuccess(9, 120, str_repeat('a', 64), null);
+        $q = self::lastQuery();
+        self::assertSame([ClaimUpload::STATUS_SUCCESS, 120, str_repeat('a', 64), null, 9], $q['binds']);
+    }
+
+    public function testFetchRecentlyUploadedReadsHashedSuccessesFromTheChangedCheckWindow(): void
     {
         ClaimUploadRepository::fetchRecentlyUploaded();
         $q = self::lastQuery();
         self::assertStringContainsString('uploaded_sha256 IS NOT NULL', $q['sql']);
-        self::assertStringContainsString('uploaded_at >= (NOW() - INTERVAL 24 HOUR)', $q['sql']);
+        self::assertStringContainsString('uploaded_mtime', $q['sql']);
+        self::assertStringContainsString('uploaded_at >= (NOW() - INTERVAL 2 HOUR)', $q['sql']);
         self::assertSame([ClaimUpload::STATUS_SUCCESS], $q['binds']);
     }
 

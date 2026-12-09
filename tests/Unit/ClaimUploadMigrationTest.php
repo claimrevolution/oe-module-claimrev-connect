@@ -159,12 +159,54 @@ final class ClaimUploadMigrationTest extends TestCase
         self::assertSame([
             'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `uploaded_bytes` BIGINT DEFAULT NULL',
             'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `uploaded_sha256` CHAR(64) DEFAULT NULL',
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `uploaded_mtime` INT(11) DEFAULT NULL',
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `attempt_bytes` BIGINT DEFAULT NULL',
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `attempt_sha256` CHAR(64) DEFAULT NULL',
         ], $alters);
+    }
+
+    public function testEnsureColumnsSwallowsADuplicateColumnRaceAndRechecksBeforeTheNextColumn(): void
+    {
+        // Two workers both see every column missing and both ALTER; this
+        // worker loses the race for claim_token (MySQL error 1060) after the
+        // other worker has already added it and uploaded_bytes too.
+        ClaimRevStubState::$queryResults = [
+            [['column_name' => 'id']],
+            new \RuntimeException("Failed to execute statement. Error: 1060: Duplicate column name 'claim_token'"),
+            [['column_name' => 'claim_token'], ['column_name' => 'uploaded_bytes']],
+            true,
+            true,
+            true,
+            true,
+        ];
+
+        ClaimUploadMigration::ensureColumns();
+
+        $alters = array_values(array_filter(self::sqlLog(), static fn (string $s): bool => str_starts_with($s, 'ALTER TABLE')));
+        self::assertSame([
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `claim_token` VARCHAR(32) DEFAULT NULL',
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `uploaded_sha256` CHAR(64) DEFAULT NULL',
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `uploaded_mtime` INT(11) DEFAULT NULL',
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `attempt_bytes` BIGINT DEFAULT NULL',
+            'ALTER TABLE `mod_claimrev_uploads` ADD COLUMN `attempt_sha256` CHAR(64) DEFAULT NULL',
+        ], $alters, 'uploaded_bytes is not retried after the recheck shows the other worker already added it');
+    }
+
+    public function testEnsureColumnsRethrowsAGenuineAlterFailure(): void
+    {
+        ClaimRevStubState::$queryResults = [
+            [['column_name' => 'id']],
+            new \RuntimeException('Lock wait timeout exceeded'),
+        ];
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Lock wait timeout exceeded');
+        ClaimUploadMigration::ensureColumns();
     }
 
     public function testPrepareAddsColumnsToAnExistingTable(): void
     {
-        ClaimRevStubState::$queryResults = [[], true, true, true, '2026-12-09 10:00:00'];
+        ClaimRevStubState::$queryResults = [[], true, true, true, true, true, true, '2026-12-09 10:00:00'];
         self::assertTrue(ClaimUploadMigration::prepare());
         self::assertGreaterThan(-1, self::indexOf('ADD COLUMN `claim_token`'));
     }
@@ -247,7 +289,7 @@ final class ClaimUploadMigrationTest extends TestCase
     public function testRunAddsColumnsThenRepointsThenSeeds(): void
     {
         self::repointFacts(false, 4, []);
-        ClaimRevStubState::$queryResults = [[], true, true, true, '2026-12-09 10:00:00'];
+        ClaimRevStubState::$queryResults = [[], true, true, true, true, true, true, '2026-12-09 10:00:00'];
         ClaimUploadMigration::run();
         $columns = self::indexOf('information_schema.columns');
         $repoint = self::indexOf('SELECT require_once FROM background_services');

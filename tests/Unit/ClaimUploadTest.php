@@ -385,7 +385,7 @@ final class ClaimUploadTest extends TestCase
         ClaimUpload::run(static fn (): ClaimRevApi => throw new \LogicException('not reached'));
 
         $q = ClaimRevStubState::$queries[self::indexOf('INSERT IGNORE INTO mod_claimrev_uploads')];
-        self::assertNull($q['binds'][2], 'no previous discovery: the plain 30-day window');
+        self::assertNull($q['binds'][array_key_last($q['binds'])], 'no previous discovery: the plain 30-day window');
         self::assertSame('2026-12-09 12:00:00', $db->state[AutomationState::UPLOADS_LAST_DISCOVERY]);
     }
 
@@ -408,7 +408,7 @@ final class ClaimUploadTest extends TestCase
         ClaimUpload::run(static fn (): ClaimRevApi => throw new \LogicException('not reached'));
 
         $q = ClaimRevStubState::$queries[self::indexOf('INSERT IGNORE INTO mod_claimrev_uploads')];
-        self::assertSame('2026-12-09 11:50:00', $q['binds'][2]);
+        self::assertSame('2026-12-09 11:50:00', $q['binds'][array_key_last($q['binds'])]);
         self::assertSame('2026-12-09 12:00:00', $db->state[AutomationState::UPLOADS_LAST_DISCOVERY]);
     }
 
@@ -470,8 +470,11 @@ final class ClaimUploadTest extends TestCase
         ClaimUpload::run(static fn (): ClaimRevApi => $first->api);
         self::assertSame(ClaimUpload::STATUS_SUCCESS, $db->rows[1]['status']);
 
-        // Core writes a second batch under the same filename.
+        // Core writes a second batch under the same filename. The changed-file
+        // check runs on the same 5-minute cadence as discovery, so the clock
+        // has to move on for the second run to look again.
         $this->writeEdi('claim1.txt', self::X12 . "ISA*00*MORE~IEA*1*000000002~");
+        $db->now = '2026-12-09 12:05:00';
         $second = MockApiFactory::withJson([]);
         ClaimUpload::run(static fn (): ClaimRevApi => $second->api);
 
