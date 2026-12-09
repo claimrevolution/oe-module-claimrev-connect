@@ -44,7 +44,8 @@ class ClaimRevModuleSetup
     public static function partnerId(): int
     {
         return TypeCoerce::asInt(QueryUtils::fetchSingleValue(
-            'SELECT id FROM x12_partners WHERE name = ? LIMIT 1',
+            // Names are not unique: always the same (lowest id) row.
+            'SELECT id FROM x12_partners WHERE name = ? ORDER BY id LIMIT 1',
             'id',
             [self::partnerName()]
         ));
@@ -321,6 +322,13 @@ class ClaimRevModuleSetup
                 self::SERVICE_DIR . 'ClaimRev_Watchdog_Service.php',
                 20,
                 50
+            ),
+            $service(
+                'ClaimRev_Elig_Sweep',
+                'ClaimRev Eligibility Sweep',
+                'start_eligibility_sweep',
+                self::SERVICE_DIR . 'Eligibility_Sweep_Service.php',
+                1440
             ),
             // Same values as table.sql: both tick every 5 minutes and gate
             // themselves on their own on/off switch and interval setting.

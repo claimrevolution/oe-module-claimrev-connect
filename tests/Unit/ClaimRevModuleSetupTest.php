@@ -68,7 +68,7 @@ final class ClaimRevModuleSetupTest extends TestCase
         $names = array_column(ClaimRevModuleSetup::backgroundServiceDefinitions(), 'name');
         self::assertSame(
             ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive', 'ClaimRev_Notifications',
-                'ClaimRev_Watchdog', 'ClaimRev_Auto_Bill', 'ClaimRev_Auto_Post'],
+                'ClaimRev_Watchdog', 'ClaimRev_Elig_Sweep', 'ClaimRev_Auto_Bill', 'ClaimRev_Auto_Post'],
             $names
         );
         self::assertCount(count($names), \ClaimRevStubState::$queries);
@@ -96,6 +96,34 @@ final class ClaimRevModuleSetupTest extends TestCase
         );
         $watchdog = \ClaimRevStubState::$queries[4]['binds'];
         self::assertSame(['ClaimRev_Watchdog', 20, 50], [$watchdog[0], $watchdog[4], $watchdog[5]]);
+        // Same values as table.sql's row, so Set Defaults restores it too.
+        self::assertSame(
+            ['ClaimRev_Elig_Sweep', 'ClaimRev Eligibility Sweep', 'start_eligibility_sweep',
+                '/interface/modules/custom_modules/oe-module-claimrev-connect/src/Eligibility_Sweep_Service.php', 1440, 100, 1],
+            \ClaimRevStubState::$queries[5]['binds']
+        );
+    }
+
+    public function testEveryServiceTableSqlCreatesIsDefined(): void
+    {
+        $sql = (string) file_get_contents(dirname(__DIR__, 2) . '/table.sql');
+        preg_match_all("/^\('(ClaimRev_\w+)', '([^']*)', \d, \d, '[^']*', (\d+), '(\w+)', '([^']+)', (\d+)\)/m", $sql, $rows, PREG_SET_ORDER);
+        self::assertNotEmpty($rows);
+        $defs = [];
+        foreach (ClaimRevModuleSetup::backgroundServiceDefinitions() as $def) {
+            $defs[$def['name']] = [$def['title'], $def['executeInterval'], $def['function'], $def['requireOnce'], $def['sortOrder']];
+        }
+        foreach ($rows as [, $name, $title, $interval, $function, $requireOnce, $sortOrder]) {
+            self::assertArrayHasKey($name, $defs, "$name is in table.sql but Set Defaults would not restore it");
+            self::assertSame([$title, (int) $interval, $function, $requireOnce, (int) $sortOrder], $defs[$name], $name);
+        }
+    }
+
+    public function testThePartnerLookupIsDeterministicWhenNamesRepeat(): void
+    {
+        // x12_partners.name is not unique; always pick the same (lowest id) row.
+        ClaimRevModuleSetup::partnerId();
+        self::assertStringContainsString('ORDER BY id LIMIT 1', \ClaimRevStubState::$queries[0]['sql']);
     }
 
     /**

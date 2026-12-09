@@ -409,7 +409,11 @@ $checklistBadges = [
                                                 <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
                                             </form>
                                         <?php } elseif (isset($checklistFix['href'])) { ?>
-                                            <a href="<?php echo attr($checklistFix['href']); ?>" class="btn btn-outline-secondary btn-sm"><?php echo text(xl($checklistFix['label'])); ?></a>
+                                            <?php if (str_starts_with($checklistFix['href'], '#')) { ?>
+                                                <a href="<?php echo attr($checklistFix['href']); ?>" class="btn btn-outline-secondary btn-sm"><?php echo text(xl($checklistFix['label'])); ?></a>
+                                            <?php } else { ?>
+                                                <a href="<?php echo attr($checklistFix['href']); ?>" onclick="top.restoreSession()" class="btn btn-outline-secondary btn-sm"><?php echo text(xl($checklistFix['label'])); ?></a>
+                                            <?php } ?>
                                         <?php } ?>
                                     </div>
                                 <?php } ?>
