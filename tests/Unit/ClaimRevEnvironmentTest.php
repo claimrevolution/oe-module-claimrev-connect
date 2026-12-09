@@ -115,6 +115,104 @@ final class ClaimRevEnvironmentTest extends TestCase
         self::assertSame('S', $GLOBALS[GlobalConfig::CONFIG_OPTION_ENVIRONMENT]);
     }
 
+    // --- switch guards -------------------------------------------------------
+
+    /** @param array<string, string> $globals */
+    private static function config(array $globals = []): GlobalConfig
+    {
+        return new GlobalConfig($globals + [GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'P']);
+    }
+
+    /** @return array<string, string> */
+    private static function clientCredentials(): array
+    {
+        return [
+            GlobalConfig::CONFIG_OPTION_CLIENTID => 'client',
+            GlobalConfig::CONFIG_OPTION_CLIENTSECRET => (new CryptoGen())->encryptStandard('secret'),
+        ];
+    }
+
+    /** @return array<string, string> */
+    private static function customUrls(bool $zitadel, bool $b2c): array
+    {
+        $urls = [GlobalConfig::CONFIG_OPTION_DEV_API_URL => 'https://api.example.test'];
+        if ($zitadel) {
+            $urls[GlobalConfig::CONFIG_OPTION_DEV_ZITADEL_AUTHORITY] = 'https://auth.example.test';
+            $urls[GlobalConfig::CONFIG_OPTION_DEV_ZITADEL_PROJECT] = '42';
+        }
+        if ($b2c) {
+            $urls[GlobalConfig::CONFIG_OPTION_DEV_AUTHORITY] = 'https://login.example.test/token';
+            $urls[GlobalConfig::CONFIG_OPTION_DEV_SCOPE] = 'api://example/.default';
+        }
+        return $urls;
+    }
+
+    public function testAnEnvironmentWithAKeyCanBeSwitchedTo(): void
+    {
+        $this->tables->putKey('S', (new CryptoGen())->encryptStandard(TestKeys::keyFileJson()));
+
+        self::assertNull(ClaimRevEnvironment::switchBlocker('S', self::config()));
+    }
+
+    public function testAnEnvironmentWithoutAKeyOrClientCredentialsIsRefused(): void
+    {
+        self::assertSame(ClaimRevEnvironment::BLOCKED_NO_CREDENTIALS, ClaimRevEnvironment::switchBlocker('S', self::config()));
+        self::assertSame(
+            ClaimRevEnvironment::BLOCKED_NO_CREDENTIALS,
+            ClaimRevEnvironment::switchBlocker('S', self::config([GlobalConfig::CONFIG_OPTION_CLIENTID => 'client'])),
+            'a Client ID alone is not enough'
+        );
+    }
+
+    public function testAnEnvironmentWithoutAKeyIsAllowedOnClientCredentials(): void
+    {
+        self::assertNull(ClaimRevEnvironment::switchBlocker('S', self::config(self::clientCredentials())));
+    }
+
+    public function testCustomWithAKeyNeedsItsZitadelInstance(): void
+    {
+        $this->tables->putKey('D', (new CryptoGen())->encryptStandard(TestKeys::keyFileJson()));
+
+        self::assertSame(
+            ClaimRevEnvironment::BLOCKED_CUSTOM_NOT_CONFIGURED,
+            ClaimRevEnvironment::switchBlocker('D', self::config(self::customUrls(false, true)))
+        );
+        self::assertSame(
+            ClaimRevEnvironment::BLOCKED_CUSTOM_NOT_CONFIGURED,
+            ClaimRevEnvironment::switchBlocker('D', self::config([GlobalConfig::CONFIG_OPTION_DEV_ZITADEL_AUTHORITY => 'https://auth.example.test', GlobalConfig::CONFIG_OPTION_DEV_ZITADEL_PROJECT => '42'])),
+            'and its API URL'
+        );
+        self::assertNull(ClaimRevEnvironment::switchBlocker('D', self::config(self::customUrls(true, false))));
+    }
+
+    public function testCustomWithoutAKeyNeedsItsSignInUrlsAndClientCredentials(): void
+    {
+        self::assertSame(
+            ClaimRevEnvironment::BLOCKED_CUSTOM_NOT_CONFIGURED,
+            ClaimRevEnvironment::switchBlocker('D', self::config(self::customUrls(true, false) + self::clientCredentials()))
+        );
+        self::assertSame(
+            ClaimRevEnvironment::BLOCKED_NO_CREDENTIALS,
+            ClaimRevEnvironment::switchBlocker('D', self::config(self::customUrls(false, true)))
+        );
+        self::assertNull(ClaimRevEnvironment::switchBlocker('D', self::config(self::customUrls(false, true) + self::clientCredentials())));
+    }
+
+    public function testTheGuardNeverWrites(): void
+    {
+        ClaimRevEnvironment::switchBlocker('S', self::config());
+        ClaimRevEnvironment::switchBlocker('d', self::config());
+
+        self::assertSame([], $this->tables->globals);
+        self::assertArrayNotHasKey(GlobalConfig::CONFIG_OPTION_ENVIRONMENT, \ClaimRevStubState::$globals);
+    }
+
+    public function testTheGuardRefusesAnUnknownEnvironment(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        ClaimRevEnvironment::switchBlocker('X', self::config());
+    }
+
     public function testEnvironmentNames(): void
     {
         self::assertSame('Staging', ClaimRevEnvironment::name('S'));

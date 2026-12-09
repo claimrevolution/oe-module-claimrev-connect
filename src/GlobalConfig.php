@@ -92,9 +92,12 @@ class GlobalConfig
         if ($environment === null || $environment === '') {
             return false;
         }
-        if ($this->usesZitadel()) {
-            return true;
-        }
+        return $this->usesZitadel() || $this->hasClientCredentials();
+    }
+
+    /** True when the B2C Client ID and Client Secret globals are both set (not that they are right). */
+    public function hasClientCredentials(): bool
+    {
         foreach ([self::CONFIG_OPTION_CLIENTID, self::CONFIG_OPTION_CLIENTSECRET] as $key) {
             $value = $this->getGlobalSetting($key);
             if ($value === null || $value === '') {
@@ -102,6 +105,14 @@ class GlobalConfig
             }
         }
         return true;
+    }
+
+    /** This configuration as if $environment were the active environment; this one is unchanged. */
+    public function withEnvironment(string $environment): self
+    {
+        $config = clone $this;
+        $config->globalsArray[self::CONFIG_OPTION_ENVIRONMENT] = $environment;
+        return $config;
     }
 
     /**
@@ -229,8 +240,7 @@ class GlobalConfig
      */
     public function zitadelInstanceFor(string $environment): array
     {
-        $config = clone $this;
-        $config->globalsArray[self::CONFIG_OPTION_ENVIRONMENT] = $environment;
+        $config = $this->withEnvironment($environment);
         return ['authority' => $config->getZitadelAuthority(), 'projectId' => $config->getZitadelProjectId()];
     }
 

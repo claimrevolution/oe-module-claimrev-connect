@@ -27,6 +27,11 @@ final class ClaimRevEnvironment
     /** Every environment, in display order. */
     public const CODES = ['P', 'S', 'D'];
 
+    /** switchBlocker(): no key there, and no Client ID / Client Secret to fall back to. */
+    public const BLOCKED_NO_CREDENTIALS = 'no_credentials';
+    /** switchBlocker(): Custom (D) is missing the URL overrides its sign-in needs. */
+    public const BLOCKED_CUSTOM_NOT_CONFIGURED = 'custom_not_configured';
+
     /** The environment code for $env (case and surrounding spaces ignored), or null when it is not one. */
     public static function canonical(mixed $env): ?string
     {
@@ -60,8 +65,47 @@ final class ClaimRevEnvironment
     }
 
     /**
+     * Why switching to $env would leave the module unable to sign in, or null
+     * when it can. Checks only what is configured, not whether it works: a key
+     * stored for $env, else the Client ID and Client Secret globals (which
+     * must then belong to $env); for Custom (D), also the URL overrides that
+     * kind of sign-in needs. Reads only.
+     *
+     * @return self::BLOCKED_*|null
+     * @throws \InvalidArgumentException for an unknown environment
+     */
+    public static function switchBlocker(string $env, GlobalConfig $config): ?string
+    {
+        $code = self::canonical($env);
+        if ($code === null) {
+            throw new \InvalidArgumentException("Unknown ClaimRev environment '{$env}'.");
+        }
+        $hasKey = ZitadelKeyStore::hasKey($code);
+        $target = $config->withEnvironment($code);
+        if ($code === 'D') {
+            try {
+                $target->getApiServer();
+                if ($hasKey) {
+                    $target->zitadelInstanceFor($code);
+                } else {
+                    $target->getClientAuthority();
+                    $target->getClientScope();
+                }
+            } catch (ModuleNotConfiguredException) {
+                return self::BLOCKED_CUSTOM_NOT_CONFIGURED;
+            }
+        }
+        if (!$hasKey && !$target->hasClientCredentials()) {
+            return self::BLOCKED_NO_CREDENTIALS;
+        }
+        return null;
+    }
+
+    /**
      * Make $env the active environment: core's globals table for later
      * requests, and $GLOBALS / OEGlobalsBag for the rest of this one.
+     *
+     * Callers check switchBlocker() first; this only writes.
      *
      * @throws \InvalidArgumentException for an unknown environment
      */
