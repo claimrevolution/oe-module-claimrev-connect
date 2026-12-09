@@ -101,6 +101,47 @@ identity provider:
 `oe_claimrev_config_portal_url`, `oe_claimrev_config_dev_api_url`,
 `oe_claimrev_config_dev_scope`, `oe_claimrev_config_dev_authority`.
 
+### Network requirements
+
+The OpenEMR server itself (PHP, including its background services) must
+be able to make outbound HTTPS connections (port 443) to the ClaimRev
+hosts for its environment. If its outbound firewall only allows listed
+hosts, add these:
+
+| Environment | Sign-in with a ZITADEL key | Sign-in with Client ID / Secret | API |
+| --- | --- | --- | --- |
+| Production (P) | `auth.claimrev.com` | `portalclaimrev.b2clogin.com` | `api.claimrev.com` |
+| Staging (S) | `auth-staging.claimrev.com` | `stagingclaimrevcom.b2clogin.com` | `testapi.claimrev.com` |
+
+A site needs its environment's API host and the sign-in host for the way
+it signs in (a site switching from Client ID / Secret to a ZITADEL key
+needs both while it switches). Custom (D) uses the hosts in its URL
+overrides. The values come from `GlobalConfig::URL_CONFIGS`.
+
+- **Allowlist by hostname, not IP address.** The addresses behind these
+  names are cloud-hosted and change without notice.
+- The portal hosts (`portal.claimrev.com`, `testportal.claimrev.com`) are
+  only opened by users' browsers (claim editor links); the server never
+  connects to them.
+- A proxy or firewall that inspects HTTPS (re-signs certificates) breaks
+  sign-in unless the server trusts its CA; exempt the hosts above from
+  inspection, or keep the server's CA bundle current.
+- Behind a proxy, set `HTTPS_PROXY` (and `NO_PROXY` for local hosts) in
+  the web server's and cron's environment; the module's HTTP client uses
+  them.
+
+**Check network** (Setup checklist, and the Connectivity tab, which can
+also check every environment) tests each host: a DNS lookup, then one
+plain HTTPS request to a harmless URL (the sign-in service's OpenID
+discovery document, the API's base URL). It never sends a key, secret or
+token. Each host is reported as reachable, DNS lookup failed, blocked
+(connection refused or timed out: most likely an outbound firewall), TLS
+failed (HTTPS inspection or an outdated CA bundle) or error, with the IP
+addresses it resolved to and the proxy variables PHP sees (credentials
+masked). When saving a key or **Test connection** fails, the module runs
+the same check and the error names the host it couldn't reach, or says
+the network is not what is blocking ClaimRev.
+
 ---
 
 ## Background services

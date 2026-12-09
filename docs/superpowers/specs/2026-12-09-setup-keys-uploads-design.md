@@ -399,8 +399,9 @@ Where the build adds to or differs from the design above:
   for Client ID + Secret (`GlobalConfig::hasClientCredentials()`) when no other environment has a key.
   With Client ID + Secret and a key stored only for another environment, it warns and names it (Use this
   environment). Neither is `fail`, and names any other environment that has a key.
-- **ClaimRev X12 partner** uses `ClaimRevModuleSetup::doesPartnerExists()`, the same as the partner card
-  below it; the fix links to that card (`#claimrev-partner`).
+- **ClaimRev X12 partner** uses `ClaimRevModuleSetup::partnerId()` (> 0), the lookup behind
+  `doesPartnerExists()` (the partner card below it) and `AutoBillFacts::claimRevPartnerId()` (Part 4);
+  the fix links to that card (`#claimrev-partner`).
 - **Partner SFTP credentials.** Fail when `uploads_repoint_blocked` is non-empty (shows the reason; fix
   links to core's X12 Partners page while the credentials are still set, else **Run Upgrade**). Warn when
   the partner (`AutoBillFacts::claimRevPartnerId()`) has an `x12_sftp_host` or `x12_sftp_login`. `info`
@@ -428,6 +429,105 @@ Where the build adds to or differs from the design above:
   Tracker page. Before Run Upgrade the table is missing, so this row shows Couldn't check and the
   database row says Run Upgrade.
 - The keys card and the partner card got ids (`claimrev-keys`, `claimrev-partner`) for the fix links.
+
+---
+
+## Part 4: Network check
+
+### Problem
+
+A customer loaded a ZITADEL key and OpenEMR couldn't get a token. Their server's outbound firewall
+only allowed listed hosts; once ClaimRev's hosts were allowlisted it worked. The module only said the
+token request failed, so support assumed something was badly broken. The module has to tell "this
+server can't reach ClaimRev" apart from "it reached ClaimRev and ClaimRev rejected the key".
+
+### Design (as built, 2.3.0)
+
+- **`NetworkCheck`** (pure classification plus an injected Guzzle client, DNS resolver and `getenv`,
+  so every path is unit tested with a `MockHandler`).
+  - **Targets.** `targetsFor($config, $env, $usesKey)`: the sign-in authority the environment uses
+    (ZITADEL `zitadelInstanceFor`/`getZitadelAuthority()` when it has a key, else the B2C token URL's
+    host) and the API server (`getApiServer()`). `allTargets()`: both sign-in kinds and the API for
+    every built-in environment (P, S), one entry per host with the environments that use it. A URL
+    that isn't configured (Custom (D) without its overrides) is left out.
+  - **Per host, stopping at the first failure:** (a) DNS, `gethostbynamel()` (IPv6 via
+    `dns_get_record(DNS_AAAA)` when there is no A record), the addresses recorded; no address is
+    `dns_failed`, except behind a proxy (`HTTPS_PROXY`/`ALL_PROXY` set), where the proxy resolves
+    names and the request is tried anyway. (b) One `GET` with `connect_timeout` 5, `timeout` 8,
+    `http_errors` false, no redirects, to a harmless URL: the authority's
+    `/.well-known/openid-configuration` (for B2C the policy's
+    `.../v2.0/.well-known/openid-configuration`, never the token endpoint), the API's base URL. No key,
+    secret, token or Authorization header is ever sent. Any HTTP response is `reachable` (status code
+    recorded).
+  - **Classification** of a transport failure by cURL errno from `getHandlerContext()['errno']`
+    (or the `cURL error N` in the message when a handler gave no context): 5, 6 → `dns_failed`;
+    7, 28 → `blocked` (refused / timed out: an outbound firewall); 35, 51, 53, 54, 58, 59, 60, 64, 66,
+    77, 80, 82, 83, 90, 91 → `tls_failed` (HTTPS inspection, outdated CA bundle); anything else →
+    `error`. Without an errno, only a `ConnectException` is classified from its text.
+  - **Result** per host: host, port, purpose (`zitadel`/`b2c`/`api`), environments, URL, status, IPs,
+    HTTP status, errno, error text (one line, at most 200 characters). `describe()` rebuilds the
+    plain-English message and fix from those facts, e.g. "This server can't connect to
+    auth.claimrev.com on port 443 (connection timed out). Its outbound firewall is probably blocking
+    it." / "Allow outbound HTTPS (443) from this server to the hosts listed below. Allowlist by
+    hostname; the IP addresses can change."
+  - **`diagnosis(results)`**: one paragraph for an error message: a sentence per unreachable host
+    ("Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall."), then each
+    distinct fix once (the blocked fix names the hosts); or, when every host answered, "This server
+    reached …, so the network is not blocking ClaimRev; the problem is in the request itself (the key
+    or the Client ID / Secret) or on ClaimRev's side."
+  - **Known failures.** `run(..., $knownFailures)` reuses exceptions from requests that just failed:
+    a target whose host a failure's request was for is not asked again (a transport failure is
+    classified as is; an HTTP error response means reachable). So a blocked host costs one timeout,
+    not two, while a person waits. `checkEnvironmentAfter()` and `diagnoseFailure()` wrap this for a
+    failed sign-in or API call; `diagnoseFailure()` only runs for failures the network could explain
+    (`worthChecking()`: `ClaimRevAuthenticationException`, `ClaimRevApiException` or a Guzzle exception
+    in the chain, not missing settings or a bad key file), stores the run, and never throws.
+  - **Proxy.** `HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms as PHP
+    sees them, `user:pass@` masked to `***@`; a lowercase variable with its uppercase twin's value
+    (Windows `getenv` is case-insensitive) is listed once.
+  - **Stored** as JSON `{scope, at, results, proxy}` under AutomationState `setup_last_network_check`
+    (scope is the environment code or `all`). Messages aren't stored. `mod_claimrev_automation_state.value`
+    is widened from `VARCHAR(255)` to `TEXT` by table.sql (`#IfNotColumnType ... TEXT`), which the
+    existing 300-character connection-test message also needed.
+- **Key save.** `ZitadelEnvironmentCheck::probe()` keeps its transport failures (`failures()`).
+  `ZitadelKeyEnrollment` takes an optional `NetworkCheck`; for `UNREACHABLE` (Detect found no instance
+  it could reach; only the unreachable environments' ZITADEL hosts are checked) and
+  `SAVED_UNVERIFIED` (the chosen instance didn't answer, e.g. a 503, which the check then shows as
+  reachable) the result carries `network`, the diagnosis. Accepted and rejected keys run no check.
+  The setup.php save handler appends it to the message, and when the post-save
+  `getDefaultAccount()` fails it runs `diagnoseFailure()` for the active environment.
+- **Test connection.** `SetupConnectionCheck::run()` takes a diagnose callback, called only on
+  failure (one that throws is ignored), and stores its text as `network` (older stored results read
+  as ''). setup.php passes `diagnoseFailure()` for the active environment and how it signs in.
+- **Setup checklist: Network** (second row). From the stored run, judged on the hosts the active
+  environment uses (`resultsFor()`), so an all-environments run counts: pass when all reachable
+  (lists the hosts and the proxy), fail with `diagnosis()` plus the reachable hosts, unknown when never
+  run or the last run didn't cover the active environment. Its fix, and a card-header button, is
+  **Check network** (POST `checkNetwork` + CSRF), which checks the active environment's hosts and
+  stores the run. Gathering the checklist still never makes a request. A failed Sign-in row also
+  shows the `network` text.
+- **Connectivity tab** (`public/debug-info.php`, acct/bill): a Network card with **Check network**
+  (active environment) and **Check all environments** (POST + CSRF), a table per host
+  (`ConnectivityInfo::networkRows()`: host, used for, environments, result badge, IPs, HTTP status,
+  message and fix) and the proxy variables; with no POST it shows the last stored run. Everything is
+  escaped with `text()`/`attr()`. (The page's existing Client Connection card still signs in on load,
+  as before.)
+- **README "Network requirements"**: the hosts per environment and sign-in kind from `URL_CONFIGS`,
+  portal hosts are browser-only, allowlist by hostname, HTTPS inspection and proxy notes.
+
+### Also fixed alongside
+
+- **Set Defaults on 7.0.2 / 8.0.x.** `BackgroundServiceRegistry` exists only from 8.1.0 (absent at
+  `v7_0_2` and `v8_0_0`). `createBackGroundServices()` now uses it when `class_exists()`, else runs its
+  upsert directly: `INSERT ... ON DUPLICATE KEY UPDATE` title, function, require_once,
+  execute_interval, sort_order, never `active` (`name` is `background_services`' primary key on every
+  version). The definitions are one list (`backgroundServiceDefinitions()`). The Set Defaults handler
+  catches and shows an error.
+- **One partner lookup.** `ClaimRevModuleSetup::partnerName()` (X12 Partner Name, `ClaimRev` when
+  empty) and `partnerId()`; `doesPartnerExists()` and `AutoBillFacts::claimRevPartnerId()` both use
+  it, so the Setup card can no longer say "no partner" (it matched the raw, possibly empty, global)
+  while auto-bill found one. The checklist reads the partner id once and derives `partnerExists`
+  from it.
 
 ---
 
