@@ -91,6 +91,21 @@ if ($networkRun === null && $networkError === '') {
         error_log('ClaimRev Connect: loading the last network check failed: ' . $e->getMessage());
     }
 }
+// Never wait out a sign-in to a host the network check just found blocked,
+// and never sign in on the Check network POST itself.
+$signInSkip = '';
+try {
+    $skipEnvironment = ClaimRevEnvironment::active();
+    $signInSkip = ConnectivityInfo::signInSkipReason(
+        $networkRun,
+        $skipEnvironment,
+        ZitadelKeyStore::hasKey($skipEnvironment),
+        time(),
+        ModuleInput::isPostRequest() && ModuleInput::postString('action') === 'check_network'
+    );
+} catch (\Throwable $e) {
+    error_log('ClaimRev Connect: deciding whether to sign in on the Connectivity tab failed: ' . $e->getMessage());
+}
 $networkBadges = [
     NetworkCheck::REACHABLE => 'badge-success',
     NetworkCheck::DNS_FAILED => 'badge-danger',
@@ -113,7 +128,7 @@ $installedVersion = Bootstrap::MODULE_VERSION;
     <body class="body_top">
         <div class="container-fluid">
             <?php require '../templates/navbar.php'; ?>
-            <?php $connectivityInfo = new ConnectivityInfo(); ?>
+            <?php $connectivityInfo = new ConnectivityInfo($signInSkip); ?>
             <div class="card mt-3">
                 <div class="card-header">
                     <h5 class="mb-0"><?php echo xlt("Client Connection Information"); ?></h5>
@@ -126,8 +141,12 @@ $installedVersion = Bootstrap::MODULE_VERSION;
                         <li><?php echo xlt("Client ID");?>: <?php echo text($connectivityInfo->clientId); ?></li>
                         <li><?php echo xlt("Client Scope");?>: <?php echo text($connectivityInfo->client_scope); ?></li>
                         <li><?php echo xlt("API Server");?>: <?php echo text($connectivityInfo->api_server); ?></li>
-                        <li><?php echo xlt("Default Account");?>: <?php echo text($connectivityInfo->defaultAccount); ?></li>
-                        <li><?php echo xlt("Token");?>: <?php echo $connectivityInfo->hasToken ? xlt("Yes") : xlt("No"); ?></li>
+                        <?php if ($connectivityInfo->signInSkipped !== '') { ?>
+                            <li><?php echo xlt("Sign-in");?>: <?php echo xlt($connectivityInfo->signInSkipped); ?></li>
+                        <?php } else { ?>
+                            <li><?php echo xlt("Default Account");?>: <?php echo text($connectivityInfo->defaultAccount); ?></li>
+                            <li><?php echo xlt("Token");?>: <?php echo $connectivityInfo->hasToken ? xlt("Yes") : xlt("No"); ?></li>
+                        <?php } ?>
                     </ul>
                     <?php if ($connectivityInfo->environmentHint !== '' || $connectivityInfo->authError !== '') { ?>
                         <div class="alert alert-danger mt-3 mb-0">

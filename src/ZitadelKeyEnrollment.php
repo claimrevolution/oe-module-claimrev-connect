@@ -20,6 +20,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector;
 
+use OpenEMR\BC\ServiceContainer;
 use SensitiveParameter;
 
 final class ZitadelKeyEnrollment
@@ -69,9 +70,11 @@ final class ZitadelKeyEnrollment
                     $found['statuses'],
                     static fn (string $status): bool => $status === ZitadelEnvironmentCheck::UNREACHABLE
                 ));
-                return $unreachable === []
-                    ? new ZitadelKeyEnrollmentResult(self::NOT_ACCEPTED)
-                    : new ZitadelKeyEnrollmentResult(self::UNREACHABLE, null, null, $this->diagnose($unreachable, $config));
+                if ($unreachable === []) {
+                    return new ZitadelKeyEnrollmentResult(self::NOT_ACCEPTED);
+                }
+                [$network, $blocked] = $this->diagnose($unreachable, $config);
+                return new ZitadelKeyEnrollmentResult(self::UNREACHABLE, null, null, $network, $blocked);
             }
             ZitadelKeyStore::saveKeyFile($json, $found['environment']);
             return new ZitadelKeyEnrollmentResult(self::SAVED, $found['environment']);
@@ -92,20 +95,24 @@ final class ZitadelKeyEnrollment
         if ($status === ZitadelEnvironmentCheck::ACCEPTED) {
             return new ZitadelKeyEnrollmentResult(self::SAVED, $choice);
         }
-        return new ZitadelKeyEnrollmentResult(self::SAVED_UNVERIFIED, $choice, null, $this->diagnose([$choice], $config));
+        [$network, $blocked] = $this->diagnose([$choice], $config);
+        return new ZitadelKeyEnrollmentResult(self::SAVED_UNVERIFIED, $choice, null, $network, $blocked);
     }
 
     /**
      * Why these environments' sign-in services could not be reached
-     * (NetworkCheck::diagnosis()), reusing the probes' own failures. Never
+     * (NetworkCheck::diagnosis()), reusing the probes' own failures, and
+     * whether a sign-in host is unreachable (NetworkCheck::signInBlocked()).
+     * The run is stored so the Setup checklist's Network row shows it. Never
      * throws: it only adds detail to an outcome that is already decided.
      *
      * @param list<string> $environments
+     * @return array{0: string, 1: bool}
      */
-    private function diagnose(array $environments, GlobalConfig $config): string
+    private function diagnose(array $environments, GlobalConfig $config): array
     {
         if ($this->network === null) {
-            return '';
+            return ['', false];
         }
         try {
             $targets = [];
@@ -118,9 +125,14 @@ final class ZitadelKeyEnrollment
             }
             $scope = count($environments) === 1 ? $environments[0] : NetworkCheck::SCOPE_ALL;
             $run = $this->network->run($targets, $scope, date('Y-m-d H:i:s'), $this->check->failures());
-            return NetworkCheck::diagnosis($run['results']);
         } catch (\Throwable) {
-            return '';
+            return ['', false];
         }
+        try {
+            NetworkCheck::save($run);
+        } catch (\Throwable $e) {
+            ServiceContainer::getLogger()->warning('ClaimRev network check could not be saved', ['exception' => $e]);
+        }
+        return [NetworkCheck::diagnosis($run['results']), NetworkCheck::signInBlocked($run['results'])];
     }
 }

@@ -92,7 +92,8 @@ if (ModuleInput::isPostRequest()) {
         $testConfig = new GlobalConfig($globalsForTest);
         $testEnvironment = ClaimRevEnvironment::active();
         $tested = SetupConnectionCheck::run(
-            static fn (): array => ClaimRevApi::makeFromGlobals()->getDefaultAccount(),
+            // Interactive: a blackholed host fails in seconds, not half a minute.
+            static fn (): array => ClaimRevApi::makeFromGlobals(true)->getDefaultAccount(),
             $testEnvironment,
             date('Y-m-d H:i:s'),
             // A failed test checks this environment's hosts, so the message says whether the network is to blame.
@@ -173,10 +174,17 @@ if (ModuleInput::isPostRequest()) {
             } elseif ($enrolled->environment !== $activeEnvironment) {
                 $actionMessage = xlt("ZITADEL key saved for") . ' ' . $savedName . '. '
                     . xlt("The module is using another environment. Click Use this environment to switch to it.");
+            } elseif ($enrolled->outcome === ZitadelKeyEnrollment::SAVED_UNVERIFIED && $enrolled->networkBlocked) {
+                // The network check already found the sign-in host unreachable (and stored it for the
+                // checklist): signing in now would only wait out the same failure. Say why, once.
+                $errorMessage = xlt("ZITADEL key saved for") . ' ' . $savedName . ', '
+                    . xlt("but its sign-in service could not be reached, so the key was not checked. Fix the network, then click Test connection.")
+                    . ($enrolled->network !== '' ? '<br><small>' . text($enrolled->network) . '</small>' : '');
             } else {
+                // The enrollment's own network note (sign-in host reachable) is superseded by the check
+                // below, which covers the API host too; showing both would say the same thing twice.
                 $unverified = $enrolled->outcome === ZitadelKeyEnrollment::SAVED_UNVERIFIED
-                    ? '<br><small>' . xlt("Its sign-in service could not be reached to check the key first.")
-                        . ($enrolled->network !== '' ? ' ' . text($enrolled->network) : '') . '</small>'
+                    ? '<br><small>' . xlt("Its sign-in service could not be reached to check the key first.") . '</small>'
                     : '';
                 // After a failed sign-in or connection test: is the network to blame? ('' when it can't be.)
                 $networkHint = static function (\Throwable $e) use ($keyConfig, $activeEnvironment): string {
@@ -185,7 +193,7 @@ if (ModuleInput::isPostRequest()) {
                 };
                 // Prove the key end to end: token from ZITADEL, then an authenticated API call.
                 try {
-                    ClaimRevApi::makeFromGlobals()->getDefaultAccount();
+                    ClaimRevApi::makeFromGlobals(true)->getDefaultAccount();
                     $actionMessage = xlt("ZITADEL key saved for") . ' ' . $savedName . ' ' . xlt("and the connection to ClaimRev was verified.") . $unverified;
                 } catch (ClaimRevAuthenticationException $e) {
                     $errorMessage = xlt("ZITADEL key saved, but signing in to ClaimRev with it failed.") . $unverified

@@ -66,6 +66,44 @@ class ConnectivityInfo
         return $rows;
     }
 
+    /** How long a stored network run that found the sign-in host blocked skips the sign-in. */
+    public const BLOCKED_SKIP_SECONDS = 600;
+
+    public const SKIP_SIGN_IN_BLOCKED = 'skipped: sign-in host unreachable (see Network)';
+    public const SKIP_SIGN_IN_NETWORK_CHECK = 'skipped while checking the network; reload the tab to sign in';
+
+    /**
+     * Why the Connectivity tab should not sign in on this load, or '' to
+     * sign in. A sign-in to a blocked host only waits out the same timeout:
+     * so never on the Check network POST (the person asked about the
+     * network), and not while the last stored run (under
+     * BLOCKED_SKIP_SECONDS old) found this environment's sign-in host
+     * unreachable. Pure: reads only its arguments.
+     *
+     * @param array<string, mixed>|null $run the last stored (or just-run) network check
+     * @param string $environment the active environment
+     * @param bool $usesKey the active environment signs in with a ZITADEL key
+     * @param int $now PHP-clock Unix time
+     * @param bool $networkCheckPost this load is the Check network POST
+     */
+    public static function signInSkipReason(?array $run, string $environment, bool $usesKey, int $now, bool $networkCheckPost): string
+    {
+        $typed = $run === null ? null : NetworkCheck::fromArray($run);
+        if ($typed !== null) {
+            $at = strtotime($typed['at']);
+            $purpose = $usesKey ? NetworkCheck::PURPOSE_ZITADEL : NetworkCheck::PURPOSE_B2C;
+            $signIn = array_values(array_filter(
+                NetworkCheck::resultsFor($typed, $environment),
+                static fn (array $result): bool => $result['purpose'] === $purpose
+            ));
+            $fresh = $at !== false && $now - $at >= 0 && $now - $at < self::BLOCKED_SKIP_SECONDS;
+            if (($fresh || $networkCheckPost) && NetworkCheck::signInBlocked($signIn)) {
+                return self::SKIP_SIGN_IN_BLOCKED;
+            }
+        }
+        return $networkCheckPost ? self::SKIP_SIGN_IN_NETWORK_CHECK : '';
+    }
+
     public string $identityProvider;
     /** The active ClaimRev environment, e.g. "Staging (S)"; keys are per environment. */
     public string $environment;
@@ -80,8 +118,13 @@ class ConnectivityInfo
     public string $authError = '';
     /** Set when the ZITADEL key belongs to a different environment than the configured one. */
     public string $environmentHint = '';
+    /** Why sign-in was not attempted on this load (signInSkipReason()); '' when it was. */
+    public string $signInSkipped = '';
 
-    public function __construct()
+    /**
+     * @param string $skipSignIn signInSkipReason()'s answer: when not '', no token is requested
+     */
+    public function __construct(string $skipSignIn = '')
     {
         $bootstrap = new Bootstrap(KernelCompat::resolve()->getEventDispatcher());
         $globalsConfig = $bootstrap->getGlobalConfig();
@@ -123,8 +166,16 @@ class ConnectivityInfo
         $clientSecret = $usesZitadel ? '' : $globalsConfig->getClientSecret();
         $this->client_secret = is_string($clientSecret) ? $clientSecret : '';
 
+        if ($skipSignIn !== '') {
+            $this->signInSkipped = $skipSignIn;
+            $this->hasToken = false;
+            $this->defaultAccount = '';
+            return;
+        }
+
         try {
-            $api = ClaimRevApi::makeFromGlobals();
+            // A person is waiting on this tab: connect within a few seconds.
+            $api = ClaimRevApi::makeFromGlobals(true);
             $this->hasToken = $api->canConnect();
             $account = $api->getDefaultAccount();
             $accountValue = $account['value'] ?? null;

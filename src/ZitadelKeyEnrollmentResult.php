@@ -24,12 +24,16 @@ final class ZitadelKeyEnrollmentResult
      * @param string|null $worksIn     for REJECTED: the built-in environment that does accept the key
      * @param string      $network     for UNREACHABLE and SAVED_UNVERIFIED: what the network check found
      *                                 (NetworkCheck::diagnosis()), '' when it was not run
+     * @param bool        $networkBlocked that network check found the sign-in host unreachable
+     *                                 (NetworkCheck::signInBlocked()), so signing in again now would
+     *                                 only wait out the same failure
      */
     public function __construct(
         public readonly string $outcome,
         public readonly ?string $environment = null,
         public readonly ?string $worksIn = null,
         public readonly string $network = '',
+        public readonly bool $networkBlocked = false,
     ) {
         $this->saved = in_array($outcome, [ZitadelKeyEnrollment::SAVED, ZitadelKeyEnrollment::SAVED_UNVERIFIED], true);
     }

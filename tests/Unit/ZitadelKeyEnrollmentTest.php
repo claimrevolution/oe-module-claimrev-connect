@@ -17,6 +17,7 @@ use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
+use OpenEMR\Modules\ClaimRevConnector\AutomationState;
 use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
 use OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException;
 use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
@@ -244,6 +245,25 @@ final class ZitadelKeyEnrollmentTest extends TestCase
         );
     }
 
+    public function testAChosenInstanceThatTimedOutIsSavedAsBlockedAndTheRunIsStored(): void
+    {
+        $result = $this->enrollmentWithNetwork([self::timedOut('auth.claimrev.com')])
+            ->enroll(TestKeys::keyFileJson(), 'P', self::config());
+
+        self::assertSame(ZitadelKeyEnrollment::SAVED_UNVERIFIED, $result->outcome);
+        self::assertTrue($result->networkBlocked, 'setup.php skips the post-save sign-in: it would only time out again');
+        self::assertSame([], $this->networkHistory);
+        $stored = null;
+        foreach (\ClaimRevStubState::$queries as $query) {
+            if (($query['binds'][0] ?? null) === AutomationState::SETUP_LAST_NETWORK_CHECK && str_starts_with($query['sql'], 'INSERT')) {
+                $stored = NetworkCheck::parse((string) $query['binds'][1]);
+            }
+        }
+        self::assertNotNull($stored, "the checklist's Network row shows what the key save found");
+        self::assertSame('P', $stored['scope']);
+        self::assertSame([NetworkCheck::BLOCKED], array_column($stored['results'], 'status'));
+    }
+
     public function testDetectChecksOnlyTheInstanceThatCouldNotBeReached(): void
     {
         $result = $this->enrollmentWithNetwork([self::timedOut('auth.claimrev.com'), self::rejected()])
@@ -266,6 +286,7 @@ final class ZitadelKeyEnrollmentTest extends TestCase
             (string) $this->networkHistory[0]['request']->getUri()
         );
         self::assertStringStartsWith('This server reached auth-staging.claimrev.com, so the network is not blocking ClaimRev', $result->network);
+        self::assertFalse($result->networkBlocked);
     }
 
     public function testAcceptedAndRejectedKeysRunNoNetworkCheck(): void
@@ -286,6 +307,7 @@ final class ZitadelKeyEnrollmentTest extends TestCase
             ->enroll(TestKeys::keyFileJson(), 'S', self::config());
         self::assertSame(ZitadelKeyEnrollment::SAVED_UNVERIFIED, $result->outcome);
         self::assertSame('', $result->network);
+        self::assertFalse($result->networkBlocked);
     }
 
     public function testAnInvalidKeyFileIsRejectedBeforeAnyNetworkCall(): void
