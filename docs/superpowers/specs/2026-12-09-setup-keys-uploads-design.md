@@ -308,20 +308,51 @@ Where the build adds to or differs from the design above:
   unreachable is reported as "could not be reached", not "works nowhere". D must be chosen; choosing it
   without the D ZITADEL overrides is refused with a message.
 - **Detection** (`ZitadelEnvironmentCheck::detect()`) probes P then S and stops at the first that issues
-  a token; `probe()` reports accepted / rejected / unreachable. `findEnvironment()` no longer skips the
-  current environment. `mismatchHint()` stays for the Connectivity tab: when the active environment's
-  key fails to sign in and works on the other built-in instance (most likely a migrated key that was on
-  the wrong environment), it says to remove it and load it again with Detect automatically.
+  a token; `probe()` reports accepted / rejected / unreachable (network error, 5xx, 408 or 429 count as
+  unreachable). Probes use `connect_timeout` 5 s and `timeout` 8 s. `findEnvironment()` no longer skips
+  the current environment by default, but takes an environment to skip: when a chosen environment
+  refuses a key, only the other built-in one is asked where it works. `mismatchHint()` stays for the
+  Connectivity tab: when the active environment's key fails to sign in and works on the other built-in
+  instance (most likely a migrated key that was on the wrong environment), it says to remove it and load
+  it again with Detect automatically. It never re-probes the active environment, and returns nothing
+  when the active environment is D.
+- **Verification after saving.** The end-to-end check (`getDefaultAccount`, a token plus an
+  authenticated API call) runs only when the key was saved for the **active** environment. A key saved
+  for another environment gets only the token probe that chose or confirmed its environment, and the
+  message says the module is using another environment.
+- **Switch guards.** **Use this environment** shows only on rows that have a key (and never on the
+  active row), with a confirm prompt naming the target environment. The handler also checks
+  `ClaimRevEnvironment::switchBlocker()` before writing the global, so a hand-made POST cannot strand
+  sign-in either: an environment with no key is refused unless the Client ID and Client Secret globals
+  are set (the message says those credentials must belong to that environment, since they are shared by
+  every environment without a key), and D is refused until its API Server URL override plus the
+  overrides for its kind of sign-in are set (ZITADEL Instance URL and Project ID with a key; OAuth
+  Authority URL and Scope without one). It checks configuration only, not that sign-in works.
 - **Migration** runs inside `ZitadelKeyStore` on the first lookup of a request, once the new table
-  exists: if `mod_claimrev_auth` row 1 has a key and `mod_claimrev_auth_keys` is empty, `INSERT IGNORE
-  … SELECT` copies key and token to the active environment's row, the copy is read back, and only then
-  are the old row's key and token cleared. If the copy fails, that request keeps signing in from the old
-  row and the next request tries again. If the new table already has rows, an old key is left alone.
+  exists, and only while the AutomationState marker `zitadel_keys_migrated` is absent. If the new table
+  already has rows, the marker is set to `''` and the old key is left alone. Otherwise, if
+  `mod_claimrev_auth` row 1 has a key, `INSERT IGNORE … SELECT` copies key and token to the active
+  environment's row, the copy is read back, and only then is the marker set to that environment's code.
+  If the copy fails, that request keeps signing in from the old row and the next request tries again.
+  With nothing to copy, the marker is not set. Once the marker is set, nothing reads the old row again:
+  removing every key later never re-imports it, and the old row's cached token is never used.
+- **Old row kept for rollback.** The copy does **not** clear `mod_claimrev_auth`, so rolling the module
+  back to 2.2 still signs in with the key it had. Tradeoffs: (1) when **Remove** deletes the key of the
+  environment the marker names, the old row's key and token are cleared too, so a removed key cannot
+  come back through a rollback; (2) replacing that environment's key (for example after rotating it)
+  leaves the old row with the previous key, so a rollback signs in with that one until it is replaced
+  there too; (3) a key loaded into the old row while rolled back is not imported on the next upgrade
+  (the marker is already set); load it on the Setup tab instead.
 - **Before Run Upgrade** (no `mod_claimrev_auth_keys`), the old row serves as the active environment's
   key for reads, token caching and Remove, and other environments have no key. Saving a key runs
-  `runMigrations()` first when the new table is missing, then saves into it.
-- **Remove** deletes the environment's row. **Use this environment** is hidden on the active row, and
-  Remove only shows where there is a key. The Connectivity tab adds an Environment line.
+  `runMigrations()` first when the new table is missing, then migrates the old key and saves into the
+  new table. A request that settled on the old table and then finds the old row empty (another request
+  moved or removed the key meanwhile) forgets its table choice and reads once more.
+- **Environment codes** are compared after `strtoupper(trim())` in `ClaimRevEnvironment`,
+  `ZitadelKeyStore` and `GlobalConfig::getEnvironment()` (and so its URL lookup); `P`, `S` and `D`
+  behave exactly as before.
+- **Remove** deletes the environment's row (and the old row as above). Remove only shows where there is
+  a key. The Connectivity tab adds an Environment line.
 
 ---
 
