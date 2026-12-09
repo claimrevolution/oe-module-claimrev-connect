@@ -643,19 +643,16 @@ class PaymentAdvicePostingService
         // ar_session.reference is not unique-keyed, so both inserts succeed
         // and the same payment posts twice. A MySQL named lock keyed by
         // paymentAdviceId gives a single posting window per advice without
-        // touching core schema.
+        // touching core schema. NamedLock scopes the name to this database,
+        // so two sites sharing a MySQL server never contend for each other's
+        // lock.
         $paymentAdviceIdForLock = TypeCoerce::asString($paymentData['paymentAdviceId'] ?? '');
         $lockName = $paymentAdviceIdForLock !== ''
             ? 'claimrev_post_' . $paymentAdviceIdForLock
             : '';
         $heldLock = false;
         if ($lockName !== '') {
-            $gotLock = TypeCoerce::asInt(QueryUtils::fetchSingleValue(
-                'SELECT GET_LOCK(?, 5) AS l',
-                'l',
-                [$lockName]
-            ));
-            if ($gotLock !== 1) {
+            if (!NamedLock::acquire($lockName, 5)) {
                 return [
                     'success' => false,
                     'session_id' => null,
@@ -680,10 +677,7 @@ class PaymentAdvicePostingService
             return $result;
         } finally {
             if ($heldLock) {
-                QueryUtils::sqlStatementThrowException(
-                    'DO RELEASE_LOCK(?)',
-                    [$lockName]
-                );
+                NamedLock::release($lockName);
             }
         }
     }

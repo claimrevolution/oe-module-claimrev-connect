@@ -114,7 +114,7 @@ final class PaymentAdvicePostingServiceTest extends TestCase
         self::assertSame([['pa-1']], self::exceptionClears());
         $last = end(\ClaimRevStubState::$queries);
         self::assertIsArray($last);
-        self::assertSame('DO RELEASE_LOCK(?)', $last['sql']);
+        self::assertStringStartsWith('DO RELEASE_LOCK(', $last['sql']);
     }
 
     public function testAMissingExceptionTableDoesNotFailThePost(): void

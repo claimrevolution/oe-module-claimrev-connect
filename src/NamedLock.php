@@ -14,18 +14,51 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector;
 
+use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Database\QueryUtils;
 
 /**
  * MySQL named locks, so two runs of the same background service (two cron
  * ticks, or a cron tick plus a browser-triggered run) never overlap.
+ *
+ * MySQL's GET_LOCK/RELEASE_LOCK namespace is server-wide, not
+ * per-database: on a multi-site OpenEMR install sharing one MySQL server,
+ * two sites both calling acquire('openemr.claimrev_send') would contend for
+ * the exact same lock and silently block each other's run. Every lock name
+ * is therefore scoped to the connection's current database with
+ * SHA1(DATABASE() . '/' . $name), so each site gets its own lock regardless
+ * of what name a caller passes in. The scoped name is always
+ * 'claimrev.' (9 chars) + a 40-character hex SHA1 digest = 49 chars, safely
+ * under MySQL's 64-character lock-name limit.
  */
 final class NamedLock
 {
-    /** Try once, no waiting. True only when this connection now holds the lock. */
-    public static function acquire(string $name): bool
+    /** The SQL expression that scopes a lock name (bound as `?`) to the current database. */
+    private const SCOPE_EXPR = "CONCAT('claimrev.', SHA1(CONCAT(DATABASE(), '/', ?)))";
+
+    /**
+     * Try to acquire the lock, waiting up to $timeoutSeconds (0 = try once,
+     * no waiting). True only when this connection now holds the lock.
+     *
+     * GET_LOCK returns NULL only on an error (not a busy lock), which is
+     * unusual enough to be worth a warning rather than silently treating it
+     * the same as "someone else holds it".
+     */
+    public static function acquire(string $name, int $timeoutSeconds = 0): bool
     {
-        return TypeCoerce::asInt(QueryUtils::fetchSingleValue('SELECT GET_LOCK(?, 0) AS l', 'l', [$name])) === 1;
+        $result = QueryUtils::fetchSingleValue(
+            'SELECT GET_LOCK(' . self::SCOPE_EXPR . ', ?) AS l',
+            'l',
+            [$name, $timeoutSeconds]
+        );
+        if ($result === null) {
+            ServiceContainer::getLogger()->warning(
+                'ClaimRev GET_LOCK returned NULL (error), not 0 (busy), acquiring a named lock',
+                ['name' => $name]
+            );
+            return false;
+        }
+        return TypeCoerce::asInt($result) === 1;
     }
 
     /**
@@ -36,7 +69,7 @@ final class NamedLock
     public static function release(string $name): void
     {
         try {
-            QueryUtils::sqlStatementThrowException('DO RELEASE_LOCK(?)', [$name]);
+            QueryUtils::sqlStatementThrowException('DO RELEASE_LOCK(' . self::SCOPE_EXPR . ')', [$name]);
         } catch (\Throwable $e) {
             error_log('oe-module-claimrev-connect: RELEASE_LOCK failed for ' . $name . ': ' . $e->getMessage());
         }
