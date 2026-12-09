@@ -44,6 +44,8 @@ final class SetupChecklistFacts
         )));
         self::fact($facts, 'hasClientCredentials', static fn (): bool => $config->hasClientCredentials());
         self::fact($facts, 'connectionTest', static fn (): ?array => SetupConnectionCheck::load());
+        // The last on-demand network check, stored; never a network call here.
+        self::fact($facts, 'networkCheck', static fn (): ?array => NetworkCheck::load());
 
         // One lookup for every partner fact (ClaimRevModuleSetup::partnerId(),
         // the same one auto-bill and uploads use), so they can never disagree.

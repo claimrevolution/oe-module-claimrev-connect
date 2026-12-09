@@ -31,6 +31,7 @@ declare(strict_types=1);
     use OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException;
     use OpenEMR\Modules\ClaimRevConnector\ModuleSession;
     use OpenEMR\Modules\ClaimRevConnector\ModuleWeb;
+    use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
     use OpenEMR\Modules\ClaimRevConnector\NpiValidator;
     use OpenEMR\Modules\ClaimRevConnector\SetupChecklist;
     use OpenEMR\Modules\ClaimRevConnector\SetupChecklistFacts;
@@ -86,22 +87,65 @@ if (ModuleInput::isPostRequest()) {
     }
     if (ModuleInput::postExists('testConnection')) {
         // On demand only: the checklist never calls ClaimRev on page load.
+        /** @var array<string, mixed> $globalsForTest */
+        $globalsForTest = $GLOBALS;
+        $testConfig = new GlobalConfig($globalsForTest);
+        $testEnvironment = ClaimRevEnvironment::active();
         $tested = SetupConnectionCheck::run(
             static fn (): array => ClaimRevApi::makeFromGlobals()->getDefaultAccount(),
-            ClaimRevEnvironment::active(),
-            date('Y-m-d H:i:s')
+            $testEnvironment,
+            date('Y-m-d H:i:s'),
+            // A failed test checks this environment's hosts, so the message says whether the network is to blame.
+            static fn (\Throwable $e): string => NetworkCheck::make()->diagnoseFailure(
+                $e,
+                $testConfig,
+                $testEnvironment,
+                ZitadelKeyStore::hasKey($testEnvironment),
+                date('Y-m-d H:i:s')
+            )
         );
         $testedName = text(xl(ClaimRevEnvironment::name($tested['environment'])));
         if ($tested['ok']) {
             $actionMessage = xlt("Signed in to") . ' ' . $testedName . '. ' . xlt("The connection to ClaimRev works.");
         } else {
-            $errorMessage = xlt("Signing in to") . ' ' . $testedName . ' ' . xlt("failed.") . '<br><small>' . text($tested['message']) . '</small>';
+            $errorMessage = xlt("Signing in to") . ' ' . $testedName . ' ' . xlt("failed.") . '<br><small>' . text($tested['message']) . '</small>'
+                . ($tested['network'] !== '' ? '<br>' . text($tested['network']) : '');
         }
         try {
             SetupConnectionCheck::save($tested);
         } catch (\Throwable $e) {
             error_log('ClaimRev Connect: saving the connection test result failed: ' . $e->getMessage());
             $errorMessage .= ($errorMessage !== '' ? '<br>' : '') . xlt("The result could not be saved for the Setup checklist. Click Run Upgrade, then test again.");
+        }
+    }
+    if (ModuleInput::postExists('checkNetwork')) {
+        // On demand only: never on page load. Checks the active environment's hosts.
+        try {
+            /** @var array<string, mixed> $globalsForNetwork */
+            $globalsForNetwork = $GLOBALS;
+            $networkEnvironment = ClaimRevEnvironment::active();
+            $networkRun = NetworkCheck::make()->run(
+                NetworkCheck::targetsFor(new GlobalConfig($globalsForNetwork), $networkEnvironment, ZitadelKeyStore::hasKey($networkEnvironment)),
+                $networkEnvironment,
+                date('Y-m-d H:i:s')
+            );
+            $networkFailed = array_filter($networkRun['results'], static fn (array $r): bool => $r['status'] !== NetworkCheck::REACHABLE);
+            if ($networkRun['results'] === []) {
+                $errorMessage = xlt("There are no ClaimRev hosts to check: the environment's URLs are not configured.");
+            } elseif ($networkFailed === []) {
+                $actionMessage = xlt("This server can reach ClaimRev:") . ' ' . text(implode(', ', array_column($networkRun['results'], 'host'))) . '.';
+            } else {
+                $errorMessage = xlt("This server can't reach every ClaimRev host it needs.") . '<br>' . text(NetworkCheck::diagnosis($networkRun['results']));
+            }
+            try {
+                NetworkCheck::save($networkRun);
+            } catch (\Throwable $e) {
+                error_log('ClaimRev Connect: saving the network check failed: ' . $e->getMessage());
+                $errorMessage .= ($errorMessage !== '' ? '<br>' : '') . xlt("The result could not be saved for the Setup checklist. Click Run Upgrade, then check again.");
+            }
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: the network check failed: ' . $e->getMessage());
+            $errorMessage = xlt("The network check could not run. Details are in the server error log.");
         }
     }
     if (ModuleInput::postExists('saveZitadelKey')) {
@@ -118,7 +162,8 @@ if (ModuleInput::isPostRequest()) {
             $savedName = text(xl(ClaimRevEnvironment::name((string) $enrolled->environment)));
             if (!$enrolled->saved) {
                 $errorMessage = xlt("The ZITADEL key was not saved.") . ' ' . match ($enrolled->outcome) {
-                    ZitadelKeyEnrollment::UNREACHABLE => xlt("ClaimRev sign-in could not be reached to check which environment the key belongs to. Try again, or choose the environment."),
+                    ZitadelKeyEnrollment::UNREACHABLE => xlt("ClaimRev sign-in could not be reached to check which environment the key belongs to. Try again, or choose the environment.")
+                        . ($enrolled->network !== '' ? '<br>' . text($enrolled->network) : ''),
                     ZitadelKeyEnrollment::REJECTED => xlt("The environment you chose refused it:") . ' ' . $savedName . '.'
                         . ($enrolled->worksIn !== null
                             ? ' ' . xlt("It works on") . ' ' . text(xl(ClaimRevEnvironment::name($enrolled->worksIn))) . '. ' . xlt("Choose Detect automatically to store it there.")
@@ -130,18 +175,24 @@ if (ModuleInput::isPostRequest()) {
                     . xlt("The module is using another environment. Click Use this environment to switch to it.");
             } else {
                 $unverified = $enrolled->outcome === ZitadelKeyEnrollment::SAVED_UNVERIFIED
-                    ? '<br><small>' . xlt("Its sign-in service could not be reached to check the key first.") . '</small>'
+                    ? '<br><small>' . xlt("Its sign-in service could not be reached to check the key first.")
+                        . ($enrolled->network !== '' ? ' ' . text($enrolled->network) : '') . '</small>'
                     : '';
+                // After a failed sign-in or connection test: is the network to blame? ('' when it can't be.)
+                $networkHint = static function (\Throwable $e) use ($keyConfig, $activeEnvironment): string {
+                    $found = NetworkCheck::make()->diagnoseFailure($e, $keyConfig, $activeEnvironment, true, date('Y-m-d H:i:s'));
+                    return $found !== '' ? '<br>' . text($found) : '';
+                };
                 // Prove the key end to end: token from ZITADEL, then an authenticated API call.
                 try {
                     ClaimRevApi::makeFromGlobals()->getDefaultAccount();
                     $actionMessage = xlt("ZITADEL key saved for") . ' ' . $savedName . ' ' . xlt("and the connection to ClaimRev was verified.") . $unverified;
                 } catch (ClaimRevAuthenticationException $e) {
                     $errorMessage = xlt("ZITADEL key saved, but signing in to ClaimRev with it failed.") . $unverified
-                        . '<br><small>' . text($e->getMessage()) . '</small>';
+                        . '<br><small>' . text($e->getMessage()) . '</small>' . $networkHint($e);
                 } catch (\RuntimeException $e) {
                     $errorMessage = xlt("ZITADEL key saved, but the connection test failed. Check the Connectivity tab, or contact ClaimRev support.") . $unverified
-                        . '<br><small>' . text($e->getMessage()) . '</small>';
+                        . '<br><small>' . text($e->getMessage()) . '</small>' . $networkHint($e);
                 }
             }
         } catch (\InvalidArgumentException $e) {
@@ -321,6 +372,7 @@ $checklistBadges = [
                         <?php } ?>
                     </h6>
                     <form method="post" action="setup.php" class="mb-0">
+                        <button type="submit" name="<?php echo attr(SetupChecklist::ACTION_CHECK_NETWORK); ?>" class="btn btn-outline-secondary btn-sm"><?php echo xlt("Check network"); ?></button>
                         <button type="submit" name="<?php echo attr(SetupChecklist::ACTION_TEST_CONNECTION); ?>" class="btn btn-outline-primary btn-sm"><?php echo xlt("Test connection"); ?></button>
                         <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
                     </form>

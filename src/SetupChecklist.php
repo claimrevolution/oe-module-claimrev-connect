@@ -41,6 +41,7 @@ final class SetupChecklist
     public const ACTION_RUN_UPGRADE = 'runMigrations';
     public const ACTION_SET_DEFAULTS = 'backgroundService';
     public const ACTION_ACTIVATE_SERVICES = 'activateServices';
+    public const ACTION_CHECK_NETWORK = 'checkNetwork';
 
     public const BASE_SERVICES = ['ClaimRev_Send', 'ClaimRev_Receive', 'ClaimRev_Elig_Send_Receive'];
     public const AUTO_BILL_SERVICE = 'ClaimRev_Auto_Bill';
@@ -70,6 +71,7 @@ final class SetupChecklist
     {
         return [
             self::signIn($facts, $links),
+            self::network($facts, $links),
             self::environmentKey($facts, $links),
             self::partner($facts, $links),
             self::partnerSftp($facts, $links),
@@ -188,13 +190,91 @@ final class SetupChecklist
         if (TypeCoerce::asBool($test['ok'] ?? false)) {
             return self::item($key, self::PASS, $title, "Signed in to $env. Last checked $at.", null);
         }
-        $message = trim(TypeCoerce::asString($test['message'] ?? ''));
+        $message = rtrim(trim(TypeCoerce::asString($test['message'] ?? '')), '.');
+        $network = trim(TypeCoerce::asString($test['network'] ?? ''));
         return self::item(
             $key,
             self::FAIL,
             $title,
-            "Signing in to $env failed" . ($message !== '' ? ": $message" : '.') . " Last checked $at.",
+            "Signing in to $env failed" . ($message !== '' ? ": $message." : '.')
+            . ($network !== '' ? " $network" : '') . " Last checked $at.",
             ['label' => 'Check the sign-in keys', 'href' => $links['keys'] ?? '#']
+        );
+    }
+
+    /**
+     * Whether this server can reach the active environment's hosts, from
+     * the last on-demand network check (NetworkCheck). Judges only the
+     * hosts the active environment uses, so an all-environments check
+     * counts too.
+     *
+     * @param array<string, mixed> $facts
+     * @param array<string, string> $links
+     * @return Item
+     */
+    public static function network(array $facts, array $links): array
+    {
+        $title = 'Network';
+        $key = 'network';
+        if (!self::has($facts, 'environment', 'networkCheck')) {
+            return self::unknown($key, $title);
+        }
+        $active = ClaimRevEnvironment::normalize($facts['environment']);
+        $env = self::envLabel($active);
+        $button = ['label' => 'Check network', 'action' => self::ACTION_CHECK_NETWORK];
+        $run = NetworkCheck::fromArray($facts['networkCheck']);
+        if ($run === null) {
+            return self::item(
+                $key,
+                self::UNKNOWN,
+                $title,
+                "Not checked yet. Click Check network to test whether this server can reach ClaimRev's hosts for $env.",
+                $button
+            );
+        }
+        $at = $run['at'];
+        $results = NetworkCheck::resultsFor($run, $active);
+        if ($results === []) {
+            $scope = $run['scope'] === NetworkCheck::SCOPE_ALL ? 'other environments' : self::envLabel($run['scope']);
+            return self::item(
+                $key,
+                self::UNKNOWN,
+                $title,
+                "The last network check ($at) was for $scope, not the active environment, $env. Click Check network.",
+                $button
+            );
+        }
+        $proxy = [];
+        foreach ($run['proxy'] as $setting) {
+            $proxy[] = $setting['name'] . '=' . $setting['value'];
+        }
+        $proxyNote = $proxy === [] ? '' : ' Proxy: ' . implode(', ', $proxy) . '.';
+        $reachable = [];
+        $failed = false;
+        foreach ($results as $result) {
+            if ($result['status'] === NetworkCheck::REACHABLE) {
+                $reachable[] = $result['host'];
+            } else {
+                $failed = true;
+            }
+        }
+        if (!$failed) {
+            return self::item(
+                $key,
+                self::PASS,
+                $title,
+                'This server reaches ' . implode(', ', $reachable) . " for $env.$proxyNote Last checked $at.",
+                $button
+            );
+        }
+        return self::item(
+            $key,
+            self::FAIL,
+            $title,
+            NetworkCheck::diagnosis($results)
+            . ($reachable === [] ? '' : ' Reachable: ' . implode(', ', $reachable) . '.')
+            . $proxyNote . " Last checked $at.",
+            $button
         );
     }
 

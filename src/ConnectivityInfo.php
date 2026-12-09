@@ -20,6 +20,50 @@ use OpenEMR\Modules\ClaimRevConnector\Compat\KernelCompat;
 
 class ConnectivityInfo
 {
+    /** Short labels for the Connectivity tab's network table. */
+    public const NETWORK_STATUS_LABELS = [
+        NetworkCheck::REACHABLE => 'Reachable',
+        NetworkCheck::DNS_FAILED => 'DNS lookup failed',
+        NetworkCheck::BLOCKED => 'Blocked',
+        NetworkCheck::TLS_FAILED => 'TLS failed',
+        NetworkCheck::ERROR => 'Error',
+    ];
+
+    /**
+     * One display row per host of a network check, all strings (the page
+     * escapes them). Pure: never runs a check.
+     *
+     * @param array{scope: string, at: string, results: list<array<string, mixed>>, proxy: list<array{name: string, value: string}>} $run
+     * @return list<array{host: string, purpose: string, environments: string, status: string, statusLabel: string, ips: string, httpStatus: string, message: string, fix: string}>
+     */
+    public static function networkRows(array $run): array
+    {
+        $typed = NetworkCheck::fromArray($run);
+        $rows = [];
+        foreach ($typed['results'] ?? [] as $result) {
+            $described = NetworkCheck::describe($result);
+            $environments = array_map(
+                static function (string $code): string {
+                    $name = ClaimRevEnvironment::name($code);
+                    return str_ends_with($name, '(' . $code . ')') ? $name : $name . ' (' . $code . ')';
+                },
+                $result['environments']
+            );
+            $rows[] = [
+                'host' => $result['host'],
+                'purpose' => NetworkCheck::PURPOSE_LABELS[$result['purpose']] ?? $result['purpose'],
+                'environments' => implode(', ', $environments),
+                'status' => $result['status'],
+                'statusLabel' => self::NETWORK_STATUS_LABELS[$result['status']] ?? $result['status'],
+                'ips' => implode(', ', $result['ips']),
+                'httpStatus' => $result['httpStatus'] === null ? '' : (string) $result['httpStatus'],
+                'message' => $described['message'],
+                'fix' => $described['fix'],
+            ];
+        }
+        return $rows;
+    }
+
     public string $identityProvider;
     /** The active ClaimRev environment, e.g. "Staging (S)"; keys are per environment. */
     public string $environment;

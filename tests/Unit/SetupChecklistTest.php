@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
 
+use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
 use OpenEMR\Modules\ClaimRevConnector\SetupChecklist;
 use PHPUnit\Framework\TestCase;
 
@@ -32,6 +33,10 @@ final class SetupChecklistTest extends TestCase
             'keyEnvironments' => ['P'],
             'hasClientCredentials' => false,
             'connectionTest' => ['ok' => true, 'environment' => 'P', 'at' => '2026-12-09 10:00:00', 'message' => ''],
+            'networkCheck' => self::networkRun([
+                ['auth.claimrev.com', NetworkCheck::REACHABLE],
+                ['api.claimrev.com', NetworkCheck::REACHABLE],
+            ]),
             'partnerExists' => true,
             'partnerSftp' => ['host' => '', 'login' => ''],
             'repointBlocked' => '',
@@ -70,10 +75,10 @@ final class SetupChecklistTest extends TestCase
     {
         $items = SetupChecklist::evaluate(self::facts(), self::LINKS);
         self::assertSame(
-            ['signIn', 'environmentKey', 'partner', 'partnerSftp', 'payers', 'autoSend', 'services', 'database', 'automationUser', 'uploads'],
+            ['signIn', 'network', 'environmentKey', 'partner', 'partnerSftp', 'payers', 'autoSend', 'services', 'database', 'automationUser', 'uploads'],
             array_column($items, 'key')
         );
-        self::assertSame(['passing' => 8, 'total' => 8], SetupChecklist::summary($items));
+        self::assertSame(['passing' => 9, 'total' => 9], SetupChecklist::summary($items));
     }
 
     public function testEveryItemHasTheContractShape(): void
@@ -149,6 +154,109 @@ final class SetupChecklistTest extends TestCase
     public function testSignInUnknownWhenFactMissing(): void
     {
         $item = SetupChecklist::signIn(self::without(self::facts(), 'connectionTest'), self::LINKS);
+        self::assertSame(SetupChecklist::UNKNOWN, $item['status']);
+        self::assertStringContainsString("Couldn't check", $item['detail']);
+    }
+
+    public function testSignInFailureShowsWhatTheNetworkCheckFound(): void
+    {
+        $item = SetupChecklist::signIn(self::facts(['connectionTest' => [
+            'ok' => false, 'environment' => 'P', 'at' => '2026-12-09 10:00:00', 'message' => 'Sign-in was refused: cURL error 28',
+            'network' => "Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall.",
+        ]]), self::LINKS);
+        self::assertSame(SetupChecklist::FAIL, $item['status']);
+        self::assertStringContainsString(
+            "cURL error 28. Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall. Last checked",
+            $item['detail']
+        );
+    }
+
+    // --- Network -----------------------------------------------------------
+
+    /**
+     * A stored network check.
+     *
+     * @param list<array{0: string, 1: string, 2?: list<string>, 3?: int|null, 4?: string}> $hosts host, status, environments, errno, error
+     * @param list<array{name: string, value: string}> $proxy
+     * @return array<string, mixed>
+     */
+    private static function networkRun(array $hosts, string $scope = 'P', array $proxy = []): array
+    {
+        $results = [];
+        foreach ($hosts as $h) {
+            $results[] = [
+                'host' => $h[0], 'port' => 443, 'purpose' => 'api', 'environments' => $h[2] ?? ['P'], 'url' => 'https://' . $h[0] . '/',
+                'status' => $h[1], 'ips' => ['10.0.0.1'], 'httpStatus' => $h[1] === NetworkCheck::REACHABLE ? 200 : null,
+                'errno' => $h[3] ?? null, 'error' => $h[4] ?? '',
+            ];
+        }
+        return ['scope' => $scope, 'at' => '2026-12-09 11:00:00', 'results' => $results, 'proxy' => $proxy];
+    }
+
+    public function testNetworkPassesWhenEveryHostIsReachable(): void
+    {
+        $item = SetupChecklist::network(self::facts(), self::LINKS);
+        self::assertSame(SetupChecklist::PASS, $item['status']);
+        self::assertSame('Network', $item['title']);
+        self::assertStringContainsString('auth.claimrev.com, api.claimrev.com', $item['detail']);
+        self::assertStringContainsString('Last checked 2026-12-09 11:00:00', $item['detail']);
+        self::assertSame(SetupChecklist::ACTION_CHECK_NETWORK, $item['fix']['action'] ?? null, 'it can always be re-run');
+    }
+
+    public function testNetworkFailsNamingTheBlockedHostAndTheFix(): void
+    {
+        $item = SetupChecklist::network(self::facts(['networkCheck' => self::networkRun([
+            ['auth.claimrev.com', NetworkCheck::BLOCKED, ['P'], 28, 'Connection timed out after 5001 milliseconds'],
+            ['api.claimrev.com', NetworkCheck::REACHABLE],
+        ])]), self::LINKS);
+        self::assertSame(SetupChecklist::FAIL, $item['status']);
+        self::assertStringContainsString("Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall.", $item['detail']);
+        self::assertStringContainsString('Allow outbound HTTPS (443) from this server to auth.claimrev.com.', $item['detail']);
+        self::assertStringContainsString('Reachable: api.claimrev.com.', $item['detail']);
+        self::assertSame(SetupChecklist::ACTION_CHECK_NETWORK, $item['fix']['action'] ?? null);
+    }
+
+    public function testNetworkShowsTheProxyItWentThrough(): void
+    {
+        $item = SetupChecklist::network(self::facts(['networkCheck' => self::networkRun(
+            [['auth.claimrev.com', NetworkCheck::REACHABLE]],
+            'P',
+            [['name' => 'HTTPS_PROXY', 'value' => 'http://***@proxy:3128']]
+        )]), self::LINKS);
+        self::assertStringContainsString('Proxy: HTTPS_PROXY=http://***@proxy:3128.', $item['detail']);
+    }
+
+    public function testNetworkNeverCheckedOffersTheButton(): void
+    {
+        $item = SetupChecklist::network(self::facts(['networkCheck' => null]), self::LINKS);
+        self::assertSame(SetupChecklist::UNKNOWN, $item['status']);
+        self::assertStringContainsString('Not checked yet', $item['detail']);
+        self::assertSame(SetupChecklist::ACTION_CHECK_NETWORK, $item['fix']['action'] ?? null);
+    }
+
+    public function testNetworkCheckedForAnotherEnvironmentIsStale(): void
+    {
+        $item = SetupChecklist::network(self::facts(['networkCheck' => self::networkRun(
+            [['testapi.claimrev.com', NetworkCheck::BLOCKED, ['S'], 7, 'Connection refused']],
+            'S'
+        )]), self::LINKS);
+        self::assertSame(SetupChecklist::UNKNOWN, $item['status']);
+        self::assertStringContainsString('was for Staging (S), not the active environment, Production (P)', $item['detail']);
+    }
+
+    public function testNetworkAllEnvironmentsRunJudgesOnlyTheActiveEnvironmentsHosts(): void
+    {
+        $item = SetupChecklist::network(self::facts(['networkCheck' => self::networkRun([
+            ['auth.claimrev.com', NetworkCheck::REACHABLE, ['P']],
+            ['testapi.claimrev.com', NetworkCheck::BLOCKED, ['S'], 7, 'Connection refused'],
+        ], NetworkCheck::SCOPE_ALL)]), self::LINKS);
+        self::assertSame(SetupChecklist::PASS, $item['status']);
+        self::assertStringNotContainsString('testapi', $item['detail']);
+    }
+
+    public function testNetworkUnknownWhenFactMissing(): void
+    {
+        $item = SetupChecklist::network(self::without(self::facts(), 'networkCheck'), self::LINKS);
         self::assertSame(SetupChecklist::UNKNOWN, $item['status']);
         self::assertStringContainsString("Couldn't check", $item['detail']);
     }

@@ -15,7 +15,7 @@ use PHPUnit\Framework\TestCase;
 final class SetupChecklistFactsTest extends TestCase
 {
     private const FACT_KEYS = [
-        'environment', 'activeHasKey', 'keyEnvironments', 'hasClientCredentials', 'connectionTest',
+        'environment', 'activeHasKey', 'keyEnvironments', 'hasClientCredentials', 'connectionTest', 'networkCheck',
         'partnerExists', 'partnerSftp', 'payers', 'repointBlocked', 'autoSend', 'autoBill', 'autoPost',
         'services', 'missingTables', 'missingColumns', 'automationUserId', 'automationUser',
         'uploadErrors', 'uploadsWaitingStuck',
@@ -58,6 +58,7 @@ final class SetupChecklistFactsTest extends TestCase
                     AutomationState::ZITADEL_KEYS_MIGRATED => 'P',
                     AutomationState::UPLOADS_REPOINT_BLOCKED => 'blocked: has SFTP host',
                     AutomationState::SETUP_LAST_CONNECTION_TEST => '{"ok":true,"environment":"P","at":"2026-12-09 10:00:00","message":""}',
+                    AutomationState::SETUP_LAST_NETWORK_CHECK => '{"scope":"P","at":"2026-12-09 11:00:00","results":[{"host":"api.claimrev.com","port":443,"purpose":"api","environments":["P"],"url":"https://api.claimrev.com/","status":"blocked","ips":["20.1.1.1"],"httpStatus":null,"errno":7,"error":"Connection refused"}],"proxy":[]}',
                     default => null,
                 };
             }
@@ -122,6 +123,8 @@ final class SetupChecklistFactsTest extends TestCase
         self::assertSame(['P', 'S'], $facts['keyEnvironments']);
         self::assertTrue($facts['hasClientCredentials']);
         self::assertSame(['ok' => true, 'environment' => 'P', 'at' => '2026-12-09 10:00:00', 'message' => '', 'network' => ''], $facts['connectionTest']);
+        self::assertSame('P', $facts['networkCheck']['scope']);
+        self::assertSame('blocked', $facts['networkCheck']['results'][0]['status']);
         self::assertTrue($facts['partnerExists']);
         self::assertSame(['host' => 'sftp.example.com', 'login' => ''], $facts['partnerSftp']);
         self::assertSame(['routed' => 2, 'total' => 5], $facts['payers']);

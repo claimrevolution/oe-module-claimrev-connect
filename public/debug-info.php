@@ -19,10 +19,14 @@ declare(strict_types=1);
     use OpenEMR\Common\Csrf\CsrfUtils;
     use OpenEMR\Core\Header;
     use OpenEMR\Modules\ClaimRevConnector\Bootstrap;
+    use OpenEMR\Modules\ClaimRevConnector\ClaimRevEnvironment;
     use OpenEMR\Modules\ClaimRevConnector\ConnectivityInfo;
     use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
+    use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
     use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
     use OpenEMR\Modules\ClaimRevConnector\ModuleVersionCheckService;
+    use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
+    use OpenEMR\Modules\ClaimRevConnector\ZitadelKeyStore;
 
     $tab = "connectivity";
 
@@ -46,6 +50,54 @@ if (ModuleInput::isPostRequest() && ModuleInput::postString('action') === 'check
     $forceCheckResult = ModuleVersionCheckService::check(true);
     $forceCheckFailed = ($forceCheckResult === null);
 }
+
+// "Check network": on demand only (a button), never on page load. Sends no
+// key or token; see NetworkCheck. The result is stored so the Setup
+// checklist shows it too.
+$networkRun = null;
+$networkError = '';
+if (ModuleInput::isPostRequest() && ModuleInput::postString('action') === 'check_network') {
+    if (!CsrfHelper::verifyCsrfToken(ModuleInput::postString('csrf_token_form'), 'ClaimRevModule')) {
+        CsrfUtils::csrfNotVerified();
+    }
+    try {
+        /** @var array<string, mixed> $globalsForNetwork */
+        $globalsForNetwork = $GLOBALS;
+        $networkConfig = new GlobalConfig($globalsForNetwork);
+        $networkEnvironment = ClaimRevEnvironment::active();
+        $networkAll = ModuleInput::postString('scope') === NetworkCheck::SCOPE_ALL;
+        $networkRun = NetworkCheck::make()->run(
+            $networkAll
+                ? NetworkCheck::allTargets($networkConfig)
+                : NetworkCheck::targetsFor($networkConfig, $networkEnvironment, ZitadelKeyStore::hasKey($networkEnvironment)),
+            $networkAll ? NetworkCheck::SCOPE_ALL : $networkEnvironment,
+            date('Y-m-d H:i:s')
+        );
+        try {
+            NetworkCheck::save($networkRun);
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: saving the network check failed: ' . $e->getMessage());
+        }
+    } catch (\Throwable $e) {
+        error_log('ClaimRev Connect: the network check failed: ' . $e->getMessage());
+        $networkError = xl("The network check could not run. Details are in the server error log.");
+    }
+}
+if ($networkRun === null && $networkError === '') {
+    // The last stored result (no request is made).
+    try {
+        $networkRun = NetworkCheck::load();
+    } catch (\Throwable $e) {
+        error_log('ClaimRev Connect: loading the last network check failed: ' . $e->getMessage());
+    }
+}
+$networkBadges = [
+    NetworkCheck::REACHABLE => 'badge-success',
+    NetworkCheck::DNS_FAILED => 'badge-danger',
+    NetworkCheck::BLOCKED => 'badge-danger',
+    NetworkCheck::TLS_FAILED => 'badge-danger',
+    NetworkCheck::ERROR => 'badge-warning',
+];
 
 $versionCheck = $forceCheckResult ?? ModuleVersionCheckService::getLastResult();
 $installedVersion = Bootstrap::MODULE_VERSION;
@@ -83,7 +135,79 @@ $installedVersion = Bootstrap::MODULE_VERSION;
                             <?php if ($connectivityInfo->authError !== '') { ?>
                                 <small class="text-break"><?php echo text($connectivityInfo->authError); ?></small>
                             <?php } ?>
+                            <p class="mb-0 mt-2 small"><?php echo xlt("If this looks like a connection problem, use Check network below to see whether this server can reach ClaimRev."); ?></p>
                         </div>
+                    <?php } ?>
+                </div>
+            </div>
+
+            <div class="card mt-3" id="claimrev-network">
+                <div class="card-header d-flex justify-content-between align-items-center">
+                    <h5 class="mb-0"><?php echo xlt("Network"); ?></h5>
+                    <form method="post" class="mb-0">
+                        <input type="hidden" name="action" value="check_network" />
+                        <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                        <button type="submit" name="scope" value="active" class="btn btn-sm btn-primary"><?php echo xlt("Check network"); ?></button>
+                        <button type="submit" name="scope" value="<?php echo attr(NetworkCheck::SCOPE_ALL); ?>" class="btn btn-sm btn-outline-secondary"><?php echo xlt("Check all environments"); ?></button>
+                    </form>
+                </div>
+                <div class="card-body">
+                    <p class="small text-muted"><?php echo xlt("Checks whether this server can reach the ClaimRev sign-in and API hosts over HTTPS (port 443): a DNS lookup, then one plain request per host. No key, secret or token is sent. Allowlist by hostname; the IP addresses can change."); ?></p>
+                    <?php if ($networkError !== '') { ?>
+                        <div class="alert alert-danger py-2 small"><?php echo text($networkError); ?></div>
+                    <?php } ?>
+                    <?php if ($networkRun === null) { ?>
+                        <p class="mb-0"><?php echo xlt("Not checked yet. Click Check network."); ?></p>
+                    <?php } else { ?>
+                        <p class="small mb-2">
+                            <?php echo xlt("Checked"); ?>: <?php echo text($networkRun['at']); ?> &middot;
+                            <?php echo $networkRun['scope'] === NetworkCheck::SCOPE_ALL
+                                ? xlt("All environments")
+                                : text(xl(ClaimRevEnvironment::name($networkRun['scope'])) . ' (' . $networkRun['scope'] . ')'); ?>
+                        </p>
+                        <div class="table-responsive">
+                            <table class="table table-sm small mb-2">
+                                <thead>
+                                    <tr>
+                                        <th scope="col"><?php echo xlt("Host"); ?></th>
+                                        <th scope="col"><?php echo xlt("Used for"); ?></th>
+                                        <th scope="col"><?php echo xlt("Environment"); ?></th>
+                                        <th scope="col"><?php echo xlt("Result"); ?></th>
+                                        <th scope="col"><?php echo xlt("IP addresses"); ?></th>
+                                        <th scope="col"><?php echo xlt("HTTP"); ?></th>
+                                        <th scope="col"><?php echo xlt("Details"); ?></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <?php foreach (ConnectivityInfo::networkRows($networkRun) as $networkRow) { ?>
+                                        <tr>
+                                            <td class="text-nowrap"><?php echo text($networkRow['host']); ?></td>
+                                            <td><?php echo text(xl($networkRow['purpose'])); ?></td>
+                                            <td><?php echo text($networkRow['environments']); ?></td>
+                                            <td><span class="badge <?php echo attr($networkBadges[$networkRow['status']] ?? 'badge-secondary'); ?>"><?php echo text(xl($networkRow['statusLabel'])); ?></span></td>
+                                            <td class="text-break"><?php echo text($networkRow['ips']); ?></td>
+                                            <td><?php echo text($networkRow['httpStatus']); ?></td>
+                                            <td>
+                                                <?php echo text($networkRow['message']); ?>
+                                                <?php if ($networkRow['fix'] !== '') { ?>
+                                                    <br><strong><?php echo xlt("Fix"); ?>:</strong> <?php echo text($networkRow['fix']); ?>
+                                                <?php } ?>
+                                            </td>
+                                        </tr>
+                                    <?php } ?>
+                                </tbody>
+                            </table>
+                        </div>
+                        <p class="small mb-0">
+                            <?php echo xlt("Proxy settings PHP sees"); ?>:
+                            <?php if ($networkRun['proxy'] === []) { ?>
+                                <?php echo xlt("none (HTTPS_PROXY, HTTP_PROXY and NO_PROXY are not set)"); ?>
+                            <?php } else { ?>
+                                <?php foreach ($networkRun['proxy'] as $proxySetting) { ?>
+                                    <code><?php echo text($proxySetting['name'] . '=' . $proxySetting['value']); ?></code>
+                                <?php } ?>
+                            <?php } ?>
+                        </p>
                     <?php } ?>
                 </div>
             </div>
