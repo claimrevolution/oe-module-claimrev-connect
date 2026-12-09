@@ -25,6 +25,12 @@ class OEGlobalsBag
         return \ClaimRevStubState::$globals[$key] ?? $default;
     }
 
+    /** Mirrors OEGlobalsBag::set, minus the push into $GLOBALS. */
+    public function set(string $key, mixed $value): void
+    {
+        \ClaimRevStubState::$globals[$key] = $value;
+    }
+
     /** Mirrors ParameterBag::getString — casts scalars, throws otherwise. */
     public function getString(string $key, string $default = ''): string
     {

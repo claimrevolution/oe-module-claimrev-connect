@@ -105,13 +105,14 @@ class GlobalConfig
     }
 
     /**
-     * True when a ZITADEL key is stored. A stored key takes precedence over the
-     * B2C client ID / secret, so a site switches by adding the key and switches
-     * back by removing it.
+     * True when a ZITADEL key is stored for this environment. A stored key
+     * takes precedence over the B2C client ID / secret, so a site switches by
+     * adding the key and switches back by removing it. Keys are per
+     * environment: an environment without one uses the client ID / secret.
      */
     public function usesZitadel(): bool
     {
-        return ZitadelKeyStore::hasKey();
+        return ZitadelKeyStore::hasKey(ClaimRevEnvironment::normalize($this->getEnvironment()));
     }
 
     public function getClientId(): mixed
@@ -216,6 +217,20 @@ class GlobalConfig
             ];
         }
         return $instances;
+    }
+
+    /**
+     * The ZITADEL instance and API project for any environment, not only this
+     * one; D comes from the D override globals.
+     *
+     * @return array{authority: non-empty-string, projectId: non-empty-string}
+     * @throws ModuleNotConfiguredException when D's overrides are not set
+     */
+    public function zitadelInstanceFor(string $environment): array
+    {
+        $config = clone $this;
+        $config->globalsArray[self::CONFIG_OPTION_ENVIRONMENT] = $environment;
+        return ['authority' => $config->getZitadelAuthority(), 'projectId' => $config->getZitadelProjectId()];
     }
 
     /** @return non-empty-string ZITADEL instance URL, e.g. https://auth.claimrev.com */

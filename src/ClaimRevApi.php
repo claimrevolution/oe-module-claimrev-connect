@@ -147,14 +147,16 @@ readonly class ClaimRevApi
      */
     private static function acquireZitadelToken(GlobalConfig $globalsConfig): string
     {
-        $cached = ZitadelKeyStore::getCachedToken();
+        // Keys and tokens are per environment; never reuse another environment's token.
+        $environment = ClaimRevEnvironment::normalize($globalsConfig->getEnvironment());
+        $cached = ZitadelKeyStore::getCachedToken($environment);
         if ($cached !== null) {
             return $cached;
         }
 
         $authority = $globalsConfig->getZitadelAuthority();
         $projectId = $globalsConfig->getZitadelProjectId();
-        $keyFile = ZitadelKeyStore::getKeyFile();
+        $keyFile = ZitadelKeyStore::getKeyFile($environment);
 
         $data = self::requestToken(
             ZitadelAuth::tokenEndpoint($authority),
@@ -164,7 +166,7 @@ readonly class ClaimRevApi
 
         $expiresIn = $data['expires_in'] ?? 0;
         if (is_int($expiresIn) && $expiresIn > 0) {
-            ZitadelKeyStore::saveToken($token, $expiresIn);
+            ZitadelKeyStore::saveToken($token, $expiresIn, $environment);
         }
         return $token;
     }

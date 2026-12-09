@@ -173,6 +173,21 @@ CREATE TABLE `mod_claimrev_auth` (
 ) ENGINE=InnoDB;
 #EndIf
 
+-- ZITADEL keys, one per ClaimRev environment (P, S, D). Replaces the
+-- mod_claimrev_auth singleton, whose key ZitadelKeyStore moves here on first use
+#IfNotTable mod_claimrev_auth_keys
+CREATE TABLE `mod_claimrev_auth_keys` (
+    `environment` CHAR(1) NOT NULL PRIMARY KEY COMMENT 'P, S or D (oe_claimrev_config_environment)',
+    `zitadel_key` TEXT DEFAULT NULL COMMENT 'encrypted ZITADEL service-user JSON key file for this environment',
+    `zitadel_key_id` VARCHAR(64) NOT NULL DEFAULT '',
+    `zitadel_user_id` VARCHAR(64) NOT NULL DEFAULT '',
+    `zitadel_key_expires` VARCHAR(40) NOT NULL DEFAULT '',
+    `access_token` TEXT DEFAULT NULL COMMENT 'encrypted cached ZITADEL access token for this environment',
+    `access_token_expires_at` DATETIME DEFAULT NULL,
+    `updated_at` DATETIME DEFAULT NULL
+) ENGINE=InnoDB;
+#EndIf
+
 -- Auto-bill: Ready-to-bill flags (one row per encounter)
 #IfNotTable mod_claimrev_ready_to_bill
 CREATE TABLE `mod_claimrev_ready_to_bill` (

@@ -59,37 +59,34 @@ final class ZitadelEnvironmentCheckTest extends TestCase
         return new Response(400, ['Content-Type' => 'application/json'], '{"error":"invalid_grant"}');
     }
 
-    public function testAStagingKeyOnAProductionSiteIsFoundOnStaging(): void
-    {
-        $check = $this->check([self::tokenResponse()]);
-
-        self::assertSame('S', $check->findEnvironment(self::key(), 'P'));
-        // Production already rejected it, so only staging is asked.
-        self::assertSame(['auth-staging.claimrev.com'], $this->probedHosts());
-    }
-
-    public function testAProductionKeyOnAStagingSiteIsFoundOnProduction(): void
-    {
-        $check = $this->check([self::tokenResponse()]);
-
-        self::assertSame('P', $check->findEnvironment(self::key(), 'S'));
-        self::assertSame(['auth.claimrev.com'], $this->probedHosts());
-    }
-
-    public function testACustomEnvironmentSiteHasBothBuiltInInstancesProbed(): void
+    public function testEveryBuiltInInstanceIsTriedInOrder(): void
     {
         $check = $this->check([self::rejected(), self::tokenResponse()]);
 
-        self::assertSame('S', $check->findEnvironment(self::key(), 'D'));
+        self::assertSame('S', $check->findEnvironment(self::key()));
         self::assertSame(['auth.claimrev.com', 'auth-staging.claimrev.com'], $this->probedHosts());
     }
 
-    public function testAKeyNoInstanceAcceptsGivesNoHint(): void
+    public function testAProductionKeyIsFoundOnProductionWithoutAskingStaging(): void
+    {
+        $check = $this->check([self::tokenResponse()]);
+
+        self::assertSame('P', $check->findEnvironment(self::key()));
+        self::assertSame(['auth.claimrev.com'], $this->probedHosts());
+    }
+
+    public function testAKeyNoInstanceAcceptsIsFoundNowhere(): void
     {
         // e.g. a revoked key: the problem is the key, not the environment.
-        $check = $this->check([self::rejected()]);
+        $check = $this->check([self::rejected(), self::rejected()]);
 
-        self::assertNull($check->findEnvironment(self::key(), 'P'));
+        $result = $check->detect(self::key());
+
+        self::assertNull($result['environment']);
+        self::assertSame(
+            ['P' => ZitadelEnvironmentCheck::REJECTED, 'S' => ZitadelEnvironmentCheck::REJECTED],
+            $result['statuses']
+        );
     }
 
     public function testAnUnreachableInstanceIsSkippedNotFatal(): void
@@ -99,16 +96,40 @@ final class ZitadelEnvironmentCheckTest extends TestCase
             self::tokenResponse(),
         ]);
 
-        self::assertSame('S', $check->findEnvironment(self::key(), 'D'));
+        $result = $check->detect(self::key());
+
+        self::assertSame('S', $result['environment']);
+        self::assertSame(
+            ['P' => ZitadelEnvironmentCheck::UNREACHABLE, 'S' => ZitadelEnvironmentCheck::ACCEPTED],
+            $result['statuses']
+        );
+    }
+
+    public function testAServerErrorCountsAsUnreachableNotRejected(): void
+    {
+        $check = $this->check([new Response(503)]);
+
+        self::assertSame(
+            ZitadelEnvironmentCheck::UNREACHABLE,
+            $check->probe(self::key(), 'https://auth.claimrev.com', '394259562464542723')
+        );
+    }
+
+    public function testACustomInstanceCanBeProbedDirectly(): void
+    {
+        $check = $this->check([self::tokenResponse()]);
+
+        self::assertSame(ZitadelEnvironmentCheck::ACCEPTED, $check->probe(self::key(), 'https://auth.example.test', '42'));
+        self::assertSame(['auth.example.test'], $this->probedHosts());
     }
 
     public function testTheProbeIsARealJwtBearerTokenRequestForThatInstance(): void
     {
-        $check = $this->check([self::tokenResponse()]);
+        $check = $this->check([self::rejected(), self::tokenResponse()]);
 
-        $check->findEnvironment(self::key(), 'P');
+        $check->findEnvironment(self::key());
 
-        $request = $this->history[0]['request'];
+        $request = $this->history[1]['request'];
         self::assertInstanceOf(Request::class, $request);
         self::assertSame('POST', $request->getMethod());
         self::assertSame('https://auth-staging.claimrev.com/oauth/v2/token', (string) $request->getUri());
@@ -117,12 +138,12 @@ final class ZitadelEnvironmentCheckTest extends TestCase
         self::assertSame('openid urn:zitadel:iam:org:project:id:394262572515196931:aud', $form['scope']);
     }
 
-    public function testTheMismatchMessageSaysWhatToChange(): void
+    public function testTheMismatchMessageSaysWhatToDo(): void
     {
         $message = ZitadelEnvironmentCheck::describeMismatch('S', 'P');
 
+        self::assertStringContainsString('stored for Production (P)', $message);
         self::assertStringContainsString('Staging environment (S)', $message);
-        self::assertStringContainsString('set to Production (P)', $message);
-        self::assertStringContainsString('Change ClaimRev Environment to S', $message);
+        self::assertStringContainsString('Detect automatically', $message);
     }
 }

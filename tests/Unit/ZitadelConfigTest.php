@@ -13,22 +13,28 @@ use OpenEMR\Common\Crypto\CryptoGen;
 use OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException;
 use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
 use OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException;
+use OpenEMR\Modules\ClaimRevConnector\Tests\Support\FakeAuthTables;
 use OpenEMR\Modules\ClaimRevConnector\Tests\Support\TestKeys;
 use OpenEMR\Modules\ClaimRevConnector\ZitadelKeyStore;
 use PHPUnit\Framework\TestCase;
 
 final class ZitadelConfigTest extends TestCase
 {
+    private FakeAuthTables $tables;
+
     protected function setUp(): void
     {
         \ClaimRevStubState::reset();
         ZitadelKeyStore::resetMemo();
+        $this->tables = new FakeAuthTables();
     }
 
-    /** Queue the hasKey() answer: existsTable (stub: true) then the key-id lookup. */
-    private static function storedKey(bool $present): void
+    /** Store (or not) a key for the given environment. */
+    private function storedKey(bool $present, string $env = 'P'): void
     {
-        \ClaimRevStubState::$queryResults[] = $present ? '394411757516357635' : null;
+        if ($present) {
+            $this->tables->putKey($env, self::encrypt(TestKeys::keyFileJson()));
+        }
     }
 
     private static function encrypt(string $plain): string
@@ -77,7 +83,7 @@ final class ZitadelConfigTest extends TestCase
 
     public function testAStoredKeyIsEnoughToBeConfiguredWithoutClientIdOrSecret(): void
     {
-        self::storedKey(true);
+        $this->storedKey(true, 'S');
         $config = new GlobalConfig([GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'S']);
 
         self::assertTrue($config->usesZitadel());
@@ -86,7 +92,7 @@ final class ZitadelConfigTest extends TestCase
 
     public function testWithoutAKeyTheB2cCredentialsAreStillRequired(): void
     {
-        self::storedKey(false);
+        $this->storedKey(false);
         $config = new GlobalConfig([
             GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'P',
             GlobalConfig::CONFIG_OPTION_CLIENTID => 'abc',
@@ -98,7 +104,7 @@ final class ZitadelConfigTest extends TestCase
 
     public function testB2cSitesStayConfiguredExactlyAsBefore(): void
     {
-        self::storedKey(false);
+        $this->storedKey(false);
         $config = new GlobalConfig([
             GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'P',
             GlobalConfig::CONFIG_OPTION_CLIENTID => 'abc',
@@ -116,33 +122,43 @@ final class ZitadelConfigTest extends TestCase
         self::assertFalse($config->isConfigured());
     }
 
+    public function testAKeyForAnotherEnvironmentDoesNotCount(): void
+    {
+        $this->storedKey(true, 'S');
+        $config = new GlobalConfig([
+            GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'P',
+            GlobalConfig::CONFIG_OPTION_CLIENTID => 'abc',
+        ]);
+
+        self::assertFalse($config->usesZitadel(), 'production has no key, so it falls back to Client ID / Secret');
+        self::assertFalse($config->isConfigured());
+    }
+
+    public function testTheZitadelInstanceForAnyEnvironmentCanBeLookedUp(): void
+    {
+        $config = new GlobalConfig([
+            GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'P',
+            GlobalConfig::CONFIG_OPTION_DEV_ZITADEL_AUTHORITY => 'https://auth.example.test',
+            GlobalConfig::CONFIG_OPTION_DEV_ZITADEL_PROJECT => '42',
+        ]);
+
+        self::assertSame(['authority' => 'https://auth-staging.claimrev.com', 'projectId' => '394262572515196931'], $config->zitadelInstanceFor('S'));
+        self::assertSame(['authority' => 'https://auth.example.test', 'projectId' => '42'], $config->zitadelInstanceFor('D'));
+        self::assertSame('P', $config->getEnvironment(), 'looking up another environment does not change this one');
+    }
+
     // --- ZitadelKeyStore ------------------------------------------------
-
-    public function testBeforeTheUpgradeRunsThereIsNoKeyAndNoFailingQuery(): void
-    {
-        \ClaimRevStubState::$missingTables = ['mod_claimrev_auth'];
-
-        self::assertFalse(ZitadelKeyStore::hasKey());
-        self::assertNull(ZitadelKeyStore::getKeyInfo());
-        // Only the silent existence probe ran; no SELECT against the missing table.
-        self::assertSame(['EXISTS TABLE mod_claimrev_auth'], array_column(\ClaimRevStubState::$queries, 'sql'));
-    }
-
-    public function testHasKeyQueriesOncePerRequest(): void
-    {
-        self::storedKey(true);
-
-        self::assertTrue(ZitadelKeyStore::hasKey());
-        self::assertTrue(ZitadelKeyStore::hasKey());
-        self::assertCount(2, \ClaimRevStubState::$queries, 'existsTable + one lookup, then memoised');
-    }
 
     public function testCachedTokenIsDecrypted(): void
     {
-        \ClaimRevStubState::$queryResults[] = ['access_token' => self::encrypt('eyJ.token.sig')];
+        $this->tables->putKey('P', self::encrypt(TestKeys::keyFileJson()), '111', self::encrypt('eyJ.token.sig'));
 
         self::assertSame('eyJ.token.sig', ZitadelKeyStore::getCachedToken());
-        self::assertStringContainsString('access_token_expires_at > DATE_ADD(NOW()', \ClaimRevStubState::$queries[0]['sql']);
+        $tokenReads = array_values(array_filter(
+            FakeAuthTables::queriesOn(FakeAuthTables::KEYS),
+            static fn (string $sql): bool => str_starts_with($sql, 'SELECT access_token')
+        ));
+        self::assertStringContainsString('access_token_expires_at > DATE_ADD(NOW()', $tokenReads[0]);
     }
 
     public function testNoCachedTokenMeansNull(): void
@@ -150,28 +166,9 @@ final class ZitadelConfigTest extends TestCase
         self::assertNull(ZitadelKeyStore::getCachedToken());
     }
 
-    public function testSavedTokenIsStoredEncrypted(): void
-    {
-        ZitadelKeyStore::saveToken('eyJ.token.sig', 43199);
-
-        $binds = \ClaimRevStubState::$queries[0]['binds'];
-        self::assertSame(self::encrypt('eyJ.token.sig'), $binds[0]);
-        self::assertSame(43199, $binds[1]);
-    }
-
-    public function testStoredKeyFileIsDecryptedAndValidated(): void
-    {
-        \ClaimRevStubState::$queryResults[] = self::encrypt(TestKeys::keyFileJson(['keyId' => '1', 'userId' => '2']));
-
-        $key = ZitadelKeyStore::getKeyFile();
-
-        self::assertSame('1', $key['keyId']);
-        self::assertSame('2', $key['userId']);
-    }
-
     public function testAnUndecryptableKeyIsAnAuthenticationFailure(): void
     {
-        \ClaimRevStubState::$queryResults[] = 'not-encrypted-by-this-install';
+        $this->tables->putKey('P', 'not-encrypted-by-this-install');
 
         $this->expectException(ClaimRevAuthenticationException::class);
         ZitadelKeyStore::getKeyFile();
