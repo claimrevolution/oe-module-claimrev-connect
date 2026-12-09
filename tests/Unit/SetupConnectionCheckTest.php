@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
 
+use GuzzleHttp\Exception\ConnectException;
+use GuzzleHttp\Exception\RequestException;
+use GuzzleHttp\Psr7\Request;
+use GuzzleHttp\Psr7\Response;
 use OpenEMR\Modules\ClaimRevConnector\AutomationState;
 use OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException;
 use OpenEMR\Modules\ClaimRevConnector\SetupConnectionCheck;
@@ -27,16 +31,42 @@ final class SetupConnectionCheckTest extends TestCase
         self::assertSame(['ok' => true, 'environment' => 'S', 'at' => '2026-12-09 10:00:00', 'message' => '', 'network' => ''], $result);
     }
 
-    public function testAuthenticationFailureIsRecordedAsSignInRefused(): void
+    public function testASignInTheServiceAnsweredWithAnErrorIsRecordedAsRefused(): void
     {
+        $answer = new RequestException(
+            'Client error: 401 Unauthorized',
+            new Request('POST', 'https://auth.claimrev.com/oauth/v2/token'),
+            new Response(401, [], '{"error":"invalid_client"}')
+        );
         $result = SetupConnectionCheck::run(
-            static fn () => throw new ClaimRevAuthenticationException('invalid_client'),
+            static fn () => throw new ClaimRevAuthenticationException('invalid_client', 0, $answer),
             'P',
             '2026-12-09 10:00:00'
         );
         self::assertFalse($result['ok']);
         self::assertSame('P', $result['environment']);
         self::assertSame('Sign-in was refused: invalid_client', $result['message']);
+    }
+
+    public function testASignInThatGotNoAnswerFailedButWasNotRefused(): void
+    {
+        $noAnswer = new ConnectException(
+            'cURL error 28: Connection timed out after 5001 milliseconds',
+            new Request('POST', 'https://auth.claimrev.com/oauth/v2/token')
+        );
+        $result = SetupConnectionCheck::run(
+            static fn () => throw new ClaimRevAuthenticationException('Failed to acquire ClaimRev access token after 1 attempt: cURL error 28', 0, $noAnswer),
+            'P',
+            '2026-12-09 10:00:00'
+        );
+        self::assertSame('Sign-in failed: Failed to acquire ClaimRev access token after 1 attempt: cURL error 28', $result['message']);
+
+        $noCause = SetupConnectionCheck::run(
+            static fn () => throw new ClaimRevAuthenticationException('ClaimRev token response missing access_token'),
+            'P',
+            '2026-12-09 10:00:00'
+        );
+        self::assertSame('Sign-in failed: ClaimRev token response missing access_token', $noCause['message']);
     }
 
     public function testAnyOtherFailureKeepsItsMessageOnOneShortLine(): void
@@ -68,7 +98,7 @@ final class SetupConnectionCheckTest extends TestCase
         self::assertFalse($result['ok']);
         self::assertInstanceOf(ClaimRevAuthenticationException::class, $seen);
         self::assertSame("Couldn't reach auth.claimrev.com: connection timed out — likely an outbound firewall.", $result['network']);
-        self::assertStringStartsWith('Sign-in was refused', $result['message']);
+        self::assertStringStartsWith('Sign-in failed', $result['message'], 'a timeout is not a refusal');
     }
 
     public function testASuccessIsNeverDiagnosed(): void

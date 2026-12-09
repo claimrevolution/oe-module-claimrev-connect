@@ -15,6 +15,8 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector;
 
+use GuzzleHttp\Exception\RequestException;
+
 /**
  * Runs only when someone clicks Test connection (never on page load), and
  * stores {ok, environment, at, message, network} as JSON in AutomationState so
@@ -44,7 +46,9 @@ final class SetupConnectionCheck
             $probe();
             return ['ok' => true, 'environment' => $env, 'at' => $now, 'message' => '', 'network' => ''];
         } catch (ClaimRevAuthenticationException $e) {
-            $message = 'Sign-in was refused: ' . $e->getMessage();
+            // "Refused" only when the sign-in service answered (4xx/5xx); a timeout or a
+            // blocked connection is a failure the network check explains.
+            $message = (self::wasAnswered($e) ? 'Sign-in was refused: ' : 'Sign-in failed: ') . $e->getMessage();
             $failure = $e;
         } catch (\Throwable $e) {
             $message = $e->getMessage() !== '' ? $e->getMessage() : get_class($e);
@@ -95,6 +99,17 @@ final class SetupConnectionCheck
             'message' => TypeCoerce::asString($data['message'] ?? ''),
             'network' => TypeCoerce::asString($data['network'] ?? ''),
         ];
+    }
+
+    /** Whether $e's chain holds an HTTP error response (the service answered). */
+    private static function wasAnswered(\Throwable $e): bool
+    {
+        for ($x = $e; $x !== null; $x = $x->getPrevious()) {
+            if ($x instanceof RequestException && $x->getResponse() !== null) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static function oneLine(string $message, int $max = self::MESSAGE_MAX): string
