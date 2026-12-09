@@ -124,11 +124,22 @@ Where the build adds to or differs from the design above:
 
 #### Review fixes: duplicate-safety
 
-**The ClaimRev fact the design rests on.** ClaimRev hashes every uploaded file and marks an upload whose
-content hash matches a previous file as `Duplicate` without processing it
-(`ClaimRev.Business/Inbound/FileHandlingLogic.cs`, around line 242). So re-sending an **identical** file
-is harmless, and every automatic retry below relies on that. A file whose **content changed** (core
-appended a second batch under the same name) is not deduplicated, so it is never re-sent automatically.
+**The ClaimRev fact the design rests on** (confirmed with the ClaimProcessingSystem code, 2026-12-09).
+`POST /api/InputFile/v1` is asynchronous: it stores the file, queues it for processing and answers
+`{isError: false, "Edi Files uploaded"}`, so the reply only means "received", never "processed". The only
+`isError` replies are "did not start with ISA" and "Error uploading files"; a 403 means the account can't
+send files. Processing later checks the content hash (`ClaimRev.Business/Inbound/FileHandlingLogic.cs`,
+around line 1270) and marks an identical file as an error, "Duplicate file found", without processing it.
+That check is permanent and global: byte-identical content seen before, from any account, is a duplicate.
+
+So re-sending an **identical** file is harmless: it still gets a success reply, and if the first copy
+landed, the re-send is dropped. Every automatic retry below relies on that. A file whose **content
+changed** (core appended a second batch under the same name) is not deduplicated, so it is never re-sent
+automatically.
+
+One limit: re-sending can't recover a file ClaimRev received but failed to process ("Error Parsing
+File"). The re-send is dropped as a duplicate. That file has to be reprocessed on the ClaimRev side
+(`InputFile/v1/ProcessFile`), not retried from OpenEMR.
 
 - **One send run at a time.** `ClaimUpload::run()` takes the MySQL named lock `openemr.claimrev_send`
   (`NamedLock`, `GET_LOCK(…, 0)`), returns at once if another run holds it, and releases it in `finally`.
