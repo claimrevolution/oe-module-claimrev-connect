@@ -21,6 +21,8 @@ use OpenEMR\Modules\ClaimRevConnector\Compat\KernelCompat;
 class ConnectivityInfo
 {
     public string $identityProvider;
+    /** The active ClaimRev environment, e.g. "Staging (S)"; keys are per environment. */
+    public string $environment;
     public string $client_authority;
     public string $clientId;
     public string $client_scope;
@@ -38,6 +40,9 @@ class ConnectivityInfo
         $bootstrap = new Bootstrap(KernelCompat::resolve()->getEventDispatcher());
         $globalsConfig = $bootstrap->getGlobalConfig();
 
+        $environmentCode = ClaimRevEnvironment::normalize($globalsConfig->getEnvironment());
+        $this->environment = ClaimRevEnvironment::name($environmentCode) . ' (' . $environmentCode . ')';
+
         $usesZitadel = $globalsConfig->usesZitadel();
         $this->identityProvider = $usesZitadel ? 'ZITADEL' : 'Azure B2C';
 
@@ -45,7 +50,7 @@ class ConnectivityInfo
         $this->clientId = is_string($clientIdRaw) ? $clientIdRaw : '';
         if ($usesZitadel) {
             // The key file carries the service user's id, not its cr-… client name.
-            $keyInfo = ZitadelKeyStore::getKeyInfo();
+            $keyInfo = ZitadelKeyStore::getKeyInfo($environmentCode);
             $this->clientId = $keyInfo !== null ? 'service user ' . $keyInfo['userId'] . ', key ' . $keyInfo['keyId'] : '';
         }
 

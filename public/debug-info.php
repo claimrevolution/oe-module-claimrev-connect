@@ -66,6 +66,7 @@ $installedVersion = Bootstrap::MODULE_VERSION;
                 </div>
                 <div class="card-body">
                     <ul class="mb-0">
+                        <li><?php echo xlt("Environment");?>: <?php echo text($connectivityInfo->environment); ?></li>
                         <li><?php echo xlt("Identity Provider");?>: <?php echo text($connectivityInfo->identityProvider); ?></li>
                         <li><?php echo xlt("Authority");?>:<?php echo text($connectivityInfo->client_authority); ?></li>
                         <li><?php echo xlt("Client ID");?>: <?php echo text($connectivityInfo->clientId); ?></li>

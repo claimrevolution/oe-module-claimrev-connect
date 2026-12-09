@@ -20,16 +20,18 @@ declare(strict_types=1);
     use OpenEMR\Core\Header;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException;
+    use OpenEMR\Modules\ClaimRevConnector\ClaimRevEnvironment;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevModuleSetup;
     use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
     use OpenEMR\Modules\ClaimRevConnector\EligibilityNpiRepository;
     use OpenEMR\Modules\ClaimRevConnector\EligibilityNpiResolver;
     use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
     use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
+    use OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException;
     use OpenEMR\Modules\ClaimRevConnector\ModuleSession;
     use OpenEMR\Modules\ClaimRevConnector\NpiValidator;
     use OpenEMR\Modules\ClaimRevConnector\TypeCoerce;
-    use OpenEMR\Modules\ClaimRevConnector\ZitadelEnvironmentCheck;
+    use OpenEMR\Modules\ClaimRevConnector\ZitadelKeyEnrollment;
     use OpenEMR\Modules\ClaimRevConnector\ZitadelKeyStore;
 
     $tab = "setup";
@@ -54,30 +56,78 @@ if (ModuleInput::isPostRequest()) {
         $actionMessage = xlt("Upgrade complete. New tables and services have been applied.");
     }
     if (ModuleInput::postExists('saveZitadelKey')) {
+        /** @var array<string, mixed> $globalsForKey */
+        $globalsForKey = $GLOBALS;
+        $keyConfig = new GlobalConfig($globalsForKey);
+        $activeEnvironment = ClaimRevEnvironment::normalize($keyConfig->getEnvironment());
         try {
-            ZitadelKeyStore::saveKeyFile(ModuleInput::postString('zitadelKeyJson'));
-            // Prove the key end to end: token from ZITADEL, then an authenticated API call.
-            try {
-                ClaimRevApi::makeFromGlobals()->getDefaultAccount();
-                $actionMessage = xlt("ZITADEL key saved and the connection to ClaimRev was verified.");
-            } catch (ClaimRevAuthenticationException $e) {
-                /** @var array<string, mixed> $globalsForHint */
-                $globalsForHint = $GLOBALS;
-                $hint = ZitadelEnvironmentCheck::mismatchHint(new GlobalConfig($globalsForHint));
-                $errorMessage = xlt("ZITADEL key saved, but signing in to ClaimRev with it failed.")
-                    . ($hint !== null ? '<br><strong>' . text($hint) . '</strong>' : '')
-                    . '<br><small>' . text($e->getMessage()) . '</small>';
-            } catch (\RuntimeException $e) {
-                $errorMessage = xlt("ZITADEL key saved, but the connection test failed. Check the Connectivity tab, or contact ClaimRev support.")
-                    . '<br><small>' . text($e->getMessage()) . '</small>';
+            $enrolled = ZitadelKeyEnrollment::make()->enroll(
+                ModuleInput::postString('zitadelKeyJson'),
+                ModuleInput::postString('zitadelKeyEnvironment', ZitadelKeyEnrollment::DETECT),
+                $keyConfig
+            );
+            $savedName = text(xl(ClaimRevEnvironment::name((string) $enrolled->environment)));
+            if (!$enrolled->saved) {
+                $errorMessage = xlt("The ZITADEL key was not saved.") . ' ' . match ($enrolled->outcome) {
+                    ZitadelKeyEnrollment::UNREACHABLE => xlt("ClaimRev sign-in could not be reached to check which environment the key belongs to. Try again, or choose the environment."),
+                    ZitadelKeyEnrollment::REJECTED => xlt("The environment you chose refused it:") . ' ' . $savedName . '.'
+                        . ($enrolled->worksIn !== null
+                            ? ' ' . xlt("It works on") . ' ' . text(xl(ClaimRevEnvironment::name($enrolled->worksIn))) . '. ' . xlt("Choose Detect automatically to store it there.")
+                            : ''),
+                    default => xlt("Neither ClaimRev Production nor Staging accepts it. Check that it is the current key file from the ClaimRev Portal and that the key has not been deleted or expired."),
+                };
+            } elseif ($enrolled->environment !== $activeEnvironment) {
+                $actionMessage = xlt("ZITADEL key saved for") . ' ' . $savedName . '. '
+                    . xlt("The module is using another environment. Click Use this environment to switch to it.");
+            } else {
+                $unverified = $enrolled->outcome === ZitadelKeyEnrollment::SAVED_UNVERIFIED
+                    ? '<br><small>' . xlt("Its sign-in service could not be reached to check the key first.") . '</small>'
+                    : '';
+                // Prove the key end to end: token from ZITADEL, then an authenticated API call.
+                try {
+                    ClaimRevApi::makeFromGlobals()->getDefaultAccount();
+                    $actionMessage = xlt("ZITADEL key saved for") . ' ' . $savedName . ' ' . xlt("and the connection to ClaimRev was verified.") . $unverified;
+                } catch (ClaimRevAuthenticationException $e) {
+                    $errorMessage = xlt("ZITADEL key saved, but signing in to ClaimRev with it failed.") . $unverified
+                        . '<br><small>' . text($e->getMessage()) . '</small>';
+                } catch (\RuntimeException $e) {
+                    $errorMessage = xlt("ZITADEL key saved, but the connection test failed. Check the Connectivity tab, or contact ClaimRev support.") . $unverified
+                        . '<br><small>' . text($e->getMessage()) . '</small>';
+                }
             }
         } catch (\InvalidArgumentException $e) {
+            $errorMessage = xlt("The ZITADEL key was not saved.") . ' ' . text($e->getMessage());
+        } catch (ModuleNotConfiguredException) {
+            $errorMessage = xlt("The ZITADEL key was not saved.") . ' '
+                . xlt("Custom (D) needs its ZITADEL Instance URL and ZITADEL API Project ID set under Administration > Globals > ClaimRev Connect first.");
+        } catch (\RuntimeException $e) {
             $errorMessage = xlt("The ZITADEL key was not saved.") . ' ' . text($e->getMessage());
         }
     }
     if (ModuleInput::postExists('removeZitadelKey')) {
-        ZitadelKeyStore::removeKey();
-        $actionMessage = xlt("ZITADEL key removed. The module now uses the Client ID and Client Secret from Globals.");
+        $removeEnvironment = ModuleInput::postString('zitadelKeyEnvironment');
+        if (ClaimRevEnvironment::isValid($removeEnvironment)) {
+            ZitadelKeyStore::removeKey($removeEnvironment);
+            $actionMessage = xlt("ZITADEL key removed for") . ' ' . text(xl(ClaimRevEnvironment::name($removeEnvironment))) . '.';
+            if ($removeEnvironment === ClaimRevEnvironment::active()) {
+                $actionMessage .= ' ' . xlt("The module now uses the Client ID and Client Secret from Globals.");
+            }
+        }
+    }
+    if (ModuleInput::postExists('useEnvironment')) {
+        $useEnvironment = ModuleInput::postString('useEnvironment');
+        if (ClaimRevEnvironment::isValid($useEnvironment)) {
+            try {
+                ClaimRevEnvironment::switchTo($useEnvironment);
+                $actionMessage = xlt("Now using") . ' ' . text(xl(ClaimRevEnvironment::name($useEnvironment))) . '.';
+                if (!ZitadelKeyStore::hasKey($useEnvironment)) {
+                    $actionMessage .= ' ' . xlt("No ZITADEL key is stored for it, so the module signs in with the Client ID and Client Secret from Globals.");
+                }
+            } catch (\Throwable $e) {
+                error_log('ClaimRev Connect: switching the ClaimRev environment failed: ' . $e->getMessage());
+                $errorMessage = xlt("The environment was not changed. Set ClaimRev Environment under Administration > Globals > ClaimRev Connect instead.");
+            }
+        }
     }
     if (ModuleInput::postExists('createPartner')) {
         $idNumber = ModuleInput::postString('partnerIdNumber');
@@ -171,33 +221,78 @@ $services = ClaimRevModuleSetup::getBackgroundServices();
 
             <div class="row mt-3">
                 <div class="col-lg-6">
-                    <?php $zitadelKeyInfo = ZitadelKeyStore::getKeyInfo(); ?>
+                    <?php
+                    $zitadelKeys = ZitadelKeyStore::listKeys();
+                    $activeEnvironment = ClaimRevEnvironment::active();
+                    ?>
                     <div class="card mb-3">
                         <div class="card-header">
-                            <h6 class="mb-0"><?php echo xlt("ClaimRev Sign-In Key (ZITADEL)"); ?></h6>
+                            <h6 class="mb-0"><?php echo xlt("ClaimRev Sign-In Keys (ZITADEL)"); ?></h6>
                         </div>
                         <div class="card-body">
-                            <?php if ($zitadelKeyInfo !== null) { ?>
-                                <p class="text-success mb-2"><i class="fa fa-check"></i> <?php echo xlt("A ZITADEL key is configured. The module signs in to ClaimRev with it, and the Client ID / Client Secret in Globals are not used."); ?></p>
-                                <ul class="small">
-                                    <li><?php echo xlt("Key ID"); ?>: <?php echo text($zitadelKeyInfo['keyId']); ?></li>
-                                    <li><?php echo xlt("Service User ID"); ?>: <?php echo text($zitadelKeyInfo['userId']); ?></li>
-                                    <li><?php echo xlt("Key Expires"); ?>: <?php echo text($zitadelKeyInfo['keyExpires'] !== '' ? $zitadelKeyInfo['keyExpires'] : xl('Never')); ?></li>
-                                    <li><?php echo xlt("Saved"); ?>: <?php echo text($zitadelKeyInfo['updatedAt']); ?></li>
-                                </ul>
-                                <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Remove the ZITADEL key? The module will go back to the Client ID and Client Secret in Globals.")); ?>);">
-                                    <button type="submit" name="removeZitadelKey" class="btn btn-outline-danger btn-sm"><?php echo xlt("Remove Key"); ?></button>
-                                    <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                                </form>
-                                <hr>
-                                <p class="small text-muted mb-2"><?php echo xlt("To replace the key (e.g. after rotating it in the ClaimRev Portal), load the new key file below."); ?></p>
-                            <?php } else { ?>
-                                <p><?php echo xlt("If ClaimRev gave you a key file (cr-…-key.json), load it here. Sites without one keep using the Client ID and Client Secret in Globals."); ?></p>
-                            <?php } ?>
+                            <p class="small"><?php echo xlt("Each ClaimRev environment has its own key. The module signs in with the active environment's key. An environment without one uses the Client ID and Client Secret in Globals."); ?></p>
+                            <table class="table table-sm small">
+                                <thead>
+                                    <tr>
+                                        <th><?php echo xlt("Environment"); ?></th>
+                                        <th><?php echo xlt("Key"); ?></th>
+                                        <th></th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    <?php foreach ($zitadelKeys as $keyEnvironment => $keyInfo) { ?>
+                                        <tr>
+                                            <td>
+                                                <?php echo xlt(ClaimRevEnvironment::name($keyEnvironment)); ?> (<?php echo text($keyEnvironment); ?>)
+                                                <?php if ($keyEnvironment === $activeEnvironment) { ?>
+                                                    <span class="badge badge-success"><?php echo xlt("Active"); ?></span>
+                                                <?php } ?>
+                                            </td>
+                                            <td>
+                                                <?php if ($keyInfo !== null) { ?>
+                                                    <?php echo xlt("Key ID"); ?>: <?php echo text($keyInfo['keyId']); ?><br>
+                                                    <?php echo xlt("Expires"); ?>: <?php echo text($keyInfo['keyExpires'] !== '' ? $keyInfo['keyExpires'] : xl('Never')); ?>
+                                                <?php } else { ?>
+                                                    <span class="text-muted"><?php echo xlt("No key"); ?></span>
+                                                    <?php if ($keyEnvironment === $activeEnvironment) { ?>
+                                                        <br><span class="text-muted"><?php echo xlt("Signs in with the Client ID and Client Secret from Globals"); ?></span>
+                                                    <?php } ?>
+                                                <?php } ?>
+                                            </td>
+                                            <td class="text-right text-nowrap">
+                                                <?php if ($keyEnvironment !== $activeEnvironment) { ?>
+                                                    <form method="post" action="setup.php" class="d-inline">
+                                                        <button type="submit" name="useEnvironment" value="<?php echo attr($keyEnvironment); ?>" class="btn btn-outline-primary btn-sm"><?php echo xlt("Use this environment"); ?></button>
+                                                        <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                                                    </form>
+                                                <?php } ?>
+                                                <?php if ($keyInfo !== null) { ?>
+                                                    <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Remove this environment's ZITADEL key? While it is the active environment, the module goes back to the Client ID and Client Secret in Globals.")); ?>);">
+                                                        <input type="hidden" name="zitadelKeyEnvironment" value="<?php echo attr($keyEnvironment); ?>" />
+                                                        <button type="submit" name="removeZitadelKey" class="btn btn-outline-danger btn-sm"><?php echo xlt("Remove"); ?></button>
+                                                        <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                                                    </form>
+                                                <?php } ?>
+                                            </td>
+                                        </tr>
+                                    <?php } ?>
+                                </tbody>
+                            </table>
+                            <p class="small mb-2"><?php echo xlt("If ClaimRev gave you a key file (cr-…-key.json), load it here. Loading a key for an environment that already has one replaces it, for example after rotating it in the ClaimRev Portal."); ?></p>
                             <form method="post" action="setup.php" autocomplete="off">
                                 <div class="form-group">
                                     <input type="file" class="form-control-file mb-2" id="zitadelKeyFile" accept=".json,application/json" />
                                     <textarea class="form-control text-monospace small" id="zitadelKeyJson" name="zitadelKeyJson" rows="4" spellcheck="false" placeholder="<?php echo xla("Choose the key file above, or paste its contents here"); ?>"></textarea>
+                                </div>
+                                <div class="form-group">
+                                    <label for="zitadelKeyEnvironment" class="small mb-1"><?php echo xlt("Environment"); ?></label>
+                                    <select class="form-control form-control-sm" id="zitadelKeyEnvironment" name="zitadelKeyEnvironment">
+                                        <option value="<?php echo attr(ZitadelKeyEnrollment::DETECT); ?>" selected><?php echo xlt("Detect automatically"); ?></option>
+                                        <?php foreach (ClaimRevEnvironment::CODES as $keyEnvironment) { ?>
+                                            <option value="<?php echo attr($keyEnvironment); ?>"><?php echo xlt(ClaimRevEnvironment::name($keyEnvironment)); ?></option>
+                                        <?php } ?>
+                                    </select>
+                                    <small class="form-text text-muted"><?php echo xlt("Detect automatically tries the key on Production and Staging and stores it where it works. For Custom (D), choose it here."); ?></small>
                                 </div>
                                 <button type="submit" name="saveZitadelKey" class="btn btn-primary btn-sm"><?php echo xlt("Save Key and Test Connection"); ?></button>
                                 <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
