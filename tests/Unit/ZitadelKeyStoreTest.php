@@ -163,8 +163,20 @@ final class ZitadelKeyStoreTest extends TestCase
         self::assertSame('old', $this->tables->keys['S']['zitadel_key_id']);
         self::assertSame(self::encrypt('old-token'), $this->tables->keys['S']['access_token'], 'the cached token moves too');
         self::assertFalse(ZitadelKeyStore::hasKey('P'));
-        self::assertNull($this->tables->legacy['zitadel_key'] ?? null, "the old row's key is cleared");
-        self::assertNull($this->tables->legacy['access_token'] ?? null, "the old row's token is cleared");
+        self::assertSame('S', $this->tables->state['zitadel_keys_migrated'] ?? null, 'the marker records where the old key went');
+    }
+
+    public function testTheOldRowKeepsItsKeySoARollbackTo22StillSignsIn(): void
+    {
+        $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson(['keyId' => 'old'])), 'old', self::encrypt('old-token'));
+
+        self::assertTrue(ZitadelKeyStore::hasKey());
+
+        self::assertSame('old', $this->tables->legacy['zitadel_key_id'] ?? null);
+        self::assertSame(self::encrypt(TestKeys::keyFileJson(['keyId' => 'old'])), $this->tables->legacy['zitadel_key'] ?? null);
+        foreach (FakeAuthTables::queriesOn(FakeAuthTables::LEGACY) as $sql) {
+            self::assertStringNotContainsString('UPDATE', $sql, 'the old row is never written by the move');
+        }
     }
 
     public function testTheOldKeyGoesToProductionWhenTheGlobalIsUnset(): void
@@ -175,21 +187,35 @@ final class ZitadelKeyStoreTest extends TestCase
         self::assertSame(['P'], array_keys($this->tables->keys));
     }
 
-    public function testMigrationRunsOncePerRequestAndIsIdempotent(): void
+    public function testMigrationRunsOnceAndLaterRequestsNeverReadTheOldRow(): void
     {
         $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson()));
 
         ZitadelKeyStore::hasKey();
         ZitadelKeyStore::getKeyInfo();
-        $copies = array_filter(FakeAuthTables::queriesOn(FakeAuthTables::KEYS), static fn (string $sql): bool => str_starts_with($sql, 'INSERT IGNORE'));
-        self::assertCount(1, $copies);
+        self::assertCount(1, self::copies());
 
-        // The next request: the old row is empty now, so nothing is copied.
+        // The next request: the marker is set, so the old row is not even looked at.
         ZitadelKeyStore::resetMemo();
         \ClaimRevStubState::$queries = [];
         self::assertTrue(ZitadelKeyStore::hasKey());
-        $copies = array_filter(FakeAuthTables::queriesOn(FakeAuthTables::KEYS), static fn (string $sql): bool => str_starts_with($sql, 'INSERT IGNORE'));
-        self::assertCount(0, $copies);
+        self::assertSame('111', ZitadelKeyStore::getKeyFile()['keyId']);
+        self::assertSame([], self::copies());
+        self::assertSame([], FakeAuthTables::queriesOn(FakeAuthTables::LEGACY));
+    }
+
+    public function testOnceMigratedTheOldRowsTokenIsNeverUsed(): void
+    {
+        $this->tables->state['zitadel_keys_migrated'] = 'P';
+        $this->tables->putKey('P', self::encrypt(TestKeys::keyFileJson()));
+        $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson()), '111', self::encrypt('legacy-token'));
+
+        self::assertNull(ZitadelKeyStore::getCachedToken(), 'only the new row is read for the token');
+        ZitadelKeyStore::saveToken('new-token', 43199);
+
+        self::assertSame(self::encrypt('new-token'), $this->tables->keys['P']['access_token']);
+        self::assertSame(self::encrypt('legacy-token'), $this->tables->legacy['access_token'] ?? null);
+        self::assertSame([], FakeAuthTables::queriesOn(FakeAuthTables::LEGACY));
     }
 
     public function testAnOldKeyIsNotCopiedOverKeysAlreadyInTheNewTable(): void
@@ -200,6 +226,52 @@ final class ZitadelKeyStoreTest extends TestCase
         self::assertFalse(ZitadelKeyStore::hasKey('P'));
         self::assertSame(['S'], array_keys($this->tables->keys));
         self::assertSame('old', $this->tables->legacy['zitadel_key_id'] ?? null, 'the old row is left alone');
+        self::assertSame('', $this->tables->state['zitadel_keys_migrated'] ?? null, 'marked done, with no environment of its own');
+    }
+
+    public function testAfterAPrepopulatedTableIsEmptiedTheOldKeyIsNeverImported(): void
+    {
+        $this->tables->putKey('S', self::encrypt(TestKeys::keyFileJson()), 'new');
+        $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson()), 'old');
+        ZitadelKeyStore::hasKey('S');
+
+        ZitadelKeyStore::removeKey('S');
+        ZitadelKeyStore::resetMemo();
+
+        self::assertFalse(ZitadelKeyStore::hasKey('P'));
+        self::assertSame([], $this->tables->keys);
+        self::assertSame([], self::copies());
+        self::assertSame('old', $this->tables->legacy['zitadel_key_id'] ?? null, 'that key was never moved, so it is not ours to clear');
+    }
+
+    public function testRemovingTheMigratedKeyAlsoClearsTheOldRowAndNothingComesBack(): void
+    {
+        $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson()), 'old', self::encrypt('old-token'));
+        self::assertTrue(ZitadelKeyStore::hasKey('P'));
+
+        ZitadelKeyStore::removeKey('P');
+
+        self::assertSame([], $this->tables->keys);
+        self::assertNull($this->tables->legacy['zitadel_key'] ?? null, 'a rollback to 2.2 cannot bring the removed key back');
+        self::assertNull($this->tables->legacy['access_token'] ?? null);
+
+        // The next request: no re-import, the environment stays on client credentials.
+        ZitadelKeyStore::resetMemo();
+        \ClaimRevStubState::$queries = [];
+        self::assertFalse(ZitadelKeyStore::hasKey('P'));
+        self::assertSame([], self::copies());
+    }
+
+    public function testRemovingAnotherEnvironmentsKeyLeavesTheOldRow(): void
+    {
+        $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson()), 'old');
+        ZitadelKeyStore::hasKey('P');
+        ZitadelKeyStore::saveKeyFile(TestKeys::keyFileJson(['keyId' => 'stg']), 'S');
+
+        ZitadelKeyStore::removeKey('S');
+
+        self::assertSame('old', $this->tables->legacy['zitadel_key_id'] ?? null);
+        self::assertTrue(ZitadelKeyStore::hasKey('P'));
     }
 
     public function testMigrationNeverCallsTheNetwork(): void
@@ -213,14 +285,68 @@ final class ZitadelKeyStoreTest extends TestCase
         }
     }
 
-    public function testAFailedCopyKeepsSigningInWithTheOldKey(): void
+    public function testAFailedCopyKeepsSigningInWithTheOldKeyAndTriesAgainNextRequest(): void
     {
         $this->tables->failCopy = true;
         $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson(['keyId' => 'old'])), 'old');
 
         self::assertTrue(ZitadelKeyStore::hasKey());
         self::assertSame('old', ZitadelKeyStore::getKeyFile()['keyId']);
-        self::assertSame('old', $this->tables->legacy['zitadel_key_id'] ?? null, 'nothing was cleared');
+        self::assertArrayNotHasKey('zitadel_keys_migrated', $this->tables->state, 'not marked: the copy did not happen');
+
+        $this->tables->failCopy = false;
+        ZitadelKeyStore::resetMemo();
+        self::assertTrue(ZitadelKeyStore::hasKey());
+        self::assertSame('old', $this->tables->keys['P']['zitadel_key_id'] ?? null);
+        self::assertSame('P', $this->tables->state['zitadel_keys_migrated'] ?? null);
+    }
+
+    public function testARequestThatStartedOnTheOldTableSwitchesToTheNewOneWhenTheOldRowEmpties(): void
+    {
+        $this->tables->withoutKeysTable();
+        $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson(['keyId' => 'old'])), 'old');
+        self::assertNull(ZitadelKeyStore::getCachedToken(), 'this request is now reading the old table');
+
+        // Meanwhile another request ran the upgrade, moved the key, then removed and reloaded it.
+        \ClaimRevStubState::$missingTables = [];
+        $this->tables->putKey('P', self::encrypt(TestKeys::keyFileJson(['keyId' => 'new'])), 'new');
+        $this->tables->state['zitadel_keys_migrated'] = 'P';
+        $this->tables->legacy = null;
+
+        self::assertTrue(ZitadelKeyStore::hasKey());
+        self::assertSame('new', ZitadelKeyStore::getKeyFile()['keyId']);
+    }
+
+    public function testAKeySavedBeforeRunUpgradeMovesTheOldKeyFirst(): void
+    {
+        $this->tables->withoutKeysTable();
+        $this->tables->putLegacyKey(self::encrypt(TestKeys::keyFileJson(['keyId' => 'old'])), 'old');
+
+        ZitadelKeyStore::saveKeyFile(TestKeys::keyFileJson(['keyId' => 'stg']), 'S');
+
+        self::assertSame(['P', 'S'], array_keys($this->tables->keys), 'the old key moved to P before S was saved');
+        self::assertSame('old', $this->tables->keys['P']['zitadel_key_id']);
+        self::assertSame('stg', $this->tables->keys['S']['zitadel_key_id']);
+        self::assertSame('P', $this->tables->state['zitadel_keys_migrated'] ?? null);
+        self::assertSame('old', ZitadelKeyStore::getKeyFile('P')['keyId']);
+    }
+
+    public function testEnvironmentCodesAreNormalised(): void
+    {
+        ZitadelKeyStore::saveKeyFile(TestKeys::keyFileJson(['keyId' => 'stg']), ' s ');
+
+        self::assertSame(['S'], array_keys($this->tables->keys));
+        self::assertTrue(ZitadelKeyStore::hasKey('s'));
+        self::assertSame('stg', ZitadelKeyStore::getKeyFile(' S')['keyId']);
+    }
+
+    /** @return list<string> the copy statements run against the new table */
+    private static function copies(): array
+    {
+        return array_values(array_filter(
+            FakeAuthTables::queriesOn(FakeAuthTables::KEYS),
+            static fn (string $sql): bool => str_starts_with($sql, 'INSERT IGNORE')
+        ));
     }
 
     // --- before Run Upgrade ---------------------------------------------------

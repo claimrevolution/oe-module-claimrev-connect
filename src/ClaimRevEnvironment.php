@@ -27,15 +27,25 @@ final class ClaimRevEnvironment
     /** Every environment, in display order. */
     public const CODES = ['P', 'S', 'D'];
 
+    /** The environment code for $env (case and surrounding spaces ignored), or null when it is not one. */
+    public static function canonical(mixed $env): ?string
+    {
+        if (!is_string($env)) {
+            return null;
+        }
+        $code = strtoupper(trim($env));
+        return in_array($code, self::CODES, true) ? $code : null;
+    }
+
     public static function isValid(mixed $env): bool
     {
-        return is_string($env) && in_array($env, self::CODES, true);
+        return self::canonical($env) !== null;
     }
 
     /** A valid environment code, or P for anything else (unset, blank, unknown). */
     public static function normalize(mixed $env): string
     {
-        return is_string($env) && self::isValid($env) ? $env : 'P';
+        return self::canonical($env) ?? 'P';
     }
 
     /** The environment this request runs against. */
@@ -46,7 +56,7 @@ final class ClaimRevEnvironment
 
     public static function name(string $env): string
     {
-        return ZitadelEnvironmentCheck::ENVIRONMENT_NAMES[$env] ?? $env;
+        return ZitadelEnvironmentCheck::ENVIRONMENT_NAMES[self::canonical($env) ?? $env] ?? $env;
     }
 
     /**
@@ -57,9 +67,11 @@ final class ClaimRevEnvironment
      */
     public static function switchTo(string $env): void
     {
-        if (!self::isValid($env)) {
+        $code = self::canonical($env);
+        if ($code === null) {
             throw new \InvalidArgumentException("Unknown ClaimRev environment '{$env}'.");
         }
+        $env = $code;
         // Upsert: the row only exists once someone has saved the Globals page.
         QueryUtils::sqlStatementThrowException(
             "INSERT INTO globals (gl_name, gl_index, gl_value) VALUES (?, 0, ?) "

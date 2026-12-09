@@ -14,10 +14,14 @@
  * ZITADEL; see ClaimRevApi::makeFromGlobals().
  *
  * Up to 2.2 there was a single key in the singleton row of mod_claimrev_auth.
- * On first use that key moves to the active environment's row (no network
- * call). Until the new table exists (files deployed, Run Upgrade not yet
- * clicked) the old row keeps serving as the active environment's key, so
- * sign-in never breaks across the upgrade.
+ * On first use that key is copied to the active environment's row (no network
+ * call), once: the AutomationState marker zitadel_keys_migrated records that
+ * it happened, so emptying the new table later never brings the old key back.
+ * The old row keeps its key, so rolling the module back to 2.2 still signs in;
+ * removing the copied key here clears the old row too. Until the new table
+ * exists (files deployed, Run Upgrade not yet clicked) the old row keeps
+ * serving as the active environment's key, so sign-in never breaks across
+ * the upgrade. Once migrated, nothing reads the old row again.
  *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
@@ -69,23 +73,46 @@ final class ZitadelKeyStore
             return self::$hasKeyMemo[$env];
         }
         try {
-            $value = match (self::mode()) {
-                self::MODE_KEYS => QueryUtils::fetchSingleValue(
-                    "SELECT zitadel_key_id FROM `" . self::TABLE . "` WHERE environment = ? AND " . self::HAS_KEY,
-                    'zitadel_key_id',
-                    [$env]
-                ),
-                self::MODE_LEGACY => self::servesLegacy($env) ? QueryUtils::fetchSingleValue(
-                    "SELECT zitadel_key_id FROM `" . self::LEGACY_TABLE . "` WHERE id = 1 AND " . self::HAS_KEY,
-                    'zitadel_key_id'
-                ) : null,
-                default => null,
-            };
-            $has = is_string($value) && $value !== '';
+            $has = self::retryOffStaleLegacy($env, static function () use ($env): bool {
+                $value = match (self::mode()) {
+                    self::MODE_KEYS => QueryUtils::fetchSingleValue(
+                        "SELECT zitadel_key_id FROM `" . self::TABLE . "` WHERE environment = ? AND " . self::HAS_KEY,
+                        'zitadel_key_id',
+                        [$env]
+                    ),
+                    self::MODE_LEGACY => self::servesLegacy($env) ? QueryUtils::fetchSingleValue(
+                        "SELECT zitadel_key_id FROM `" . self::LEGACY_TABLE . "` WHERE id = 1 AND " . self::HAS_KEY,
+                        'zitadel_key_id'
+                    ) : null,
+                    default => null,
+                };
+                return is_string($value) && $value !== '';
+            });
         } catch (\Throwable) {
             $has = false;
         }
         return self::$hasKeyMemo[$env] = $has;
+    }
+
+    /**
+     * Run a key read. When this request had already settled on the old table
+     * and the old row comes back empty, the upgrade has probably happened in
+     * another request meanwhile (the key moved, or was removed), so forget
+     * the table choice and read once more from wherever the key now is.
+     *
+     * @template T
+     * @param callable(): T $read returns a falsy value for "no key"
+     * @return T
+     */
+    private static function retryOffStaleLegacy(string $env, callable $read): mixed
+    {
+        $decidedEarlier = self::$mode !== null;
+        $result = $read();
+        if (!$result && $decidedEarlier && self::$mode === self::MODE_LEGACY && self::servesLegacy($env)) {
+            self::resetMemo();
+            $result = $read();
+        }
+        return $result;
     }
 
     /** @internal Forget this request's answers (key lookups, table choice); for tests and environment switches. */
@@ -144,9 +171,8 @@ final class ZitadelKeyStore
                     []
                 );
                 foreach ($rows as $row) {
-                    $env = $row['environment'] ?? null;
-                    if (ClaimRevEnvironment::isValid($env)) {
-                        /** @var string $env */
+                    $env = ClaimRevEnvironment::canonical($row['environment'] ?? null);
+                    if ($env !== null) {
                         $list[$env] = self::info($row);
                     }
                 }
@@ -166,7 +192,7 @@ final class ZitadelKeyStore
     public static function getKeyFile(?string $environment = null): array
     {
         $env = self::env($environment);
-        $encrypted = match (self::mode()) {
+        $encrypted = self::retryOffStaleLegacy($env, static fn (): mixed => match (self::mode()) {
             self::MODE_KEYS => QueryUtils::fetchSingleValue(
                 "SELECT zitadel_key FROM `" . self::TABLE . "` WHERE environment = ?",
                 'zitadel_key',
@@ -177,7 +203,7 @@ final class ZitadelKeyStore
                 'zitadel_key'
             ) : null,
             default => null,
-        };
+        });
         if (!is_string($encrypted) || $encrypted === '') {
             throw new ClaimRevAuthenticationException('No ZITADEL key is configured for the ' . ClaimRevEnvironment::name($env) . ' environment.');
         }
@@ -228,7 +254,12 @@ final class ZitadelKeyStore
         self::$hasKeyMemo[$env] = true;
     }
 
-    /** Remove the environment's key and cached token; that environment falls back to B2C client credentials. */
+    /**
+     * Remove the environment's key and cached token; that environment falls
+     * back to B2C client credentials. When the key is the one copied from the
+     * 2.2 row, that row is cleared too, so a rollback to 2.2 cannot bring a
+     * removed key back.
+     */
     public static function removeKey(?string $environment = null): void
     {
         $env = self::env($environment);
@@ -238,6 +269,9 @@ final class ZitadelKeyStore
                 "DELETE FROM `" . self::TABLE . "` WHERE environment = ?",
                 [$env]
             );
+            if (self::migratedInto() === $env && QueryUtils::existsTable(self::LEGACY_TABLE)) {
+                self::clearLegacyRow();
+            }
         } elseif ($mode === self::MODE_LEGACY && self::servesLegacy($env)) {
             self::clearLegacyRow();
         }
@@ -306,8 +340,8 @@ final class ZitadelKeyStore
     }
 
     /**
-     * Which table serves this request. The first call also moves a 2.2 key
-     * into the new table. Never throws.
+     * Which table serves this request. The first call also copies a 2.2 key
+     * into the new table, unless that was done before. Never throws.
      */
     private static function mode(): string
     {
@@ -331,17 +365,28 @@ final class ZitadelKeyStore
     }
 
     /**
-     * Move the 2.2 singleton key (and its cached token) into the active
-     * environment's row, when the new table is still empty, then clear the
-     * old row. Idempotent: once cleared there is nothing left to move.
+     * Copy the 2.2 singleton key (and its cached token) into the active
+     * environment's row, once. The marker is set after a verified copy, or
+     * straight away when the new table already has keys (they were loaded per
+     * environment; the old key is not imported over them). Once the marker is
+     * set this does nothing, so removing every key later never re-imports the
+     * old one. The old row is left as it is, for a rollback to 2.2.
      *
      * @return bool false when an old key is still the only key (the copy
      *              failed), so this request keeps signing in from the old row
      */
     private static function migrateLegacyKey(): bool
     {
+        if (self::migratedInto() !== null) {
+            return true;
+        }
         $copied = false;
         try {
+            $existing = QueryUtils::fetchSingleValue("SELECT COUNT(*) AS n FROM `" . self::TABLE . "`", 'n');
+            if (TypeCoerce::asInt($existing) > 0) {
+                self::markMigrated('');
+                return true;
+            }
             if (!QueryUtils::existsTable(self::LEGACY_TABLE)) {
                 return true;
             }
@@ -350,11 +395,7 @@ final class ZitadelKeyStore
                 'zitadel_key_id'
             );
             if (!is_string($legacyKeyId) || $legacyKeyId === '') {
-                return true;
-            }
-            $existing = QueryUtils::fetchSingleValue("SELECT COUNT(*) AS n FROM `" . self::TABLE . "`", 'n');
-            if (TypeCoerce::asInt($existing) > 0) {
-                // Keys were loaded per environment already; leave the old row alone.
+                // Nothing to copy, and not marked: a key added to the old row later can still move.
                 return true;
             }
 
@@ -375,11 +416,36 @@ final class ZitadelKeyStore
             if (!$copied) {
                 return false;
             }
-            self::clearLegacyRow();
+            self::markMigrated($env);
             return true;
         } catch (\Throwable $e) {
             ServiceContainer::getLogger()->error('ClaimRev: moving the ZITADEL key to the per-environment table failed', ['exception' => $e]);
             return $copied;
+        }
+    }
+
+    /**
+     * The migration marker: the environment the 2.2 key was copied into, ''
+     * when none was, or null while the migration has not happened. A marker
+     * that cannot be read counts as absent, so a broken state table never
+     * strands a 2.2 key.
+     */
+    private static function migratedInto(): ?string
+    {
+        try {
+            return AutomationState::get(AutomationState::ZITADEL_KEYS_MIGRATED);
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
+    private static function markMigrated(string $environment): void
+    {
+        try {
+            AutomationState::set(AutomationState::ZITADEL_KEYS_MIGRATED, $environment);
+        } catch (\Throwable $e) {
+            // The copy itself is done; the next request finds a non-empty table and marks it then.
+            ServiceContainer::getLogger()->error('ClaimRev: recording the ZITADEL key migration failed', ['exception' => $e]);
         }
     }
 

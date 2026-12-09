@@ -44,6 +44,12 @@ final class AutomationState
      * it was repointed. Read by the Setup checklist.
      */
     public const UPLOADS_REPOINT_BLOCKED = 'uploads_repoint_blocked';
+    /**
+     * Set once the 2.2 singleton ZITADEL key has been dealt with
+     * (ZitadelKeyStore): the environment it was copied into, or '' when the
+     * per-environment table already had keys. Present means never import again.
+     */
+    public const ZITADEL_KEYS_MIGRATED = 'zitadel_keys_migrated';
 
     public static function get(string $name): ?string
     {

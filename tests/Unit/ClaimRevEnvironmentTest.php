@@ -63,6 +63,7 @@ final class ClaimRevEnvironmentTest extends TestCase
         ClaimRevEnvironment::switchTo('S');
 
         self::assertSame(['oe_claimrev_config_environment' => 'S'], $this->tables->globals);
+        self::assertSame(['oe_claimrev_config_environment' => 0], $this->tables->globalIndexes, 'core reads gl_index 0');
         $write = \ClaimRevStubState::$queries[0];
         self::assertStringContainsString('INSERT INTO globals (gl_name, gl_index, gl_value) VALUES (?, 0, ?)', $write['sql']);
         self::assertStringContainsString('ON DUPLICATE KEY UPDATE gl_value', $write['sql']);
@@ -91,6 +92,27 @@ final class ClaimRevEnvironmentTest extends TestCase
         }
 
         self::assertSame([], \ClaimRevStubState::$queries);
+    }
+
+    public function testCodesIgnoreCaseAndSpaces(): void
+    {
+        self::assertSame('S', ClaimRevEnvironment::canonical(' s '));
+        self::assertTrue(ClaimRevEnvironment::isValid('d'));
+        self::assertNull(ClaimRevEnvironment::canonical('X'));
+        self::assertNull(ClaimRevEnvironment::canonical(null));
+        self::assertSame('P', ClaimRevEnvironment::normalize(' x '));
+        self::assertSame('Staging', ClaimRevEnvironment::name('s'));
+
+        \ClaimRevStubState::$globals[GlobalConfig::CONFIG_OPTION_ENVIRONMENT] = 'd ';
+        self::assertSame('D', ClaimRevEnvironment::active());
+    }
+
+    public function testSwitchingStoresTheCanonicalCode(): void
+    {
+        ClaimRevEnvironment::switchTo(' s');
+
+        self::assertSame(['oe_claimrev_config_environment' => 'S'], $this->tables->globals);
+        self::assertSame('S', $GLOBALS[GlobalConfig::CONFIG_OPTION_ENVIRONMENT]);
     }
 
     public function testEnvironmentNames(): void

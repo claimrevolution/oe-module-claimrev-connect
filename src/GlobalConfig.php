@@ -198,7 +198,8 @@ class GlobalConfig
     public function getEnvironment(): string
     {
         $env = $this->getGlobalSetting(self::CONFIG_OPTION_ENVIRONMENT);
-        return is_string($env) ? $env : 'P';
+        // Case and stray spaces never pick a different environment's URLs.
+        return is_string($env) ? strtoupper(trim($env)) : 'P';
     }
 
     /**

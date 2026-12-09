@@ -101,6 +101,21 @@ class QueryUtils
         return \ClaimRevStubState::resultFor('LIST FIELDS ' . $table, [], []);
     }
 
+    /** Core whitelists against the schema; the double trusts the name and only quotes it. */
+    public static function escapeTableName(string $table): string
+    {
+        return '`' . $table . '`';
+    }
+
+    /**
+     * @param string $columnName
+     * @param list<string> $tables
+     */
+    public static function escapeColumnName($columnName, $tables = []): string
+    {
+        return '`' . $columnName . '`';
+    }
+
     /** Tables listed in ClaimRevStubState::$missingTables do not exist; every other table does. */
     public static function existsTable(string $tableName): bool
     {

@@ -53,6 +53,23 @@ final class ZitadelConfigTest extends TestCase
         self::assertSame('https://testapi.claimrev.com', $config->getApiServer());
     }
 
+    public function testTheEnvironmentSettingIgnoresCaseAndSpaces(): void
+    {
+        $config = new GlobalConfig([GlobalConfig::CONFIG_OPTION_ENVIRONMENT => ' s ']);
+
+        self::assertSame('S', $config->getEnvironment());
+        self::assertSame('https://testapi.claimrev.com', $config->getApiServer());
+        self::assertSame('https://auth-staging.claimrev.com', $config->zitadelInstanceFor('s')['authority']);
+    }
+
+    public function testAnUnknownEnvironmentSettingStillHasNoUrls(): void
+    {
+        $config = new GlobalConfig([GlobalConfig::CONFIG_OPTION_ENVIRONMENT => 'X']);
+
+        $this->expectException(ModuleNotConfiguredException::class);
+        $config->getApiServer();
+    }
+
     public function testProductionIsTheDefaultEnvironment(): void
     {
         $config = new GlobalConfig([]);

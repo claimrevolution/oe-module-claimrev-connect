@@ -8,7 +8,8 @@ use ClaimRevStubState;
 
 /**
  * In-memory stand-ins for mod_claimrev_auth_keys (one row per environment),
- * the legacy singleton mod_claimrev_auth and core's globals table, installed
+ * the legacy singleton mod_claimrev_auth, core's globals table and the
+ * AutomationState rows (mod_claimrev_automation_state), installed
  * as ClaimRevStubState's responder. Answers the queries ZitadelKeyStore and
  * ClaimRevEnvironment run by what they are; anything else falls through to
  * the FIFO queue.
@@ -31,6 +32,12 @@ final class FakeAuthTables
 
     /** @var array<string, string> core globals: gl_name => gl_value (gl_index 0) */
     public array $globals = [];
+
+    /** @var array<string, int> gl_name => the gl_index the last upsert wrote */
+    public array $globalIndexes = [];
+
+    /** @var array<string, string> mod_claimrev_automation_state: name => value */
+    public array $state = [];
 
     /** Make the copy into the new table fail, as a broken upgrade would. */
     public bool $failCopy = false;
@@ -96,7 +103,24 @@ final class FakeAuthTables
         $legacy = '`' . self::LEGACY . '`';
 
         if (str_starts_with($sql, 'INSERT INTO globals')) {
+            // Core reads a single-valued global from gl_index 0; a row under any other index is invisible to it.
+            if (preg_match('/\(gl_name, gl_index, gl_value\) VALUES \(\?, (\d+), \?\)/', $sql, $m) !== 1) {
+                throw new \LogicException('FakeAuthTables does not understand: ' . $sql);
+            }
+            $this->globalIndexes[(string) $binds[0]] = (int) $m[1];
             $this->globals[(string) $binds[0]] = (string) $binds[1];
+            return true;
+        }
+        if (str_contains($sql, 'FROM mod_claimrev_automation_state')) {
+            return $this->state[(string) $binds[0]] ?? null;
+        }
+        if (str_starts_with($sql, 'INSERT INTO mod_claimrev_automation_state')) {
+            $this->state[(string) $binds[0]] = (string) $binds[1];
+            return true;
+        }
+        if (str_starts_with($sql, 'CREATE TABLE `' . self::KEYS . '`')) {
+            // Run Upgrade creating the new table.
+            ClaimRevStubState::$missingTables = array_values(array_diff(ClaimRevStubState::$missingTables, [self::KEYS]));
             return true;
         }
 
