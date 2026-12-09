@@ -230,6 +230,11 @@ Shown when `oe_claimrev_enable_auto_post` is on. It sits next to Part 1's Auto-b
 Found while reviewing auto-post against ClaimProcessingSystem. The module works around both; fixing
 them server-side makes paging exact.
 
+**Status:** fixed in ClaimRev PBI #1961 (PR 674, merged to master as `8ffb17c08`, 2026-12-09); live
+once that build is deployed to production. The same PBI stopped the duplicate-file check from treating
+its own lookup errors as duplicates. None of it changes the module's contract, and the module's
+safeguards (day completeness, re-reading yesterday) stay in place regardless.
+
 - **Stable sort.** `SearchClaimPaymentsInfos` sorts only by `{PayerName, ReceivedDate}`. Every advice
   from one 835 ties, and Mongo's top-k sort with `$skip` doesn't guarantee a stable order for ties, so
   pages can overlap or omit rows. Add `_id` as a final sort key.
