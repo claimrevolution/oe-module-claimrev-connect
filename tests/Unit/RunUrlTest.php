@@ -80,6 +80,26 @@ final class RunUrlTest extends TestCase
         }
     }
 
+    public function testForThisSiteUsesCoresSiteAddressWebrootAndSite(): void
+    {
+        \ClaimRevStubState::reset();
+        \ClaimRevStubState::$globals = [
+            'site_addr_oath' => 'https://emr.example.com',
+            'OE_SITE_DIR' => '/var/www/openemr/sites/clinic2',
+        ];
+        self::assertSame(
+            'https://emr.example.com/interface/modules/custom_modules/' . basename(dirname(__DIR__, 2)) . '/public/run.php?site=clinic2',
+            RunUrl::forThisSite()
+        );
+    }
+
+    public function testSiteLabel(): void
+    {
+        self::assertSame('Main Clinic', RunUrl::siteLabel(' Main Clinic ', 'default'));
+        self::assertSame('Main Clinic (clinic2)', RunUrl::siteLabel('Main Clinic', 'clinic2'));
+        self::assertSame('OpenEMR', RunUrl::siteLabel('', 'default'));
+    }
+
     public function testIsHttps(): void
     {
         self::assertTrue(RunUrl::isHttps('https://a.example.com/x'));

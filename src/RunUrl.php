@@ -14,6 +14,8 @@ declare(strict_types=1);
 
 namespace OpenEMR\Modules\ClaimRevConnector;
 
+use OpenEMR\Core\OEGlobalsBag;
+
 /**
  * problems() mirrors the checks the ClaimRev server makes on Register
  * (https only, no user:pass@, no IP literal, no single-label, .local or
@@ -41,6 +43,30 @@ final class RunUrl
             $url .= '?site=' . rawurlencode($siteId);
         }
         return $url;
+    }
+
+    /**
+     * This site's run URL. The scheme and host are core's site_addr_oath
+     * global: the admin's override when set, otherwise what core resolved
+     * from the request (REQUEST_SCHEME and the Host / X-Forwarded-Host
+     * headers; core does not look at X-Forwarded-Proto, so neither does this).
+     */
+    public static function forThisSite(): string
+    {
+        $globals = OEGlobalsBag::getInstance();
+        return self::build(
+            $globals->getString('site_addr_oath'),
+            ModuleWeb::webroot(),
+            ModuleWeb::moduleDir(),
+            SetupChecklistFacts::siteId($globals->getString('OE_SITE_DIR'))
+        );
+    }
+
+    /** How ClaimRev labels this site: the OpenEMR name, plus the site id on multi-site. */
+    public static function siteLabel(string $openemrName, string $siteId): string
+    {
+        $label = trim($openemrName) !== '' ? trim($openemrName) : 'OpenEMR';
+        return $siteId !== '' && $siteId !== 'default' ? $label . ' (' . $siteId . ')' : $label;
     }
 
     public static function isHttps(string $url): bool

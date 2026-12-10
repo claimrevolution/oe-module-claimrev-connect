@@ -19,7 +19,9 @@ declare(strict_types=1);
     use OpenEMR\Common\Csrf\CsrfUtils;
     use OpenEMR\Core\Header;
     use OpenEMR\Core\OEGlobalsBag;
+    use OpenEMR\Modules\ClaimRevConnector\Bootstrap;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
+    use OpenEMR\Modules\ClaimRevConnector\ClaimRevApiException;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevAuthenticationException;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevEnvironment;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevModuleSetup;
@@ -33,6 +35,11 @@ declare(strict_types=1);
     use OpenEMR\Modules\ClaimRevConnector\ModuleWeb;
     use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
     use OpenEMR\Modules\ClaimRevConnector\NpiValidator;
+    use OpenEMR\Modules\ClaimRevConnector\RunEndpoint;
+    use OpenEMR\Modules\ClaimRevConnector\RunUrl;
+    use OpenEMR\Modules\ClaimRevConnector\RunUrlRegistration;
+    use OpenEMR\Modules\ClaimRevConnector\RunUrlSelfCheck;
+    use OpenEMR\Modules\ClaimRevConnector\RunUrlStore;
     use OpenEMR\Modules\ClaimRevConnector\SetupChecklist;
     use OpenEMR\Modules\ClaimRevConnector\SetupChecklistFacts;
     use OpenEMR\Modules\ClaimRevConnector\SetupConnectionCheck;
@@ -49,6 +56,8 @@ if (!AclMain::aclCheckCore('admin', 'manage_modules')) {
 
 $actionMessage = '';
 $errorMessage = '';
+// The run URL secret, set only in the response that generated it: shown once, never stored in the session.
+$runUrlShownSecret = null;
 if (ModuleInput::isPostRequest()) {
     if (!CsrfHelper::verifyCsrfToken(ModuleInput::postString('csrf_token_form'), 'ClaimRevModule')) {
         CsrfUtils::csrfNotVerified();
@@ -259,6 +268,89 @@ if (ModuleInput::isPostRequest()) {
             }
         }
     }
+    $runUrlActions = ['runUrlEnable', 'runUrlRegenerate', 'runUrlDisable', 'runUrlRegister', 'runUrlUnregister'];
+    if (array_filter($runUrlActions, static fn (string $a): bool => ModuleInput::postExists($a)) !== []) {
+        // Run URL card. Never logs or echoes the secret except into the one-time display.
+        try {
+            $runUrlStore = new RunUrlStore();
+            $runUrlCurrent = RunUrl::forThisSite();
+            $runUrlOeGlobals = OEGlobalsBag::getInstance();
+            $runUrlLabel = RunUrl::siteLabel(
+                $runUrlOeGlobals->getString('openemr_name'),
+                SetupChecklistFacts::siteId($runUrlOeGlobals->getString('OE_SITE_DIR'))
+            );
+            // Checks the URL and certificate first; signs in to ClaimRev only when it gets that far.
+            $runUrlRegister = static function (string $url, string $secret) use ($runUrlLabel): array {
+                return RunUrlRegistration::register(
+                    $url,
+                    $secret,
+                    static fn (string $u): string => RunUrlSelfCheck::make()->check($u),
+                    static fn (string $u, string $s): array => ClaimRevApi::makeFromGlobals(true)->registerRunner($u, $s, Bootstrap::MODULE_VERSION, $runUrlLabel)
+                );
+            };
+            // Message for a register result; records the registration when it worked.
+            $runUrlReport = static function (array $result, string $url) use ($runUrlStore, &$actionMessage, &$errorMessage): void {
+                if ($result['outcome'] === RunUrlRegistration::OUTCOME_REGISTERED) {
+                    $runUrlStore->saveRegistration($url, date('Y-m-d H:i:s'));
+                    $actionMessage .= ($actionMessage !== '' ? ' ' : '') . xlt("Registered with ClaimRev. ClaimRev will call the run URL.")
+                        . ($result['note'] !== '' ? '<br><small>' . text($result['note']) . '</small>' : '');
+                } else {
+                    $errorMessage .= ($errorMessage !== '' ? '<br>' : '') . xlt("Not registered with ClaimRev.") . ' ' . text($result['message']);
+                }
+            };
+            $runUrlUnregister = static function (string $url): void {
+                try {
+                    ClaimRevApi::makeFromGlobals(true)->unregisterRunner($url);
+                } catch (ClaimRevApiException $e) {
+                    if ($e->httpStatusCode !== 404) {
+                        throw $e;
+                    }
+                }
+            };
+
+            if (ModuleInput::postExists('runUrlEnable')) {
+                $runUrlShownSecret = $runUrlStore->enable();
+                $actionMessage = xlt("The run URL is on. Copy the secret below now: it is not shown again.");
+            } elseif (ModuleInput::postExists('runUrlRegenerate')) {
+                $runUrlShownSecret = $runUrlStore->regenerate();
+                $actionMessage = xlt("New secret generated. The old one no longer works. Copy the new one below now: it is not shown again.");
+                $runUrlRegistered = $runUrlStore->registration();
+                if ($runUrlRegistered !== null) {
+                    // ClaimRev holds the old secret: send it the new one.
+                    $runUrlReport($runUrlRegister($runUrlRegistered['runUrl'], $runUrlShownSecret), $runUrlRegistered['runUrl']);
+                }
+            } elseif (ModuleInput::postExists('runUrlDisable')) {
+                $runUrlRegistered = $runUrlStore->registration();
+                if ($runUrlRegistered !== null) {
+                    try {
+                        $runUrlUnregister($runUrlRegistered['runUrl']);
+                    } catch (\Throwable $e) {
+                        error_log('ClaimRev Connect: unregistering the run URL failed: ' . $e->getMessage());
+                        $errorMessage = xlt("ClaimRev could not be told to stop calling the run URL. It is off here, so its calls are refused.");
+                    }
+                }
+                $runUrlStore->disable();
+                $actionMessage = xlt("The run URL is off and its secret is deleted.");
+            } elseif (ModuleInput::postExists('runUrlRegister')) {
+                $runUrlSecret = $runUrlStore->isEnabled() ? $runUrlStore->secret() : null;
+                if ($runUrlSecret === null) {
+                    $errorMessage = xlt("Turn on the run URL first. If it is on, click Regenerate secret.");
+                } else {
+                    $runUrlReport($runUrlRegister($runUrlCurrent, $runUrlSecret), $runUrlCurrent);
+                }
+            } elseif (ModuleInput::postExists('runUrlUnregister')) {
+                $runUrlRegistered = $runUrlStore->registration();
+                if ($runUrlRegistered !== null) {
+                    $runUrlUnregister($runUrlRegistered['runUrl']);
+                }
+                $runUrlStore->clearRegistration();
+                $actionMessage = xlt("ClaimRev will stop calling the run URL.");
+            }
+        } catch (\Throwable $e) {
+            error_log('ClaimRev Connect: run URL action failed: ' . get_class($e) . ': ' . $e->getMessage());
+            $errorMessage = xlt("The run URL was not changed. If you just upgraded the module, click Run Upgrade and try again. Details are in the server error log.");
+        }
+    }
     if (ModuleInput::postExists('createPartner')) {
         $idNumber = ModuleInput::postString('partnerIdNumber');
         $senderId = ModuleInput::postString('partnerSenderId');
@@ -318,6 +410,30 @@ $npiSourceLabels = [
 $hasNpiBillAccess = AclMain::aclCheckCore('acct', 'bill');
 
 $services = ClaimRevModuleSetup::getBackgroundServices();
+
+// Run URL card: stored state only, plus ClaimRev's Status when a registration is
+// recorded. Fault-bounded so it never blanks the Setup page.
+$runUrlCard = null;
+try {
+    $runUrlCardStore = new RunUrlStore();
+    $runUrlCardRegistration = $runUrlCardStore->registration();
+    $runUrlCard = [
+        'enabled' => $runUrlCardStore->isEnabled(),
+        'url' => RunUrl::forThisSite(),
+        'lastCall' => $runUrlCardStore->lastCall(),
+        'registration' => $runUrlCardRegistration,
+        'status' => null,
+    ];
+    $runUrlCard['problems'] = RunUrl::problems($runUrlCard['url']);
+    if ($runUrlCard['enabled'] && $runUrlCardRegistration !== null) {
+        $runUrlCard['status'] = RunUrlRegistration::status(
+            $runUrlCardRegistration['runUrl'],
+            static fn (string $u): array => ClaimRevApi::makeFromGlobals(true)->runnerStatus($u)
+        );
+    }
+} catch (\Throwable $e) {
+    error_log('ClaimRev Connect: loading the run URL card failed: ' . $e->getMessage());
+}
 
 // The checklist reads facts only (no API call); each fact is guarded in
 // SetupChecklistFacts, and this outer guard keeps any surprise off the page.
@@ -558,6 +674,135 @@ $checklistBadges = [
                                 <button type="submit" name="runMigrations" class="btn btn-secondary"><?php echo xlt("Run Upgrade"); ?></button>
                                 <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
                             </form>
+                        </div>
+                    </div>
+
+                    <div class="card mb-3" id="claimrev-run-url">
+                        <div class="card-header d-flex justify-content-between align-items-center">
+                            <h6 class="mb-0"><?php echo xlt("Run URL (sites without cron)"); ?></h6>
+                            <?php if ($runUrlCard !== null) { ?>
+                                <span class="badge <?php echo $runUrlCard['enabled'] ? 'badge-success' : 'badge-secondary'; ?>"><?php echo $runUrlCard['enabled'] ? xlt("On") : xlt("Off"); ?></span>
+                            <?php } ?>
+                        </div>
+                        <div class="card-body small">
+                            <?php if ($runUrlCard === null) { ?>
+                                <p class="text-warning mb-0"><?php echo xlt("The run URL settings could not be loaded. If you just upgraded the module, click Run Upgrade. Details are in the server error log."); ?></p>
+                            <?php } else {
+                                $runUrlHidden = '<input type="hidden" name="csrf_token_form" value="' . attr(CsrfHelper::collectCsrfToken('ClaimRevModule')) . '" />';
+                                ?>
+                                <p><?php echo xlt("OpenEMR runs background services only while someone is logged in, unless cron runs them. If you can't add cron, ClaimRev (or any external pinger) can call this URL every few minutes to send claims, pick up reports and post ERAs. A call runs only the ClaimRev services that are due, and only with the secret."); ?></p>
+                                <?php if (!$runUrlCard['enabled']) { ?>
+                                    <form method="post" action="setup.php" class="mb-0">
+                                        <button type="submit" name="runUrlEnable" class="btn btn-primary btn-sm"><?php echo xlt("Turn on and generate a secret"); ?></button>
+                                        <?php echo $runUrlHidden; ?>
+                                    </form>
+                                <?php } else { ?>
+                                    <div class="form-group mb-2">
+                                        <label class="mb-1 font-weight-bold" for="claimrevRunUrl"><?php echo xlt("Run URL"); ?></label>
+                                        <input type="text" readonly class="form-control form-control-sm text-monospace" id="claimrevRunUrl" value="<?php echo attr($runUrlCard['url']); ?>" onclick="this.select();" />
+                                    </div>
+                                    <?php if (!RunUrl::isHttps($runUrlCard['url'])) { ?>
+                                        <div class="alert alert-warning py-1 mb-2"><?php echo xlt("This site isn't reached over HTTPS. The secret would cross the internet unencrypted, and ClaimRev only calls HTTPS sites. Put the site behind HTTPS (or set Site Address Override under Administration > Globals > Connectors to its https:// address)."); ?></div>
+                                    <?php } ?>
+                                    <?php if ($runUrlCard['problems'] !== []) { ?>
+                                        <div class="alert alert-warning py-1 mb-2">
+                                            <?php echo xlt("ClaimRev can't call this URL:"); ?>
+                                            <ul class="mb-0 pl-3">
+                                                <?php foreach ($runUrlCard['problems'] as $runUrlProblem) { ?>
+                                                    <li><?php echo text(xl(RunUrl::reason($runUrlProblem))); ?></li>
+                                                <?php } ?>
+                                            </ul>
+                                            <?php echo xlt("Use cron, or a pinger inside your network, instead."); ?>
+                                        </div>
+                                    <?php } ?>
+
+                                    <?php if ($runUrlShownSecret !== null) { ?>
+                                        <div class="alert alert-info py-2 mb-2">
+                                            <label class="mb-1 font-weight-bold" for="claimrevRunSecret"><?php echo xlt("Secret (shown once)"); ?></label>
+                                            <input type="text" readonly class="form-control form-control-sm text-monospace" id="claimrevRunSecret" value="<?php echo attr($runUrlShownSecret); ?>" onclick="this.select();" autocomplete="off" />
+                                            <small><?php echo xlt("Copy it now. It is stored encrypted and is not shown again; Regenerate secret replaces it."); ?></small>
+                                        </div>
+                                    <?php } else { ?>
+                                        <p class="mb-2"><?php echo xlt("Secret"); ?>: <span class="text-muted"><?php echo xlt("set (hidden). Lost it? Regenerate it."); ?></span></p>
+                                    <?php } ?>
+
+                                    <div class="border rounded p-2 mb-2">
+                                        <strong><?php echo xlt("ClaimRev"); ?></strong>
+                                        <?php $runUrlRegistered = $runUrlCard['registration']; ?>
+                                        <?php if ($runUrlRegistered === null) { ?>
+                                            <p class="mb-1"><?php echo xlt("Not registered. Register to have ClaimRev call the run URL every few minutes. This server first checks that ClaimRev would accept its certificate."); ?></p>
+                                            <form method="post" action="setup.php" class="mb-0">
+                                                <button type="submit" name="runUrlRegister" class="btn btn-outline-primary btn-sm"<?php echo $runUrlCard['problems'] !== [] ? ' disabled' : ''; ?>><?php echo xlt("Register with ClaimRev"); ?></button>
+                                                <?php echo $runUrlHidden; ?>
+                                            </form>
+                                        <?php } else {
+                                            $runUrlStatus = $runUrlCard['status'];
+                                            ?>
+                                            <p class="mb-1"><?php echo xlt("Registered"); ?> <?php echo text($runUrlRegistered['at']); ?>.
+                                                <?php if ($runUrlRegistered['runUrl'] !== $runUrlCard['url']) { ?>
+                                                    <br><span class="text-warning"><?php echo xlt("It was registered as"); ?> <span class="text-monospace"><?php echo text($runUrlRegistered['runUrl']); ?></span>. <?php echo xlt("Click Re-register to use the URL above."); ?></span>
+                                                <?php } ?>
+                                            </p>
+                                            <?php if ($runUrlStatus === null || $runUrlStatus['state'] === RunUrlRegistration::STATUS_UNAVAILABLE) { ?>
+                                                <p class="mb-1 text-muted"><?php echo xlt("ClaimRev status unavailable."); ?></p>
+                                            <?php } elseif ($runUrlStatus['state'] === RunUrlRegistration::STATUS_NOT_ENABLED) { ?>
+                                                <p class="mb-1 text-muted"><?php echo xlt("ClaimRev hasn't enabled this yet. Use an external pinger with the URL and secret."); ?></p>
+                                            <?php } else { ?>
+                                                <?php if ($runUrlStatus['paused']) { ?>
+                                                    <div class="alert alert-danger py-1 mb-1">
+                                                        <?php echo xlt("ClaimRev has paused calling this site"); ?><?php echo $runUrlStatus['lastError'] !== '' ? ': ' . text($runUrlStatus['lastError']) : '.'; ?>
+                                                        <?php echo xlt("Fix the cause, then click Re-register."); ?>
+                                                    </div>
+                                                <?php } elseif (!$runUrlStatus['registered']) { ?>
+                                                    <p class="mb-1 text-warning"><?php echo xlt("ClaimRev has no registration for this URL. Click Re-register."); ?></p>
+                                                <?php } ?>
+                                                <table class="table table-sm table-borderless mb-1">
+                                                    <tr><td class="p-0 pr-2"><?php echo xlt("Last call by ClaimRev"); ?></td><td class="p-0"><?php echo text($runUrlStatus['lastPingAt'] !== '' ? $runUrlStatus['lastPingAt'] : xl('Not yet')); ?></td></tr>
+                                                    <tr><td class="p-0 pr-2"><?php echo xlt("Last answer"); ?></td><td class="p-0"><?php echo text($runUrlStatus['lastStatusCode'] !== null ? (string) $runUrlStatus['lastStatusCode'] : '-'); ?></td></tr>
+                                                    <?php if ($runUrlStatus['lastError'] !== '' && !$runUrlStatus['paused']) { ?>
+                                                        <tr><td class="p-0 pr-2"><?php echo xlt("Last error"); ?></td><td class="p-0"><?php echo text($runUrlStatus['lastError']); ?></td></tr>
+                                                    <?php } ?>
+                                                    <tr><td class="p-0 pr-2"><?php echo xlt("Failures in a row"); ?></td><td class="p-0"><?php echo text((string) $runUrlStatus['consecutiveFailures']); ?></td></tr>
+                                                </table>
+                                            <?php } ?>
+                                            <form method="post" action="setup.php" class="d-inline">
+                                                <button type="submit" name="runUrlRegister" class="btn btn-outline-primary btn-sm"<?php echo $runUrlCard['problems'] !== [] ? ' disabled' : ''; ?>><?php echo xlt("Re-register"); ?></button>
+                                                <?php echo $runUrlHidden; ?>
+                                            </form>
+                                            <form method="post" action="setup.php" class="d-inline">
+                                                <button type="submit" name="runUrlUnregister" class="btn btn-outline-secondary btn-sm"><?php echo xlt("Unregister"); ?></button>
+                                                <?php echo $runUrlHidden; ?>
+                                            </form>
+                                        <?php } ?>
+                                    </div>
+
+                                    <p class="mb-2"><?php echo xlt("Last call"); ?>:
+                                        <?php if ($runUrlCard['lastCall'] === null) { ?>
+                                            <span class="text-muted"><?php echo xlt("none yet"); ?></span>
+                                        <?php } else { ?>
+                                            <?php echo text(date('Y-m-d H:i:s', $runUrlCard['lastCall']['at'])); ?>
+                                            <?php echo xlt("from"); ?> <?php echo text($runUrlCard['lastCall']['address']); ?>
+                                            (<?php echo text($runUrlCard['lastCall']['result']); ?>)
+                                        <?php } ?>
+                                    </p>
+
+                                    <details class="mb-2">
+                                        <summary><?php echo xlt("Use an external pinger instead"); ?></summary>
+                                        <p class="mt-1 mb-1"><?php echo xlt("Have it POST to the run URL every 5 minutes with the secret in a header (never in the URL):"); ?></p>
+                                        <pre class="bg-light p-1 mb-1 small"><?php echo text('curl -fsS -X POST -H "' . RunEndpoint::HEADER_AUTHORIZATION . ': Bearer <secret>" ' . $runUrlCard['url']); ?></pre>
+                                        <p class="mb-0"><?php echo xlt("Or sign each call: header X-ClaimRev-Timestamp (unix seconds) and X-ClaimRev-Signature = lowercase hex HMAC-SHA256 of timestamp, newline, POST, newline, the URL path with its query string, keyed with the secret text. Answers: 204 ran, 429 called again within 60 seconds, 403 wrong secret, 503 off."); ?></p>
+                                    </details>
+
+                                    <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Replace the secret? Pingers using the old one stop working until they get the new one.")); ?>);">
+                                        <button type="submit" name="runUrlRegenerate" class="btn btn-outline-secondary btn-sm"><?php echo xlt("Regenerate secret"); ?></button>
+                                        <?php echo $runUrlHidden; ?>
+                                    </form>
+                                    <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Turn off the run URL? Its secret is deleted, and ClaimRev is asked to stop calling it.")); ?>);">
+                                        <button type="submit" name="runUrlDisable" class="btn btn-outline-danger btn-sm"><?php echo xlt("Turn off"); ?></button>
+                                        <?php echo $runUrlHidden; ?>
+                                    </form>
+                                <?php } ?>
+                            <?php } ?>
                         </div>
                     </div>
                 </div>
