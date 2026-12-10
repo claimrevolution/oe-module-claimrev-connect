@@ -97,8 +97,25 @@ $ignoreAuth = 1;
 // Core's cron entry does the same: the session must store site_id.
 $sessionAllowWrite = true;
 
+// If the database is down, core's sql.inc.php echoes an HTML "Check that you can
+// ping the server ..." message (with the DB host) and dies inside globals.php,
+// before any try block here. This shutdown function swaps that for a bare 503.
+// It is transient, so no X-ClaimRev-Run: disabled header (that tells ClaimRev to pause).
+$claimrevBootstrapped = false;
+register_shutdown_function(static function () use (&$claimrevBootstrapped): void {
+    if ($claimrevBootstrapped || headers_sent()) {
+        return;
+    }
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    http_response_code(503);
+    header('Cache-Control: no-store');
+});
+
 ob_start();
 require_once __DIR__ . '/../../../../globals.php';
+$claimrevBootstrapped = true;
 
 if (!class_exists(RunUrlStore::class)) {
     // The module is not enabled in OpenEMR, so the run URL is off.
@@ -114,21 +131,23 @@ set_time_limit(120);
 // caller may still be held, so the run gets a shorter budget.
 $claimrevSent = false;
 $claimrevAccept = static function () use ($claimrevRunHeaders, &$claimrevSent): bool {
-    $claimrevSent = true;
     $claimrevRunHeaders(202);
     header('Content-Length: 0');
     if (function_exists('fastcgi_finish_request')) {
         fastcgi_finish_request();
+        $claimrevSent = true;
         ob_start();
         return true;
     }
     if (function_exists('litespeed_finish_request')) {
         litespeed_finish_request();
+        $claimrevSent = true;
         ob_start();
         return true;
     }
     header('Connection: close');
     flush();
+    $claimrevSent = true;
     // Nothing the services print may follow the empty answer.
     ob_start();
     return false;

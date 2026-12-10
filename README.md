@@ -268,6 +268,11 @@ it (the old one keeps working for 10 minutes, so pingers can catch up),
     (nginx + PHP-FPM: `fastcgi_param HTTPS on;`; Apache:
     `SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on`, with the origin
     reachable only through Cloudflare).
+  - **GCP HTTPS load balancers** (and PHP directly behind Cloudflare) connect
+    from public addresses, so `X-Forwarded-Proto` is ignored there. Set
+    `HTTPS=on` in the web server instead, e.g. Apache
+    `SetEnvIf X-Forwarded-Proto https HTTPS=on` scoped to the load balancer,
+    or nginx `fastcgi_param HTTPS on;`.
 
   If PHP doesn't see HTTPS, every call is refused, and **Register with
   ClaimRev** says "PHP on this server doesn't see requests as HTTPS".

@@ -32,6 +32,13 @@ final class RunUrlStoreTest extends TestCase
             if (str_starts_with($sql, 'SELECT `value` FROM mod_claimrev_automation_state')) {
                 return $this->rows[(string) $binds[0]] ?? null;
             }
+            if ($sql === RunUrlStore::SAVE_SIGNED_SQL) {
+                $name = (string) $binds[0];
+                if ((int) ($this->rows[$name] ?? 0) < (int) $binds[1]) {
+                    $this->rows[$name] = (string) $binds[1];
+                }
+                return true;
+            }
             if (str_starts_with($sql, 'INSERT INTO mod_claimrev_automation_state')) {
                 $this->rows[(string) $binds[0]] = (string) $binds[1];
                 return true;
@@ -214,6 +221,22 @@ final class RunUrlStoreTest extends TestCase
         self::assertSame(0, $store->lastSignedTimestamp());
         $store->saveSignedTimestamp(1765400000);
         self::assertSame(1765400000, $store->lastSignedTimestamp());
+    }
+
+    public function testSignedTimestampNeverDecreasesAndIsOneUnloggedStatement(): void
+    {
+        $store = new RunUrlStore();
+        $store->saveSignedTimestamp(2000);
+        $store->saveSignedTimestamp(1500);
+        self::assertSame(2000, $store->lastSignedTimestamp());
+        $writes = array_values(array_filter(
+            \ClaimRevStubState::$queries,
+            static fn (array $q): bool => $q['sql'] === RunUrlStore::SAVE_SIGNED_SQL
+        ));
+        self::assertCount(2, $writes);
+        self::assertSame([AutomationState::RUN_URL_LAST_SIGNED, '1500'], $writes[1]['binds']);
+        self::assertTrue($writes[1]['noLog']);
+        self::assertStringContainsString('ON DUPLICATE KEY UPDATE value = IF(CAST(value AS UNSIGNED) < CAST(VALUES(value) AS UNSIGNED)', RunUrlStore::SAVE_SIGNED_SQL);
     }
 
     public function testStatusIsCachedFor90SecondsPerUrl(): void

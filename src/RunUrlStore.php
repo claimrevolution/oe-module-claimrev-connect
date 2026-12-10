@@ -49,6 +49,9 @@ final class RunUrlStore implements RunEndpointState
     private const FAIL_PRUNE_SQL = 'DELETE FROM mod_claimrev_automation_state WHERE `name` LIKE ? '
         . 'AND (updated_at IS NULL OR updated_at < (NOW() - INTERVAL 1 HOUR))';
 
+    public const SAVE_SIGNED_SQL = 'INSERT INTO mod_claimrev_automation_state (name, value, updated_at) VALUES (?, ?, NOW()) '
+        . 'ON DUPLICATE KEY UPDATE value = IF(CAST(value AS UNSIGNED) < CAST(VALUES(value) AS UNSIGNED), VALUES(value), value), updated_at = NOW()';
+
     private const FAIL_COUNT_SQL = 'SELECT COUNT(*) AS n FROM mod_claimrev_automation_state WHERE `name` LIKE ?';
 
     public function isEnabled(): bool
@@ -172,7 +175,8 @@ final class RunUrlStore implements RunEndpointState
 
     public function saveSignedTimestamp(int $timestamp): void
     {
-        AutomationState::set(AutomationState::RUN_URL_LAST_SIGNED, (string) $timestamp, true);
+        // One statement, so concurrent calls can never store an older value over a newer one.
+        QueryUtils::sqlStatementThrowException(self::SAVE_SIGNED_SQL, [AutomationState::RUN_URL_LAST_SIGNED, (string) $timestamp], true);
     }
 
     public function tryBeginRun(int $now, int $minGapSeconds): bool
