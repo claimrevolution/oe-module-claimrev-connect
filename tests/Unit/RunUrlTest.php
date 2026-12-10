@@ -1,0 +1,89 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
+
+use OpenEMR\Modules\ClaimRevConnector\RunUrl;
+use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\TestCase;
+
+final class RunUrlTest extends TestCase
+{
+    public function testBuildsTheUrlWithWebroot(): void
+    {
+        self::assertSame(
+            'https://emr.example.com/openemr/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php',
+            RunUrl::build('https://emr.example.com', '/openemr', 'oe-module-claimrev-connect', 'default')
+        );
+    }
+
+    public function testRootInstallAndTrailingSlash(): void
+    {
+        self::assertSame(
+            'https://emr.example.com/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php',
+            RunUrl::build('https://emr.example.com/', '', 'oe-module-claimrev-connect', 'default')
+        );
+    }
+
+    public function testMultiSiteAddsTheSite(): void
+    {
+        self::assertSame(
+            'https://emr.example.com/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php?site=clinic2',
+            RunUrl::build('https://emr.example.com', '', 'oe-module-claimrev-connect', 'clinic2')
+        );
+    }
+
+    public function testValidPublicHttpsUrlHasNoProblems(): void
+    {
+        self::assertSame([], RunUrl::problems('https://emr.example.com/openemr/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php'));
+        self::assertSame([], RunUrl::problems('https://oe8.claimrev.com:8443/x/run.php?site=default'));
+    }
+
+    /** @return iterable<string, array{0: string, 1: string}> */
+    public static function badUrls(): iterable
+    {
+        yield 'http' => ['http://emr.example.com/run.php', RunUrl::PROBLEM_NOT_HTTPS];
+        yield 'no scheme' => ['emr.example.com/run.php', RunUrl::PROBLEM_NOT_HTTPS];
+        yield 'credentials' => ['https://user:pass@emr.example.com/run.php', RunUrl::PROBLEM_CREDENTIALS];
+        yield 'user only' => ['https://user@emr.example.com/run.php', RunUrl::PROBLEM_CREDENTIALS];
+        yield 'ipv4' => ['https://203.0.113.10/run.php', RunUrl::PROBLEM_IP_ADDRESS];
+        yield 'ipv4 with port' => ['https://203.0.113.10:8443/run.php', RunUrl::PROBLEM_IP_ADDRESS];
+        yield 'ipv6' => ['https://[2001:db8::1]/run.php', RunUrl::PROBLEM_IP_ADDRESS];
+        yield 'ipv6 loopback' => ['https://[::1]:9300/run.php', RunUrl::PROBLEM_IP_ADDRESS];
+        yield 'single label' => ['https://localhost/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield 'single label with trailing dot' => ['https://openemr./run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.local' => ['https://emr.clinic.local/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.LOCAL' => ['https://EMR.LOCAL/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.internal' => ['https://openemr.internal/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield 'no host' => ['https:///run.php', RunUrl::PROBLEM_NO_HOST];
+    }
+
+    #[DataProvider('badUrls')]
+    public function testRejectsWhatClaimRevRejects(string $url, string $problem): void
+    {
+        self::assertContains($problem, RunUrl::problems($url));
+    }
+
+    public function testReportsEveryProblem(): void
+    {
+        $problems = RunUrl::problems('http://u:p@localhost/run.php');
+        self::assertContains(RunUrl::PROBLEM_NOT_HTTPS, $problems);
+        self::assertContains(RunUrl::PROBLEM_CREDENTIALS, $problems);
+        self::assertContains(RunUrl::PROBLEM_INTERNAL_NAME, $problems);
+    }
+
+    public function testEveryProblemHasAReason(): void
+    {
+        foreach ([RunUrl::PROBLEM_NOT_HTTPS, RunUrl::PROBLEM_CREDENTIALS, RunUrl::PROBLEM_IP_ADDRESS, RunUrl::PROBLEM_INTERNAL_NAME, RunUrl::PROBLEM_NO_HOST] as $problem) {
+            self::assertNotSame('', RunUrl::reason($problem));
+        }
+    }
+
+    public function testIsHttps(): void
+    {
+        self::assertTrue(RunUrl::isHttps('https://a.example.com/x'));
+        self::assertTrue(RunUrl::isHttps('HTTPS://a.example.com/x'));
+        self::assertFalse(RunUrl::isHttps('http://a.example.com/x'));
+    }
+}

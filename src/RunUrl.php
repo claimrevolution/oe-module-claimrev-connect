@@ -1,0 +1,98 @@
+<?php
+
+/**
+ * The run URL: how it is built, and the rules ClaimRev's pinger applies before it will call it.
+ *
+ * @package   OpenEMR
+ * @link      https://www.open-emr.org
+ * @author    Brad Sharp <brad.sharp@claimrev.com>
+ * @copyright Copyright (c) 2026 Brad Sharp <brad.sharp@claimrev.com>
+ * @license   https://github.com/openemr/openemr/blob/master/LICENSE GNU General Public License 3
+ */
+
+declare(strict_types=1);
+
+namespace OpenEMR\Modules\ClaimRevConnector;
+
+/**
+ * problems() mirrors the checks the ClaimRev server makes on Register
+ * (https only, no user:pass@, no IP literal, no single-label, .local or
+ * .internal host), so Setup can say why before calling it.
+ */
+final class RunUrl
+{
+    public const PATH = '/public/run.php';
+
+    public const PROBLEM_NOT_HTTPS = 'not_https';
+    public const PROBLEM_CREDENTIALS = 'credentials';
+    public const PROBLEM_IP_ADDRESS = 'ip_address';
+    public const PROBLEM_INTERNAL_NAME = 'internal_name';
+    public const PROBLEM_NO_HOST = 'no_host';
+
+    /**
+     * @param string $siteAddress scheme and host as core resolves it (the site_addr_oath global), e.g. "https://emr.example.com"
+     * @param string $webroot "" for a root install, "/openemr" style otherwise
+     * @param string $siteId the OpenEMR site; anything but "default" is added as ?site=
+     */
+    public static function build(string $siteAddress, string $webroot, string $moduleDir, string $siteId): string
+    {
+        $url = rtrim($siteAddress, '/') . ModuleWeb::baseUrl($webroot, $moduleDir) . self::PATH;
+        if ($siteId !== '' && $siteId !== 'default') {
+            $url .= '?site=' . rawurlencode($siteId);
+        }
+        return $url;
+    }
+
+    public static function isHttps(string $url): bool
+    {
+        return strtolower((string) parse_url($url, PHP_URL_SCHEME)) === 'https';
+    }
+
+    /**
+     * Why ClaimRev would refuse this URL (PROBLEM_*), empty when it is acceptable.
+     *
+     * @return list<string>
+     */
+    public static function problems(string $url): array
+    {
+        $parts = parse_url($url);
+        if (!is_array($parts)) {
+            return [self::PROBLEM_NOT_HTTPS, self::PROBLEM_NO_HOST];
+        }
+        $problems = [];
+        if (strtolower($parts['scheme'] ?? '') !== 'https') {
+            $problems[] = self::PROBLEM_NOT_HTTPS;
+        }
+        if (isset($parts['user']) || isset($parts['pass'])) {
+            $problems[] = self::PROBLEM_CREDENTIALS;
+        }
+        $host = strtolower($parts['host'] ?? '');
+        if ($host === '') {
+            $problems[] = self::PROBLEM_NO_HOST;
+            return $problems;
+        }
+        $bare = trim($host, '[]');
+        if (filter_var($bare, FILTER_VALIDATE_IP) !== false) {
+            $problems[] = self::PROBLEM_IP_ADDRESS;
+            return $problems;
+        }
+        $name = rtrim($host, '.');
+        if (!str_contains($name, '.') || str_ends_with($name, '.local') || str_ends_with($name, '.internal')) {
+            $problems[] = self::PROBLEM_INTERNAL_NAME;
+        }
+        return $problems;
+    }
+
+    /** Plain-English reason for one PROBLEM_* code. */
+    public static function reason(string $problem): string
+    {
+        return match ($problem) {
+            self::PROBLEM_NOT_HTTPS => 'The run URL must use https://. ClaimRev only calls sites over HTTPS.',
+            self::PROBLEM_CREDENTIALS => 'The run URL must not contain a user name or password.',
+            self::PROBLEM_IP_ADDRESS => 'The run URL uses an IP address. ClaimRev needs a public host name (e.g. emr.yourpractice.com).',
+            self::PROBLEM_INTERNAL_NAME => 'The run URL uses an internal host name (a single name, or one ending in .local or .internal). ClaimRev needs a public host name.',
+            self::PROBLEM_NO_HOST => 'The run URL has no host name.',
+            default => 'The run URL is not accepted by ClaimRev.',
+        };
+    }
+}
