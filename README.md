@@ -183,6 +183,84 @@ a namespaced service class so the cron table can address it by name.
 The watchdog only resets services other than itself; otherwise a watchdog
 run that exceeds 10 minutes would clear its own running flag mid-execution.
 
+### Sites without cron
+
+OpenEMR runs background services only while someone is logged in (the
+browser polls them), unless cron runs them. When everyone logs out, claims,
+auto-bill and ERA auto-post stop until someone logs in again. The Setup
+checklist's **Background services are running** row warns when
+`ClaimRev_Send` hasn't started for 10 minutes, and the dashboard warns after
+30.
+
+**Best: a cron job**, as the web server user (`apache`, `www-data`, ...),
+every minute (`ClaimRev_Send` runs every minute). Replace the path and site:
+
+```
+# OpenEMR 8.1 and later (has bin/console background:services)
+* * * * * php /var/www/localhost/htdocs/openemr/bin/console background:services run --site=default
+
+# OpenEMR 7.0.x and 8.0.x
+* * * * * php /var/www/localhost/htdocs/openemr/library/ajax/execute_background_services.php default
+```
+
+The checklist row shows the exact line for the installed version.
+`background:services` exists in the 8.1.0 and 8.4.1+ tags (and the 8.1.x
+test tags in between). In the official Docker image, add it to the **host's**
+crontab and run it inside the container as `apache`:
+
+```
+* * * * * docker exec -u apache <container> php /var/www/localhost/htdocs/openemr/bin/console background:services run --site=default
+```
+
+**If cron isn't possible: the run URL.** Setup → **Run URL (sites without
+cron)** → **Turn on and generate a secret**. The secret (32 random bytes,
+base64url) is shown once and stored encrypted; **Regenerate secret** replaces
+it, **Turn off** deletes it. Off by default.
+
+- `POST <webroot>/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php`
+  (plus `?site=<id>` on a multi-site install) runs the `ClaimRev_*` services
+  that are due, and nothing else. It needs no OpenEMR login and reads no
+  patient or user data.
+- **Register with ClaimRev** has ClaimRev call it every few minutes. ClaimRev
+  needs `https://` on a public host name (not an IP address, a single name,
+  or `.local` / `.internal`) and a publicly trusted certificate; Setup checks
+  both first, by calling its own run URL with certificate checking on, and
+  then shows ClaimRev's status for the registration (last call, last answer,
+  failures in a row, paused and why).
+- **Or use any external pinger** (cron-job.org and similar) with the secret in
+  a header, never in the URL (a query-string key is refused, because it would
+  land in web server and proxy logs):
+
+  ```
+  curl -fsS -X POST -H "Authorization: Bearer <secret>" https://emr.example.com/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php
+  ```
+
+  or sign each call: `X-ClaimRev-Timestamp: <unix seconds>` and
+  `X-ClaimRev-Signature: <lowercase hex HMAC-SHA256(secret, timestamp + "\n" + "POST" + "\n" + path)>`,
+  where `path` is the request path with its query string and the key is the
+  secret's base64url text (not its decoded bytes). The timestamp must be within
+  300 seconds. Some Apache setups strip `Authorization` before PHP; the signed
+  headers always get through.
+- **HTTPS only.** A call that didn't arrive over HTTPS gets `403` with an
+  empty body before any auth header is read, and Setup refuses to generate a
+  secret or register unless the Setup page itself is served over HTTPS; the
+  URL it shows always starts with `https://`. HTTPS is decided the way core
+  decides it: the web server's `HTTPS` variable (set and not `off`) or
+  `REQUEST_SCHEME=https`. Core trusts no `X-Forwarded-Proto` rule, so neither
+  does the module: behind a TLS-terminating reverse proxy, have the web server
+  set `HTTPS=on` for proxied HTTPS requests (Apache:
+  `SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on`, with the server reachable
+  only through the proxy; nginx + PHP-FPM: `fastcgi_param HTTPS on;`).
+- Answers: `204` ran, `429` called again within 60 seconds, `403` not HTTPS,
+  wrong or missing secret, `503` off or not set up, `405` not a POST. After 10 failed
+  calls from one address in 10 minutes, that address gets `403` for 15
+  minutes without being checked (the address is `REMOTE_ADDR` plus
+  `X-Forwarded-For`, as core's login throttle builds it).
+- Services run one at a time under core's own lock (core's runner on 8.1+,
+  core's `running` flag claim on 7.0.x / 8.0.x), so cron, the browser poll and
+  the run URL never run the same service twice. Each call stops starting new
+  services after 90 seconds.
+
 ---
 
 ## Database tables

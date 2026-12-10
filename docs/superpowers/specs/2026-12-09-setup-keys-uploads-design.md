@@ -662,6 +662,7 @@ auto-bill and ERA auto-post stop until someone logs in again.
 | Default | **Off.** Turned on from Setup, which generates the secret. |
 | Secret | 32 random bytes, base64url. Stored **encrypted** (CryptoGen), not hashed, because HMAC verification needs it. Shown once; **Regenerate** replaces it. |
 | Auth | `X-ClaimRev-Timestamp` + `X-ClaimRev-Signature` (HMAC, below), or `Authorization: Bearer <secret>`. **Never a query-string key**: it would land in web server and proxy logs. |
+| HTTPS required | **HTTPS only** (decided 2026-12-10, replacing "warn when not HTTPS"). `run.php` answers a request that didn't arrive over HTTPS with 403 and an empty body before reading any auth header. Setup refuses Turn on / Regenerate secret / Register unless the Setup page itself is served over HTTPS ("The run URL needs this site to be served over HTTPS with a trusted certificate. Set up HTTPS first, or use cron."), and the URL it shows always starts with `https://`. HTTPS is decided as core decides it: `$_SERVER['HTTPS']` set and not `off`, or `REQUEST_SCHEME=https`. Core has no `X-Forwarded-Proto` trust rule on any supported version, so the module has none either; behind a TLS-terminating proxy the web server must set `HTTPS=on`. |
 | Registration with ClaimRev | The module calls `POST /api/OpenEmrRunner/v1/Register` `{runUrl, secret, moduleVersion, siteLabel}` with its account token. Unregister is `DELETE /api/OpenEmrRunner/v1/Register?runUrl=`, status is `GET /api/OpenEmrRunner/v1/Status?runUrl=`. These are being built server-side. Until they exist, Setup shows the URL and key for an external pinger. |
 
 ### HMAC
@@ -676,7 +677,7 @@ the request path including any query string (`?site=…`). The timestamp is unix
   data.
 - The only inputs are the auth headers and an optional `site`, accepted only if it names an existing site
   directory.
-- **Responses:** 204 ran · 429 within 60 s of the last run · 403 bad or missing auth · 503 disabled or
+- **Responses:** 204 ran · 429 within 60 s of the last run · 403 not HTTPS (empty body), or bad or missing auth · 503 disabled or
   not set up · 405 not POST. The body is empty or a single word, and errors go to the server log only.
 - **Failed-auth throttle:** after 10 failures from one address in 10 minutes, that address gets 403
   without checking for 15 minutes.
@@ -694,7 +695,7 @@ A **Run URL** card:
 - The secret, shown once after generating or regenerating.
 - A **Register with ClaimRev** button and its status (from the Status API).
 - Last call (time and address).
-- A warning when the site isn't reached over HTTPS.
+- HTTPS required: when the Setup page isn't served over HTTPS, a warning, and Turn on / Regenerate / Register are refused.
 
 ### Checklist and dashboard
 
@@ -711,3 +712,76 @@ A **Run URL** card:
   validation, and that only due `ClaimRev_*` services run.
 - Live: a curl with a correct and a wrong signature; a pinger keeps claims flowing with everyone logged
   out.
+
+### As built (2.3.0)
+
+- **Files.** `public/run.php` (thin shell) over `RunEndpoint` (pure decisions; injected state, service
+  runner and clock). `RunEndpointState` is the storage interface; `RunUrlStore` implements it.
+  `RunUrlSignature` (secret, HMAC, bearer), `RunUrl` (URL building and ClaimRev's URL rules),
+  `RunUrlServiceRunner` (due services), `RunUrlSelfCheck` (certificate self-check),
+  `RunUrlRegistration` (register flow and Status fault boundary), `BackgroundRunStatus` (last
+  `ClaimRev_Send` start, dashboard banner, cron line). `ClaimRevApi` gained `registerRunner()`,
+  `unregisterRunner()` and `runnerStatus()`.
+- **Secret and HMAC key.** 32 random bytes as base64url text without padding (43 characters). The
+  HMAC key and the bearer value are that **text**, used as a raw string, not the decoded bytes; the
+  stored (encrypted), shown, registered and verified forms are all the same text. Agreed test vector:
+  `hash_hmac('sha256', "1765400000\nPOST\n/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php", 'test-secret')`
+  = `718a90af5cece0f0bbb8888238dc812ea7e2e41c44feb0f440819db29eda1de8` (`RunUrlSignatureTest`).
+  The timestamp is hashed exactly as sent (digits only, at most 12). The path is `REQUEST_URI` as the
+  web server received it, so a proxy that rewrites the path breaks signatures (bearer still works).
+  When both signature headers and `Authorization` are present, the signature decides.
+- **Storage.** `mod_claimrev_automation_state` keys `run_url_enabled`, `run_url_secret`
+  (CryptoGen `encryptStandard`), `run_url_last_run` (unix seconds, the rate limit),
+  `run_url_last_call` (JSON `{at, address, result}`), `run_url_registration` (JSON `{runUrl, at}`) and
+  one `run_url_fail_<first 48 hex of sha256(address)>` row per failing address (JSON
+  `{n, since, until}`), pruned an hour after its last change. No new table: a handful of keys, nothing
+  to create before the feature works, and the existing state table is already guarded. Turn off
+  deletes the secret and the registration record.
+- **Order of checks in run.php.** Before OpenEMR loads (no database): HTTPS, then POST, then the query
+  string (any key other than `site` is 403, so a secret in the URL is never used), then `site` (core's
+  character rule, at most 64 characters, a directory under `sites/` holding `sqlconf.php`). `$_GET` is
+  then replaced with just the site (`default` when absent, so core never picks a site from the Host
+  header) and `$_POST` emptied; `$ignoreAuth = 1` and `$sessionAllowWrite = true`, as core's cron
+  entry does. After: the failed-auth block, then on/off (503), then auth (403; counted, recorded as
+  `denied`, logged with the address only), then the rate limit (a MySQL named lock plus
+  `run_url_last_run`; 429, recorded `rate-limited`), then the services (204, recorded `ran`; an
+  exception is 500 `error`). A module that is not enabled answers 503.
+- **Throttle address.** `REMOTE_ADDR` plus `X-Forwarded-For` in brackets, as core's
+  `collectIpAddresses()` builds `ip_string` for its login throttle, capped at 100 characters. Behind a
+  reverse proxy this keeps one caller from blocking everyone; the cost is that a caller can vary
+  `X-Forwarded-For` to dodge the count, which is acceptable because the secret is 256 bits. The
+  window is fixed: it starts at the first failure, and the 10th failure inside it blocks for 15
+  minutes. Blocked calls are not recorded or counted.
+- **Running services.** `RunUrlServiceRunner` selects `background_services` rows named `ClaimRev\_%`,
+  active, interval > 0 and `NOW() > next_run`, keeps only names the module defines, and runs them one
+  at a time in this process. On 8.1+ each goes through core's `BackgroundServiceRunner::run($name)`,
+  which runs a named service inline under its lease (run-all-due is avoided: on 8.4+ it spawns a PHP
+  process per service). On 7.0.2 / 8.0 it copies core's claim (`UPDATE ... SET running = 1,
+  next_run = NOW() + INTERVAL ? MINUTE WHERE name = ? AND running < 1 AND NOW() > next_run`, run only
+  when a row changed via `generic_sql_affected_rows()`, then `running = 0`, also from a shutdown
+  handler), calling the function and file from the module's own definitions, not the row. No new
+  service starts after 90 s; `set_time_limit(120)` and `ignore_user_abort(true)`.
+- **Setup card.** Turn on (secret shown once in that response only, never in the session),
+  Regenerate (re-registers when a registration is recorded), Turn off (unregisters, 404 ignored, then
+  deletes the secret). URL = `site_addr_oath` host with the scheme forced to `https://` + webroot +
+  module path + `?site=` when the site isn't `default`. Register: `RunUrl::problems()` (https, no
+  user:pass@, no IP literal, no single-label / `.local` / `.internal` host), then the self-check (POST
+  with no auth, verify on, connect 5 s, total 10 s; any HTTP answer passes; `NetworkCheck::classify()`
+  TLS_FAILED blocks with the agreed certificate message; anything else registers anyway with a note
+  that ClaimRev's status is the authority), then POST Register `{runUrl, secret, moduleVersion,
+  siteLabel}` (siteLabel = the `openemr_name` global, plus the site id on multi-site). 404 shows
+  "ClaimRev hasn't enabled this yet — use an external pinger with the URL and secret."; `isError` shows
+  the server's message. Status is called only while the run URL is on and a registration is recorded,
+  with a 5 s timeout, inside a fault boundary ("status unavailable"; 404 = not enabled yet); a paused
+  registration shows `lastError` and Re-register. The card also shows the last call and
+  external-pinger instructions.
+- **Checklist and dashboard.** "Last ran" is `next_run - INTERVAL execute_interval MINUTE` (every
+  runner sets `next_run = NOW() + interval` when it starts a service), compared with `NOW()` on the
+  database clock; a start before 2018 is the seeded value, "never ran". The checklist row
+  **Background services are running** (after Background services) passes within 10 minutes, else
+  warns with the cron line for this OpenEMR (`bin/console background:services run --site=<site>` when
+  `BackgroundServicesCommand` exists, else `library/ajax/execute_background_services.php <site>`) and
+  links to the card. The dashboard banner shows at 30 minutes, fault-bounded.
+- **Not done / open.** The self-check POST counts as one failed call for the server's own address
+  and shows as the last call (`denied`). The Status call can wait on a token request when no token is
+  cached. ClaimRev's `OpenEmrRunner` API was not available to test against.
