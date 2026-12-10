@@ -67,6 +67,13 @@ final class SetupChecklistFacts
         self::fact($facts, 'autoBill', static fn (): bool => TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_BILL)));
         self::fact($facts, 'autoPost', static fn (): bool => TypeCoerce::asBool($globals->get(GlobalConfig::CONFIG_ENABLE_AUTO_POST)));
         self::fact($facts, 'services', static fn (): array => self::services());
+        self::fact($facts, 'sendLastRun', static fn (): ?array => BackgroundRunStatus::sendLastRun());
+        self::fact($facts, 'cronLine', static fn (): string => BackgroundRunStatus::cronLine(
+            BackgroundRunStatus::hasConsoleCommand(),
+            $globals->getString('fileroot'),
+            self::siteId($globals->getString('OE_SITE_DIR'))
+        ));
+        self::fact($facts, 'runUrlEnabled', static fn (): bool => (new RunUrlStore())->isEnabled());
 
         self::fact($facts, 'missingTables', static fn (): array => self::missingTables(
             $tableSqlPath ?? dirname(__DIR__) . '/table.sql'
@@ -101,6 +108,13 @@ final class SetupChecklistFacts
                 ['exception' => $e]
             );
         }
+    }
+
+    /** The site id from OE_SITE_DIR (".../sites/<id>"), "default" when unknown. */
+    public static function siteId(string $siteDir): string
+    {
+        $id = basename(rtrim(str_replace('\\', '/', $siteDir), '/'));
+        return $id !== '' && $id !== '.' ? $id : 'default';
     }
 
     /** @return array{host: string, login: string}|null null when the ClaimRev partner is not found */

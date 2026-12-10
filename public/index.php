@@ -22,6 +22,7 @@ use OpenEMR\Common\Acl\AclMain;
 use OpenEMR\Core\Header;
 use OpenEMR\Core\OEGlobalsBag;
 use OpenEMR\Modules\ClaimRevConnector\AutomationDashboardService;
+use OpenEMR\Modules\ClaimRevConnector\BackgroundRunStatus;
 use OpenEMR\Modules\ClaimRevConnector\Bootstrap;
 use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
 use OpenEMR\Modules\ClaimRevConnector\DashboardService;
@@ -74,6 +75,15 @@ if ($autoPostEnabled) {
         error_log('oe-module-claimrev-connect: ERA auto-post dashboard card unavailable: ' . $e->getMessage());
         $autoPost = null;
     }
+}
+
+// Claims stop when nothing runs the background services (no cron, nobody
+// logged in). Fault-bounded like the cards above.
+$sendStalledBanner = null;
+try {
+    $sendStalledBanner = BackgroundRunStatus::stalledBanner(BackgroundRunStatus::sendLastRun());
+} catch (\Throwable $e) {
+    error_log('oe-module-claimrev-connect: background services banner unavailable: ' . $e->getMessage());
 }
 
 $contactInfo = ClaimRevApi::getSupportInfo();
@@ -144,6 +154,14 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                     <i class="fa fa-check-circle"></i>
                     <?php echo xlt("Version"); ?>: <?php echo text($installedVersion); ?>
                     &mdash; <?php echo xlt("up to date"); ?>
+                </div>
+            <?php } ?>
+
+            <?php if ($sendStalledBanner !== null) { ?>
+                <div class="alert alert-warning mt-3 py-2">
+                    <i class="fa fa-exclamation-triangle"></i>
+                    <?php echo text($sendStalledBanner); ?>
+                    <a href="setup.php#claimrev-checklist" class="ml-1"><?php echo xlt("See the Setup checklist for the cron job or the run URL"); ?></a>
                 </div>
             <?php } ?>
 

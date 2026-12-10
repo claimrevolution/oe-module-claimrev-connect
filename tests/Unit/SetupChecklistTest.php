@@ -17,6 +17,7 @@ final class SetupChecklistTest extends TestCase
         'insurance' => '/oe/controller.php?practice_settings&insurance_company&action=list',
         'x12Partners' => '/oe/controller.php?practice_settings&x12_partner&action=list',
         'tracker' => 'x12Tracker.php',
+        'runUrl' => '#claimrev-run-url',
     ];
 
     /**
@@ -58,6 +59,9 @@ final class SetupChecklistTest extends TestCase
             'automationUser' => null,
             'uploadErrors' => [],
             'uploadsWaitingStuck' => 0,
+            'sendLastRun' => ['at' => '2026-12-10 09:58:00', 'minutesAgo' => 2, 'never' => false],
+            'cronLine' => '* * * * * php /var/www/openemr/bin/console background:services run --site=default',
+            'runUrlEnabled' => false,
         ];
     }
 
@@ -76,10 +80,10 @@ final class SetupChecklistTest extends TestCase
     {
         $items = SetupChecklist::evaluate(self::facts(), self::LINKS);
         self::assertSame(
-            ['signIn', 'network', 'environmentKey', 'partner', 'partnerSftp', 'payers', 'autoSend', 'services', 'database', 'automationUser', 'uploads'],
+            ['signIn', 'network', 'environmentKey', 'partner', 'partnerSftp', 'payers', 'autoSend', 'services', 'backgroundRunning', 'database', 'automationUser', 'uploads'],
             array_column($items, 'key')
         );
-        self::assertSame(['passing' => 9, 'total' => 9], SetupChecklist::summary($items));
+        self::assertSame(['passing' => 10, 'total' => 10], SetupChecklist::summary($items));
     }
 
     public function testEveryItemHasTheContractShape(): void
@@ -109,6 +113,7 @@ final class SetupChecklistTest extends TestCase
         self::assertSame('/openemr/controller.php?practice_settings&insurance_company&action=list', $links['insurance']);
         self::assertSame('/openemr/controller.php?practice_settings&x12_partner&action=list', $links['x12Partners']);
         self::assertSame('x12Tracker.php', $links['tracker']);
+        self::assertSame('#claimrev-run-url', $links['runUrl']);
         self::assertSame('/interface/super/edit_globals.php', SetupChecklist::links('')['globals']);
     }
 
@@ -512,6 +517,64 @@ final class SetupChecklistTest extends TestCase
     }
 
     // --- Database up to date ---------------------------------------------
+
+    // --- Background services are running -------------------------------
+
+    public function testSendRanWithin10MinutesPasses(): void
+    {
+        $item = SetupChecklist::backgroundRunning(self::facts(['sendLastRun' => ['at' => '2026-12-10 09:50:00', 'minutesAgo' => 10, 'never' => false]]), self::LINKS);
+        self::assertSame(SetupChecklist::PASS, $item['status']);
+        self::assertSame('Background services are running', $item['title']);
+        self::assertStringContainsString('2026-12-10 09:50:00', $item['detail']);
+        self::assertNull($item['fix']);
+    }
+
+    public function testSendNotRunFor11MinutesWarnsWithTheCronLineAndTheRunUrl(): void
+    {
+        $item = SetupChecklist::backgroundRunning(self::facts(['sendLastRun' => ['at' => '2026-12-10 09:49:00', 'minutesAgo' => 11, 'never' => false]]), self::LINKS);
+        self::assertSame(SetupChecklist::WARN, $item['status']);
+        self::assertStringContainsString('2026-12-10 09:49:00', $item['detail']);
+        self::assertStringContainsString('* * * * * php /var/www/openemr/bin/console background:services run --site=default', $item['detail']);
+        self::assertStringContainsString('run URL', $item['detail']);
+        self::assertSame(['label' => 'Set up the run URL', 'href' => '#claimrev-run-url'], $item['fix']);
+    }
+
+    public function testSendNeverRanWarns(): void
+    {
+        $item = SetupChecklist::backgroundRunning(self::facts(['sendLastRun' => ['at' => '2017-05-09 17:38:10', 'minutesAgo' => 5000000, 'never' => true]]), self::LINKS);
+        self::assertSame(SetupChecklist::WARN, $item['status']);
+        self::assertStringContainsString('never run', $item['detail']);
+    }
+
+    public function testStalledWithTheRunUrlOnSaysNothingIsCallingIt(): void
+    {
+        $item = SetupChecklist::backgroundRunning(self::facts([
+            'sendLastRun' => ['at' => '2026-12-10 09:00:00', 'minutesAgo' => 60, 'never' => false],
+            'runUrlEnabled' => true,
+        ]), self::LINKS);
+        self::assertSame(SetupChecklist::WARN, $item['status']);
+        self::assertStringContainsString('run URL is on', $item['detail']);
+        self::assertSame('Check the run URL', $item['fix']['label'] ?? null);
+    }
+
+    public function testMissingSendServiceWarnsWithSetDefaults(): void
+    {
+        $item = SetupChecklist::backgroundRunning(self::facts(['sendLastRun' => null]), self::LINKS);
+        self::assertSame(SetupChecklist::WARN, $item['status']);
+        self::assertSame(SetupChecklist::ACTION_SET_DEFAULTS, $item['fix']['action'] ?? null);
+    }
+
+    public function testBackgroundRunningUnknownWhenFactMissing(): void
+    {
+        self::assertSame(SetupChecklist::UNKNOWN, SetupChecklist::backgroundRunning(self::without(self::facts(), 'sendLastRun'), self::LINKS)['status']);
+    }
+
+    public function testBackgroundRunningWithoutTheCronLineStillWarns(): void
+    {
+        $item = SetupChecklist::backgroundRunning(self::without(self::facts(['sendLastRun' => ['at' => '2026-12-10 09:00:00', 'minutesAgo' => 60, 'never' => false]]), 'cronLine', 'runUrlEnabled'), self::LINKS);
+        self::assertSame(SetupChecklist::WARN, $item['status']);
+        self::assertStringContainsString('cron', $item['detail']);
+    }
 
     public function testDatabaseUpToDatePasses(): void
     {

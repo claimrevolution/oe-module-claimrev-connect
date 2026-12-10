@@ -17,7 +17,8 @@ final class SetupChecklistFactsTest extends TestCase
     private const FACT_KEYS = [
         'environment', 'activeHasKey', 'keyEnvironments', 'hasClientCredentials', 'connectionTest', 'networkCheck',
         'partnerExists', 'partnerSftp', 'payers', 'repointBlocked', 'autoSend', 'autoBill', 'autoPost',
-        'services', 'missingTables', 'missingColumns', 'staleColumns', 'automationUserId', 'automationUser',
+        'services', 'sendLastRun', 'cronLine', 'runUrlEnabled',
+        'missingTables', 'missingColumns', 'staleColumns', 'automationUserId', 'automationUser',
         'uploadErrors', 'uploadsWaitingStuck',
     ];
 
@@ -80,6 +81,9 @@ final class SetupChecklistFactsTest extends TestCase
             if (str_contains($sql, 'FROM insurance_companies')) {
                 return ['total' => '5', 'routed' => '2'];
             }
+            if (str_contains($sql, 'AS last_start')) {
+                return ['last_start' => '2026-12-10 09:58:00', 'minutes_ago' => '2'];
+            }
             if (str_contains($sql, 'FROM background_services')) {
                 return [
                     ['name' => 'ClaimRev_Send', 'active' => '1'],
@@ -121,6 +125,9 @@ final class SetupChecklistFactsTest extends TestCase
         ]));
 
         self::assertSame(self::FACT_KEYS, array_keys($facts));
+        self::assertSame(['at' => '2026-12-10 09:58:00', 'minutesAgo' => 2, 'never' => false], $facts['sendLastRun']);
+        self::assertStringContainsString('* * * * * php ', $facts['cronLine']);
+        self::assertFalse($facts['runUrlEnabled']);
         self::assertSame('P', $facts['environment']);
         self::assertTrue($facts['activeHasKey']);
         self::assertSame(['P', 'S'], $facts['keyEnvironments']);
@@ -273,6 +280,14 @@ final class SetupChecklistFactsTest extends TestCase
         $facts = SetupChecklistFacts::gather(self::config([GlobalConfig::CONFIG_AUTOMATION_USER => '9']));
         self::assertSame(9, $facts['automationUserId']);
         self::assertNull($facts['automationUser']);
+    }
+
+    public function testSiteIdComesFromTheSiteDirectory(): void
+    {
+        self::assertSame('default', SetupChecklistFacts::siteId('/var/www/openemr/sites/default'));
+        self::assertSame('clinic2', SetupChecklistFacts::siteId('/var/www/openemr/sites/clinic2/'));
+        self::assertSame('clinic2', SetupChecklistFacts::siteId('C:\xampp\openemr\sites\clinic2'));
+        self::assertSame('default', SetupChecklistFacts::siteId(''));
     }
 
     public function testGatherNeverWrites(): void

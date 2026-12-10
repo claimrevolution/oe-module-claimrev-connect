@@ -78,6 +78,7 @@ final class SetupChecklist
             self::payers($facts, $links),
             self::autoSend($facts, $links),
             self::services($facts, $links),
+            self::backgroundRunning($facts, $links),
             self::database($facts, $links),
             self::automationUser($facts, $links),
             self::uploads($facts, $links),
@@ -123,6 +124,7 @@ final class SetupChecklist
             'insurance' => $root . '/controller.php?practice_settings&insurance_company&action=list',
             'x12Partners' => $root . '/controller.php?practice_settings&x12_partner&action=list',
             'tracker' => 'x12Tracker.php',
+            'runUrl' => '#claimrev-run-url',
         ];
     }
 
@@ -486,6 +488,59 @@ final class SetupChecklist
             $inactive !== []
                 ? ['label' => 'Turn them on', 'action' => self::ACTION_ACTIVATE_SERVICES]
                 : ['label' => 'Set Defaults', 'action' => self::ACTION_SET_DEFAULTS]
+        );
+    }
+
+    /**
+     * ClaimRev_Send ran within BackgroundRunStatus::CHECKLIST_MINUTES.
+     * OpenEMR runs background services only while someone is logged in,
+     * unless cron (or the run URL) runs them.
+     *
+     * @param array<string, mixed> $facts
+     * @param array<string, string> $links
+     * @return Item
+     */
+    public static function backgroundRunning(array $facts, array $links): array
+    {
+        $title = 'Background services are running';
+        $key = 'backgroundRunning';
+        if (!self::has($facts, 'sendLastRun')) {
+            return self::unknown($key, $title);
+        }
+        $last = $facts['sendLastRun'];
+        if (!is_array($last)) {
+            return self::item(
+                $key,
+                self::WARN,
+                $title,
+                BackgroundRunStatus::SEND_SERVICE . ' is not set up, so claims are not sent.',
+                ['label' => 'Set Defaults', 'action' => self::ACTION_SET_DEFAULTS]
+            );
+        }
+        $at = TypeCoerce::asString($last['at'] ?? '');
+        $minutes = TypeCoerce::asInt($last['minutesAgo'] ?? 0);
+        $never = TypeCoerce::asBool($last['never'] ?? false);
+        if (!$never && $minutes <= BackgroundRunStatus::CHECKLIST_MINUTES) {
+            return self::item($key, self::PASS, $title, BackgroundRunStatus::SEND_SERVICE . " last ran at $at.", null);
+        }
+        $when = $never
+            ? BackgroundRunStatus::SEND_SERVICE . ' has never run.'
+            : BackgroundRunStatus::SEND_SERVICE . " last ran at $at, $minutes minutes ago.";
+        $runUrlOn = TypeCoerce::asBool($facts['runUrlEnabled'] ?? false);
+        $cron = TypeCoerce::asString($facts['cronLine'] ?? '');
+        $fix = 'OpenEMR runs background services only while someone is logged in, unless cron runs them. '
+            . ($cron !== ''
+                ? 'Add this cron job for the web server user (e.g. apache or www-data): ' . $cron . ' '
+                : "Add a cron job that runs OpenEMR's background services every minute. ")
+            . ($runUrlOn
+                ? 'The run URL is on, but nothing has called it recently: check the pinger and its last call below.'
+                : "If you can't add cron, turn on the run URL below and have ClaimRev or an external pinger call it.");
+        return self::item(
+            $key,
+            self::WARN,
+            $title,
+            $when . ' ' . $fix,
+            ['label' => $runUrlOn ? 'Check the run URL' : 'Set up the run URL', 'href' => $links['runUrl'] ?? '#claimrev-run-url']
         );
     }
 
