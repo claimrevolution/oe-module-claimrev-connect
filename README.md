@@ -215,7 +215,8 @@ crontab and run it inside the container as `apache`:
 **If cron isn't possible: the run URL.** Setup → **Run URL (sites without
 cron)** → **Turn on and generate a secret**. The secret (32 random bytes,
 base64url) is shown once and stored encrypted; **Regenerate secret** replaces
-it, **Turn off** deletes it. Off by default.
+it (the old one keeps working for 10 minutes, so pingers can catch up),
+**Turn off** deletes it. Off by default.
 
 - `POST <webroot>/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php`
   (plus `?site=<id>` on a multi-site install) runs the `ClaimRev_*` services
@@ -223,10 +224,12 @@ it, **Turn off** deletes it. Off by default.
   patient or user data.
 - **Register with ClaimRev** has ClaimRev call it every few minutes. ClaimRev
   needs `https://` on a public host name (not an IP address, a single name,
-  or `.local` / `.internal`) and a publicly trusted certificate; Setup checks
-  both first, by calling its own run URL with certificate checking on, and
-  then shows ClaimRev's status for the registration (last call, last answer,
-  failures in a row, paused and why).
+  or `.local` / `.internal` / `.localhost` / `.lan` / `.home.arpa` / `.corp`)
+  and a publicly trusted certificate; Setup checks both first, with a GET to
+  its own run URL with certificate checking on (which also catches PHP not
+  seeing the request as HTTPS, below), and then shows ClaimRev's status for
+  the registration (last call, last answer, failures in a row, paused and
+  why; refreshed every 90 seconds, or with **Refresh status**).
 - **Or use any external pinger** (cron-job.org and similar) with the secret in
   a header, never in the URL (a query-string key is refused, because it would
   land in web server and proxy logs):
@@ -239,27 +242,54 @@ it, **Turn off** deletes it. Off by default.
   `X-ClaimRev-Signature: <lowercase hex HMAC-SHA256(secret, timestamp + "\n" + "POST" + "\n" + path)>`,
   where `path` is the request path with its query string and the key is the
   secret's base64url text (not its decoded bytes). The timestamp must be within
-  300 seconds. Some Apache setups strip `Authorization` before PHP; the signed
-  headers always get through.
+  300 seconds and newer than the last signed call's (a replayed request is
+  refused). `path` may be the path the web server received or the path and
+  query of the registered run URL: ClaimRev signs `Uri.PathAndQuery` of the
+  registered URL verbatim, so a proxy that rewrites the path still works.
+  Some Apache setups strip `Authorization` before PHP; the signed headers
+  always get through.
 - **HTTPS only.** A call that didn't arrive over HTTPS gets `403` with an
   empty body before any auth header is read, and Setup refuses to generate a
   secret or register unless the Setup page itself is served over HTTPS; the
-  URL it shows always starts with `https://`. HTTPS is decided the way core
-  decides it: the web server's `HTTPS` variable (set and not `off`) or
-  `REQUEST_SCHEME=https`. Core trusts no `X-Forwarded-Proto` rule, so neither
-  does the module: behind a TLS-terminating reverse proxy, have the web server
-  set `HTTPS=on` for proxied HTTPS requests (Apache:
-  `SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on`, with the server reachable
-  only through the proxy; nginx + PHP-FPM: `fastcgi_param HTTPS on;`).
-- Answers: `204` ran, `429` called again within 60 seconds, `403` not HTTPS,
-  wrong or missing secret, `503` off or not set up, `405` not a POST. After 10 failed
-  calls from one address in 10 minutes, that address gets `403` for 15
-  minutes without being checked (the address is `REMOTE_ADDR` plus
-  `X-Forwarded-For`, as core's login throttle builds it).
+  URL it shows always starts with `https://`. A request counts as HTTPS when
+  the web server says so (`HTTPS` set and not `off`, or
+  `REQUEST_SCHEME=https`), or when it comes from a reverse proxy on a
+  loopback or private address (127/8, ::1, 10/8, 172.16/12, 192.168/16,
+  100.64/10, fc00::/7, fe80::/10) with `X-Forwarded-Proto: https` (first
+  value) or `X-Forwarded-Ssl: on`. Those headers are ignored from a public
+  address. Behind Cloudflare:
+  - **Flexible** (Cloudflare → nginx over plain HTTP → PHP): nginx must
+    forward the scheme Cloudflare saw:
+    `proxy_set_header X-Forwarded-Proto $http_x_forwarded_proto;`
+  - **Full / Full (strict)**: the origin terminates TLS itself, so the web
+    server sets `HTTPS` and nothing else is needed.
+  - **PHP directly behind Cloudflare** (no local proxy, so `REMOTE_ADDR` is a
+    public Cloudflare address): set `HTTPS=on` in the web server
+    (nginx + PHP-FPM: `fastcgi_param HTTPS on;`; Apache:
+    `SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on`, with the origin
+    reachable only through Cloudflare).
+
+  If PHP doesn't see HTTPS, every call is refused, and **Register with
+  ClaimRev** says "PHP on this server doesn't see requests as HTTPS".
+- Answers: `202` accepted and running (empty body; the run happens after the
+  answer is sent, and its outcome shows on the card as the last call: `ran`,
+  `ran with errors`, or `failed`), `429` called again within 60 seconds,
+  `403` not HTTPS, wrong, malformed or missing secret, or a replayed
+  signature, `503` off or not set up (empty body and the header
+  `X-ClaimRev-Run: disabled`, which tells ClaimRev to pause; a 503 without
+  it, e.g. from a proxy, only makes it back off), `405` not a POST.
+  Malformed auth headers are refused before OpenEMR loads.
+- **Failed calls.** After 10 failed calls from one address (`REMOTE_ADDR`) in
+  10 minutes, further failed calls from it are refused for 15 minutes
+  without being counted or recorded. A call with the right secret always
+  runs, from any address. The card shows the last call and, separately, the
+  last refused call (time and address). None of this bookkeeping is written
+  to OpenEMR's audit log.
 - Services run one at a time under core's own lock (core's runner on 8.1+,
   core's `running` flag claim on 7.0.x / 8.0.x), so cron, the browser poll and
   the run URL never run the same service twice. Each call stops starting new
-  services after 90 seconds.
+  services after 90 seconds (25 seconds under mod_php, where the caller may
+  still be connected).
 
 ---
 
