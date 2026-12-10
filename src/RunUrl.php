@@ -32,13 +32,16 @@ final class RunUrl
     public const PROBLEM_NO_HOST = 'no_host';
 
     /**
-     * @param string $siteAddress scheme and host as core resolves it (the site_addr_oath global), e.g. "https://emr.example.com"
+     * @param string $siteAddress scheme and host as core resolves it (the site_addr_oath global), e.g. "https://emr.example.com";
+     *        the scheme is always replaced with https://
      * @param string $webroot "" for a root install, "/openemr" style otherwise
      * @param string $siteId the OpenEMR site; anything but "default" is added as ?site=
      */
     public static function build(string $siteAddress, string $webroot, string $moduleDir, string $siteId): string
     {
-        $url = rtrim($siteAddress, '/') . ModuleWeb::baseUrl($webroot, $moduleDir) . self::PATH;
+        // HTTPS only: the run URL refuses anything else, so it is always shown as https://.
+        $host = (string) preg_replace('#^[A-Za-z][A-Za-z0-9+.-]*://#', '', trim($siteAddress));
+        $url = 'https://' . rtrim($host, '/') . ModuleWeb::baseUrl($webroot, $moduleDir) . self::PATH;
         if ($siteId !== '' && $siteId !== 'default') {
             $url .= '?site=' . rawurlencode($siteId);
         }

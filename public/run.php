@@ -11,7 +11,7 @@
  *
  * Auth: X-ClaimRev-Timestamp + X-ClaimRev-Signature (HMAC-SHA256 over
  * "<timestamp>\nPOST\n<path with query>"), or Authorization: Bearer <secret>.
- * Never a query-string key.
+ * Never a query-string key. HTTPS only (RunEndpoint::isHttps()).
  *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
@@ -43,17 +43,20 @@ $claimrevRunAnswer = static function (int $status, string $body = ''): never {
     exit;
 };
 
-// RunEndpoint is not autoloaded until OpenEMR has loaded the module, so the
-// checks that must come before that are repeated here without it.
-$claimrevMethod = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? ''));
-if ($claimrevMethod !== 'POST') {
-    $claimrevRunAnswer(405, 'method');
-}
+// RunEndpoint is not autoloaded until OpenEMR has loaded the module; its
+// precheck needs nothing else. HTTPS is checked first, before any auth
+// header is read: a plain-HTTP call gets 403 with an empty body.
 require_once __DIR__ . '/../src/RunEndpoint.php';
+$claimrevMethod = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? ''));
+$claimrevHttps = RunEndpoint::isHttps($_SERVER);
 $claimrevSitesBase = dirname(__DIR__, 5) . '/sites';
-$claimrevPrecheck = RunEndpoint::precheck($claimrevMethod, $_GET, $claimrevSitesBase);
+$claimrevPrecheck = RunEndpoint::precheck($claimrevHttps, $claimrevMethod, $_GET, $claimrevSitesBase);
 if ($claimrevPrecheck !== null) {
-    $claimrevRunAnswer($claimrevPrecheck, $claimrevPrecheck === 405 ? 'method' : 'forbidden');
+    $claimrevRunAnswer($claimrevPrecheck, match (true) {
+        !$claimrevHttps => '',
+        $claimrevPrecheck === 405 => 'method',
+        default => 'forbidden',
+    });
 }
 
 // Only these reach OpenEMR: the auth headers and the validated site.

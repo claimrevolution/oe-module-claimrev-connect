@@ -34,6 +34,18 @@ final class RunUrlTest extends TestCase
         );
     }
 
+    public function testTheUrlIsAlwaysHttps(): void
+    {
+        self::assertSame(
+            'https://emr.example.com:8443/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php',
+            RunUrl::build('http://emr.example.com:8443', '', 'oe-module-claimrev-connect', 'default')
+        );
+        self::assertSame(
+            'https://emr.example.com/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php',
+            RunUrl::build('emr.example.com', '', 'oe-module-claimrev-connect', 'default')
+        );
+    }
+
     public function testValidPublicHttpsUrlHasNoProblems(): void
     {
         self::assertSame([], RunUrl::problems('https://emr.example.com/openemr/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php'));

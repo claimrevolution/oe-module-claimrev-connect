@@ -58,6 +58,9 @@ $actionMessage = '';
 $errorMessage = '';
 // The run URL secret, set only in the response that generated it: shown once, never stored in the session.
 $runUrlShownSecret = null;
+// The run URL is HTTPS only: generating a secret or registering is refused unless this page came over HTTPS.
+$runUrlPageHttps = RunEndpoint::isHttps($_SERVER);
+$runUrlHttpsRequired = xl("The run URL needs this site to be served over HTTPS with a trusted certificate. Set up HTTPS first, or use cron.");
 if (ModuleInput::isPostRequest()) {
     if (!CsrfHelper::verifyCsrfToken(ModuleInput::postString('csrf_token_form'), 'ClaimRevModule')) {
         CsrfUtils::csrfNotVerified();
@@ -308,7 +311,10 @@ if (ModuleInput::isPostRequest()) {
                 }
             };
 
-            if (ModuleInput::postExists('runUrlEnable')) {
+            $runUrlNeedsHttps = ModuleInput::postExists('runUrlEnable') || ModuleInput::postExists('runUrlRegenerate') || ModuleInput::postExists('runUrlRegister');
+            if ($runUrlNeedsHttps && !$runUrlPageHttps) {
+                $errorMessage = text($runUrlHttpsRequired);
+            } elseif (ModuleInput::postExists('runUrlEnable')) {
                 $runUrlShownSecret = $runUrlStore->enable();
                 $actionMessage = xlt("The run URL is on. Copy the secret below now: it is not shown again.");
             } elseif (ModuleInput::postExists('runUrlRegenerate')) {
@@ -691,9 +697,13 @@ $checklistBadges = [
                                 $runUrlHidden = '<input type="hidden" name="csrf_token_form" value="' . attr(CsrfHelper::collectCsrfToken('ClaimRevModule')) . '" />';
                                 ?>
                                 <p><?php echo xlt("OpenEMR runs background services only while someone is logged in, unless cron runs them. If you can't add cron, ClaimRev (or any external pinger) can call this URL every few minutes to send claims, pick up reports and post ERAs. A call runs only the ClaimRev services that are due, and only with the secret."); ?></p>
+                                <?php if (!$runUrlPageHttps) { ?>
+                                    <div class="alert alert-warning py-1 mb-2"><?php echo text($runUrlHttpsRequired); ?></div>
+                                <?php } ?>
+                                <?php $runUrlHttpsOnly = $runUrlPageHttps ? '' : ' disabled'; ?>
                                 <?php if (!$runUrlCard['enabled']) { ?>
                                     <form method="post" action="setup.php" class="mb-0">
-                                        <button type="submit" name="runUrlEnable" class="btn btn-primary btn-sm"><?php echo xlt("Turn on and generate a secret"); ?></button>
+                                        <button type="submit" name="runUrlEnable" class="btn btn-primary btn-sm"<?php echo $runUrlHttpsOnly; ?>><?php echo xlt("Turn on and generate a secret"); ?></button>
                                         <?php echo $runUrlHidden; ?>
                                     </form>
                                 <?php } else { ?>
@@ -701,9 +711,6 @@ $checklistBadges = [
                                         <label class="mb-1 font-weight-bold" for="claimrevRunUrl"><?php echo xlt("Run URL"); ?></label>
                                         <input type="text" readonly class="form-control form-control-sm text-monospace" id="claimrevRunUrl" value="<?php echo attr($runUrlCard['url']); ?>" onclick="this.select();" />
                                     </div>
-                                    <?php if (!RunUrl::isHttps($runUrlCard['url'])) { ?>
-                                        <div class="alert alert-warning py-1 mb-2"><?php echo xlt("This site isn't reached over HTTPS. The secret would cross the internet unencrypted, and ClaimRev only calls HTTPS sites. Put the site behind HTTPS (or set Site Address Override under Administration > Globals > Connectors to its https:// address)."); ?></div>
-                                    <?php } ?>
                                     <?php if ($runUrlCard['problems'] !== []) { ?>
                                         <div class="alert alert-warning py-1 mb-2">
                                             <?php echo xlt("ClaimRev can't call this URL:"); ?>
@@ -732,7 +739,7 @@ $checklistBadges = [
                                         <?php if ($runUrlRegistered === null) { ?>
                                             <p class="mb-1"><?php echo xlt("Not registered. Register to have ClaimRev call the run URL every few minutes. This server first checks that ClaimRev would accept its certificate."); ?></p>
                                             <form method="post" action="setup.php" class="mb-0">
-                                                <button type="submit" name="runUrlRegister" class="btn btn-outline-primary btn-sm"<?php echo $runUrlCard['problems'] !== [] ? ' disabled' : ''; ?>><?php echo xlt("Register with ClaimRev"); ?></button>
+                                                <button type="submit" name="runUrlRegister" class="btn btn-outline-primary btn-sm"<?php echo $runUrlCard['problems'] !== [] || !$runUrlPageHttps ? ' disabled' : ''; ?>><?php echo xlt("Register with ClaimRev"); ?></button>
                                                 <?php echo $runUrlHidden; ?>
                                             </form>
                                         <?php } else {
@@ -766,7 +773,7 @@ $checklistBadges = [
                                                 </table>
                                             <?php } ?>
                                             <form method="post" action="setup.php" class="d-inline">
-                                                <button type="submit" name="runUrlRegister" class="btn btn-outline-primary btn-sm"<?php echo $runUrlCard['problems'] !== [] ? ' disabled' : ''; ?>><?php echo xlt("Re-register"); ?></button>
+                                                <button type="submit" name="runUrlRegister" class="btn btn-outline-primary btn-sm"<?php echo $runUrlCard['problems'] !== [] || !$runUrlPageHttps ? ' disabled' : ''; ?>><?php echo xlt("Re-register"); ?></button>
                                                 <?php echo $runUrlHidden; ?>
                                             </form>
                                             <form method="post" action="setup.php" class="d-inline">
@@ -794,7 +801,7 @@ $checklistBadges = [
                                     </details>
 
                                     <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Replace the secret? Pingers using the old one stop working until they get the new one.")); ?>);">
-                                        <button type="submit" name="runUrlRegenerate" class="btn btn-outline-secondary btn-sm"><?php echo xlt("Regenerate secret"); ?></button>
+                                        <button type="submit" name="runUrlRegenerate" class="btn btn-outline-secondary btn-sm"<?php echo $runUrlHttpsOnly; ?>><?php echo xlt("Regenerate secret"); ?></button>
                                         <?php echo $runUrlHidden; ?>
                                     </form>
                                     <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Turn off the run URL? Its secret is deleted, and ClaimRev is asked to stop calling it.")); ?>);">

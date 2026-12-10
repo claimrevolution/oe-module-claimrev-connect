@@ -20,7 +20,8 @@ use OpenEMR\BC\ServiceContainer;
  * public/run.php is a thin shell over this class. It runs without an
  * OpenEMR login, so:
  *
- * - precheck() runs before OpenEMR is loaded (no database): POST only, no
+ * - precheck() runs before OpenEMR is loaded (no database): HTTPS only
+ *   (isHttps(), checked before any auth header is read), POST only, no
  *   query-string parameter except `site`, and `site` must name an existing
  *   site directory. A secret in the query string is never accepted: it
  *   would land in web server and proxy logs.
@@ -28,7 +29,8 @@ use OpenEMR\BC\ServiceContainer;
  *   then auth (HMAC or bearer), then the 60-second rate limit, then the due
  *   ClaimRev services.
  *
- * Responses: 204 ran, 429 too soon, 403 bad or missing auth (or blocked),
+ * Responses: 204 ran, 429 too soon, 403 not HTTPS (empty body) or bad or
+ * missing auth (or blocked),
  * 503 off or not set up, 405 not POST, 500 the run itself failed. The body
  * is empty or one word; details go to the server log only, and the secret
  * is never logged.
@@ -69,10 +71,15 @@ final class RunEndpoint
      * Checks that need no database. Returns the status to answer with, or
      * null to go on and load OpenEMR.
      *
+     * @param bool $https isHttps($_SERVER)
      * @param array<array-key, mixed> $query $_GET
      */
-    public static function precheck(string $method, array $query, string $sitesBase): ?int
+    public static function precheck(bool $https, string $method, array $query, string $sitesBase): ?int
     {
+        // HTTPS only, decided before any auth header is read.
+        if (!$https) {
+            return 403;
+        }
         if (strtoupper($method) !== 'POST') {
             return 405;
         }
@@ -85,6 +92,29 @@ final class RunEndpoint
             return 403;
         }
         return null;
+    }
+
+    /**
+     * Whether the request arrived over HTTPS, decided the way core decides it
+     * (SignalWireWebhookValidator::buildRequestUrl(), the fax/SMS clients:
+     * $_SERVER['HTTPS'] set and not "off"; interface/globals.php builds the
+     * site address from REQUEST_SCHEME). Both are set by the web server, not
+     * by the caller. Core has no rule for trusting X-Forwarded-Proto on any
+     * supported version, so neither does this: behind a TLS-terminating
+     * reverse proxy the web server must set HTTPS=on for proxied HTTPS
+     * requests (Apache: SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on, only
+     * reachable through the proxy; nginx + PHP-FPM: fastcgi_param HTTPS on).
+     *
+     * @param array<array-key, mixed> $server
+     */
+    public static function isHttps(array $server): bool
+    {
+        $https = $server['HTTPS'] ?? '';
+        if ($https === true || (is_string($https) && $https !== '' && strtolower($https) !== 'off')) {
+            return true;
+        }
+        $scheme = $server['REQUEST_SCHEME'] ?? '';
+        return is_string($scheme) && strtolower($scheme) === 'https';
     }
 
     /**

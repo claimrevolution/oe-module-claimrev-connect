@@ -234,26 +234,58 @@ final class RunEndpointTest extends TestCase
 
     // --- pre-bootstrap checks ---------------------------------------------------
 
+    public function testPrecheckRefusesPlainHttpBeforeAnythingElse(): void
+    {
+        $base = $this->sitesBase();
+        self::assertSame(403, RunEndpoint::precheck(false, 'POST', [], $base));
+        self::assertSame(403, RunEndpoint::precheck(false, 'GET', [], $base));
+        self::assertNull(RunEndpoint::precheck(true, 'POST', [], $base));
+    }
+
+    public function testDirectHttpsIsHttps(): void
+    {
+        self::assertTrue(RunEndpoint::isHttps(['HTTPS' => 'on']));
+        self::assertTrue(RunEndpoint::isHttps(['HTTPS' => '1']));
+        self::assertTrue(RunEndpoint::isHttps(['HTTPS' => 'ON']));
+        self::assertTrue(RunEndpoint::isHttps(['REQUEST_SCHEME' => 'https']));
+        self::assertFalse(RunEndpoint::isHttps([]));
+        self::assertFalse(RunEndpoint::isHttps(['HTTPS' => 'off']));
+        self::assertFalse(RunEndpoint::isHttps(['HTTPS' => '']));
+        self::assertFalse(RunEndpoint::isHttps(['REQUEST_SCHEME' => 'http']));
+    }
+
+    /**
+     * Core trusts no X-Forwarded-Proto rule, so a proxied request counts as
+     * HTTPS only when the web server behind the proxy sets HTTPS=on.
+     */
+    public function testProxiedHttpsCountsOnlyWhenTheWebServerSetsHttps(): void
+    {
+        self::assertFalse(RunEndpoint::isHttps(['REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https', 'REMOTE_ADDR' => '10.0.0.2']));
+        self::assertTrue(RunEndpoint::isHttps(['HTTPS' => 'on', 'REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https', 'REMOTE_ADDR' => '10.0.0.2']));
+        // A forged header on a plain request changes nothing.
+        self::assertFalse(RunEndpoint::isHttps(['HTTP_X_FORWARDED_PROTO' => 'https', 'HTTP_X_FORWARDED_SSL' => 'on']));
+    }
+
     public function testPrecheckRejectsNonPost(): void
     {
-        self::assertSame(405, RunEndpoint::precheck('GET', [], __DIR__));
-        self::assertSame(405, RunEndpoint::precheck('HEAD', [], __DIR__));
+        self::assertSame(405, RunEndpoint::precheck(true, 'GET', [], __DIR__));
+        self::assertSame(405, RunEndpoint::precheck(true, 'HEAD', [], __DIR__));
     }
 
     public function testPrecheckRejectsAnyQueryStringKey(): void
     {
         foreach (['key', 'secret', 'token', 'signature', 'sig', 'auth', 'x'] as $param) {
-            self::assertSame(403, RunEndpoint::precheck('POST', [$param => self::SECRET], __DIR__), $param);
+            self::assertSame(403, RunEndpoint::precheck(true, 'POST', [$param => self::SECRET], __DIR__), $param);
         }
-        self::assertSame(403, RunEndpoint::precheck('POST', ['site' => 'default', 'key' => self::SECRET], __DIR__));
+        self::assertSame(403, RunEndpoint::precheck(true, 'POST', ['site' => 'default', 'key' => self::SECRET], __DIR__));
     }
 
     public function testPrecheckAcceptsNoQueryOrAnExistingSite(): void
     {
         $base = $this->sitesBase();
-        self::assertNull(RunEndpoint::precheck('POST', [], $base));
-        self::assertNull(RunEndpoint::precheck('POST', ['site' => 'default'], $base));
-        self::assertNull(RunEndpoint::precheck('POST', ['site' => 'clinic-2'], $base));
+        self::assertNull(RunEndpoint::precheck(true, 'POST', [], $base));
+        self::assertNull(RunEndpoint::precheck(true, 'POST', ['site' => 'default'], $base));
+        self::assertNull(RunEndpoint::precheck(true, 'POST', ['site' => 'clinic-2'], $base));
     }
 
     public function testSiteMustNameAnExistingSiteDirectory(): void
@@ -266,9 +298,9 @@ final class RunEndpointTest extends TestCase
         foreach (['', '..', '../default', 'default/', 'de fault', 'default%00', '.hidden', 'a_b', str_repeat('a', 65)] as $bad) {
             self::assertFalse(RunEndpoint::validSite($bad, $base), "site '$bad'");
         }
-        self::assertSame(403, RunEndpoint::precheck('POST', ['site' => 'nosuchsite'], $base));
-        self::assertSame(403, RunEndpoint::precheck('POST', ['site' => '../default'], $base));
-        self::assertSame(403, RunEndpoint::precheck('POST', ['site' => ['default']], $base));
+        self::assertSame(403, RunEndpoint::precheck(true, 'POST', ['site' => 'nosuchsite'], $base));
+        self::assertSame(403, RunEndpoint::precheck(true, 'POST', ['site' => '../default'], $base));
+        self::assertSame(403, RunEndpoint::precheck(true, 'POST', ['site' => ['default']], $base));
     }
 
     public function testSiteToLoadDefaultsToDefault(): void
