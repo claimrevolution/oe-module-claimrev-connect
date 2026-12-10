@@ -640,3 +640,74 @@ every table.sql service to a definition). Checklist links to core and module pag
   checklist in plan Task 23: core SFTP global on and off both deliver exactly once; an upgrade from
   tracker-based uploads re-sends only recent broken files; switching environments signs in to the
   right one.
+
+---
+
+## Part 5: Run URL for sites without cron
+
+**Status:** design agreed 2026-12-10. Ships in 2.3.0.
+
+### Problem
+
+OpenEMR runs background services only while a user is logged in (the browser's `background_service/$run`
+poll), unless the site has a cron job. Many practices can't add cron. When everyone logs out, claims,
+auto-bill and ERA auto-post stop until someone logs in again.
+
+### Decisions
+
+| Question | Decision |
+|---|---|
+| Mechanism | A **run URL**: `public/run.php`. A POST runs the ClaimRev background services that are due. Nothing else. |
+| Who calls it | ClaimRev's pinger (a ClaimProcessingSystem change) for sites reachable from the internet, or any external pinger (cron-job.org and similar). |
+| Default | **Off.** Turned on from Setup, which generates the secret. |
+| Secret | 32 random bytes, base64url. Stored **encrypted** (CryptoGen), not hashed, because HMAC verification needs it. Shown once; **Regenerate** replaces it. |
+| Auth | `X-ClaimRev-Timestamp` + `X-ClaimRev-Signature` (HMAC, below), or `Authorization: Bearer <secret>`. **Never a query-string key**: it would land in web server and proxy logs. |
+| Registration with ClaimRev | The module calls `POST /api/OpenEmrRunner/v1/Register` `{runUrl, secret, moduleVersion, siteLabel}` with its account token. Unregister is `DELETE /api/OpenEmrRunner/v1/Register?runUrl=`, status is `GET /api/OpenEmrRunner/v1/Status?runUrl=`. These are being built server-side. Until they exist, Setup shows the URL and key for an external pinger. |
+
+### HMAC
+
+`signature = lowercase hex HMAC-SHA256(secret, timestamp + "\n" + "POST" + "\n" + path)`, where `path` is
+the request path including any query string (`?site=…`). The timestamp is unix seconds, accepted within
+±300 s. Checked with `hash_equals`.
+
+### Endpoint behaviour (`public/run.php`)
+
+- POST only. Runs without a login, like core's cron script (`$ignoreAuth`). Reads no patient or user
+  data.
+- The only inputs are the auth headers and an optional `site`, accepted only if it names an existing site
+  directory.
+- **Responses:** 204 ran · 429 within 60 s of the last run · 403 bad or missing auth · 503 disabled or
+  not set up · 405 not POST. The body is empty or a single word, and errors go to the server log only.
+- **Failed-auth throttle:** after 10 failures from one address in 10 minutes, that address gets 403
+  without checking for 15 minutes.
+- **Runs only `ClaimRev_*` services that are due**, through core's background-service runner where it
+  exists (8.1+ `BackgroundServiceRunner`), otherwise by calling each service function under the same
+  locks. Each run is bounded (25 files, 5 ERA pages), so it fits a web request. `ignore_user_abort(true)`,
+  and `set_time_limit` raised to 120 s.
+- Records the last call (time, source address, result) in `mod_claimrev_automation_state`.
+
+### Setup page
+
+A **Run URL** card:
+- Enable / Disable.
+- The URL (with webroot, and `?site=` on multi-site).
+- The secret, shown once after generating or regenerating.
+- A **Register with ClaimRev** button and its status (from the Status API).
+- Last call (time and address).
+- A warning when the site isn't reached over HTTPS.
+
+### Checklist and dashboard
+
+- New checklist row **Background services are running**:
+  - pass when `ClaimRev_Send` ran within 10 minutes;
+  - warn otherwise, with the fix: set up cron (the exact line for this OpenEMR version) or the run URL.
+- A dashboard banner when `ClaimRev_Send` hasn't run for 30 minutes: "Claims haven't been sent since …".
+
+### Testing
+
+- Unit tests: the HMAC matches ClaimRev's test vector (secret `test-secret`, timestamp `1765400000`,
+  path `/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php`; the expected hex
+  comes from the server PR), the timestamp window, bearer auth, the rate limit, the auth throttle, site
+  validation, and that only due `ClaimRev_*` services run.
+- Live: a curl with a correct and a wrong signature; a pinger keeps claims flowing with everyone logged
+  out.
