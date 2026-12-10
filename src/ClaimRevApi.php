@@ -654,6 +654,93 @@ readonly class ClaimRevApi
         return $text;
     }
 
+    public const RUNNER_REGISTER_PATH = '/api/OpenEmrRunner/v1/Register';
+    public const RUNNER_STATUS_PATH = '/api/OpenEmrRunner/v1/Status';
+
+    /** Seconds for the run URL Status call, made while the Setup page renders. */
+    public const RUNNER_STATUS_TIMEOUT = 5;
+
+    /**
+     * Ask ClaimRev to call this site's run URL. The secret goes only here,
+     * in the JSON body, over HTTPS to the ClaimRev API.
+     *
+     * @return array{isError: bool, message: string}
+     * @throws ClaimRevApiException on a transport failure or a non-2xx
+     *         answer, with the real status (404: ClaimRev has not enabled this yet)
+     */
+    public function registerRunner(string $runUrl, #[SensitiveParameter] string $secret, string $moduleVersion, string $siteLabel): array
+    {
+        $body = $this->send('POST', self::RUNNER_REGISTER_PATH, [
+            'json' => [
+                'runUrl' => $runUrl,
+                'secret' => $secret,
+                'moduleVersion' => $moduleVersion,
+                'siteLabel' => $siteLabel,
+            ],
+        ]);
+        return [
+            'isError' => TypeCoerce::asBool($body['isError'] ?? false),
+            'message' => TypeCoerce::asString($body['message'] ?? ''),
+        ];
+    }
+
+    /** @throws ClaimRevApiException */
+    public function unregisterRunner(string $runUrl): void
+    {
+        $this->send('DELETE', self::RUNNER_REGISTER_PATH, ['query' => ['runUrl' => $runUrl]]);
+    }
+
+    /**
+     * ClaimRev's view of the registration: registered, lastPingAt,
+     * lastStatusCode, lastError, consecutiveFailures, paused.
+     *
+     * @return array<string, mixed>
+     * @throws ClaimRevApiException
+     */
+    public function runnerStatus(string $runUrl): array
+    {
+        return $this->send('GET', self::RUNNER_STATUS_PATH, [
+            'query' => ['runUrl' => $runUrl],
+            'timeout' => self::RUNNER_STATUS_TIMEOUT,
+            'connect_timeout' => self::RUNNER_STATUS_TIMEOUT,
+        ]);
+    }
+
+    /**
+     * A request that reports the real HTTP status on failure (http_errors
+     * off), so callers can tell a 404 from other errors. The exception
+     * never carries the request body.
+     *
+     * @param array<string, mixed> $options Guzzle request options
+     * @return array<string, mixed>
+     * @throws ClaimRevApiException
+     */
+    private function send(string $method, string $path, array $options): array
+    {
+        try {
+            $response = $this->client->request($method, $path, [
+                'headers' => $this->getAuthHeaders(),
+                'http_errors' => false,
+            ] + $options);
+        } catch (GuzzleException $e) {
+            throw new ClaimRevApiException('ClaimRev API request failed: ' . $e->getMessage(), 0, '', $path, $e);
+        }
+        $statusCode = $response->getStatusCode();
+        if ($statusCode < 200 || $statusCode >= 300) {
+            throw new ClaimRevApiException(
+                "ClaimRev API returned HTTP {$statusCode}",
+                $statusCode,
+                substr((string) $response->getBody(), 0, 2000),
+                $path
+            );
+        }
+        try {
+            return self::parseResponse($response);
+        } catch (\JsonException $e) {
+            throw new ClaimRevApiException('ClaimRev API returned a response that is not JSON', $statusCode, '', $path, $e);
+        }
+    }
+
     /**
      * Perform a GET request.
      *
