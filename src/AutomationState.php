@@ -57,6 +57,19 @@ final class AutomationState
      */
     public const ZITADEL_KEYS_MIGRATED = 'zitadel_keys_migrated';
 
+    /** '1' when the run URL (public/run.php) is turned on in Setup. */
+    public const RUN_URL_ENABLED = 'run_url_enabled';
+    /** The run URL secret (base64url text), encrypted with CryptoGen. */
+    public const RUN_URL_SECRET = 'run_url_secret';
+    /** Unix time the run URL last started a run: its 60-second rate limit. */
+    public const RUN_URL_LAST_RUN = 'run_url_last_run';
+    /** JSON {at, address, result} of the run URL's last call. */
+    public const RUN_URL_LAST_CALL = 'run_url_last_call';
+    /** JSON {runUrl, at} once the run URL is registered with ClaimRev. */
+    public const RUN_URL_REGISTRATION = 'run_url_registration';
+    /** Prefix of the per-address failed-auth counters (JSON {n, since, until}). */
+    public const RUN_URL_FAIL_PREFIX = 'run_url_fail_';
+
     public static function get(string $name): ?string
     {
         $value = QueryUtils::fetchSingleValue(
@@ -116,6 +129,11 @@ final class AutomationState
             . 'ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), `updated_at` = NOW()',
             [$name, $value]
         );
+    }
+
+    public static function delete(string $name): void
+    {
+        QueryUtils::sqlStatementThrowException('DELETE FROM mod_claimrev_automation_state WHERE `name` = ?', [$name]);
     }
 
     /**
