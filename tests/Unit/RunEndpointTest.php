@@ -254,15 +254,48 @@ final class RunEndpointTest extends TestCase
         self::assertFalse(RunEndpoint::isHttps(['REQUEST_SCHEME' => 'http']));
     }
 
-    /**
-     * Core trusts no X-Forwarded-Proto rule, so a proxied request counts as
-     * HTTPS only when the web server behind the proxy sets HTTPS=on.
-     */
-    public function testProxiedHttpsCountsOnlyWhenTheWebServerSetsHttps(): void
+    public function testWebServerHttpsWinsWhateverTheProxyHeadersSay(): void
     {
-        self::assertFalse(RunEndpoint::isHttps(['REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https', 'REMOTE_ADDR' => '10.0.0.2']));
-        self::assertTrue(RunEndpoint::isHttps(['HTTPS' => 'on', 'REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https', 'REMOTE_ADDR' => '10.0.0.2']));
-        // A forged header on a plain request changes nothing.
+        self::assertTrue(RunEndpoint::isHttps(['HTTPS' => 'on', 'REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'http', 'REMOTE_ADDR' => '203.0.113.9']));
+    }
+
+    /** @return iterable<string, array{0: string}> */
+    public static function privateProxyAddresses(): iterable
+    {
+        foreach (['127.0.0.1', '127.255.0.9', '::1', '10.0.0.2', '10.255.255.255', '172.16.0.1', '172.31.255.254', '192.168.1.10', '100.64.0.1', '100.127.255.254', 'fc00::1', 'fd12:3456::1', 'fe80::1', 'febf::1', '::ffff:10.0.0.2'] as $a) {
+            yield $a => [$a];
+        }
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('privateProxyAddresses')]
+    public function testForwardedProtoFromAPrivateOrLoopbackProxyCounts(string $address): void
+    {
+        self::assertTrue(RunEndpoint::isHttps(['REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https', 'REMOTE_ADDR' => $address]), $address);
+        self::assertTrue(RunEndpoint::isHttps(['HTTP_X_FORWARDED_PROTO' => 'HTTPS', 'REMOTE_ADDR' => $address]), $address);
+        self::assertTrue(RunEndpoint::isHttps(['HTTP_X_FORWARDED_PROTO' => 'https, http', 'REMOTE_ADDR' => $address]), $address);
+        self::assertTrue(RunEndpoint::isHttps(['HTTP_X_FORWARDED_SSL' => 'on', 'REMOTE_ADDR' => $address]), $address);
+        self::assertFalse(RunEndpoint::isHttps(['HTTP_X_FORWARDED_PROTO' => 'http, https', 'REMOTE_ADDR' => $address]), $address);
+        self::assertFalse(RunEndpoint::isHttps(['HTTP_X_FORWARDED_PROTO' => 'http', 'REMOTE_ADDR' => $address]), $address);
+        self::assertFalse(RunEndpoint::isHttps(['REMOTE_ADDR' => $address]), $address);
+    }
+
+    /** @return iterable<string, array{0: string}> */
+    public static function publicAddresses(): iterable
+    {
+        foreach (['203.0.113.9', '8.8.8.8', '172.32.0.1', '172.15.255.255', '100.63.255.255', '100.128.0.1', '11.0.0.1', '192.169.0.1', '2001:db8::1', 'fec0::1', '::ffff:8.8.8.8', '', 'not-an-ip'] as $a) {
+            yield $a === '' ? 'empty' : $a => [$a];
+        }
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('publicAddresses')]
+    public function testForwardedProtoFromAPublicAddressIsIgnored(string $address): void
+    {
+        self::assertFalse(RunEndpoint::isHttps(['REQUEST_SCHEME' => 'http', 'HTTP_X_FORWARDED_PROTO' => 'https', 'REMOTE_ADDR' => $address]), $address);
+        self::assertFalse(RunEndpoint::isHttps(['HTTP_X_FORWARDED_SSL' => 'on', 'REMOTE_ADDR' => $address]), $address);
+    }
+
+    public function testForwardedHeadersWithoutRemoteAddrAreIgnored(): void
+    {
         self::assertFalse(RunEndpoint::isHttps(['HTTP_X_FORWARDED_PROTO' => 'https', 'HTTP_X_FORWARDED_SSL' => 'on']));
     }
 

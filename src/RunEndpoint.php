@@ -95,15 +95,22 @@ final class RunEndpoint
     }
 
     /**
-     * Whether the request arrived over HTTPS, decided the way core decides it
-     * (SignalWireWebhookValidator::buildRequestUrl(), the fax/SMS clients:
-     * $_SERVER['HTTPS'] set and not "off"; interface/globals.php builds the
-     * site address from REQUEST_SCHEME). Both are set by the web server, not
-     * by the caller. Core has no rule for trusting X-Forwarded-Proto on any
-     * supported version, so neither does this: behind a TLS-terminating
-     * reverse proxy the web server must set HTTPS=on for proxied HTTPS
-     * requests (Apache: SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on, only
-     * reachable through the proxy; nginx + PHP-FPM: fastcgi_param HTTPS on).
+     * Whether the request arrived over HTTPS. Used by run.php, the Setup
+     * page's gating and the registration self-check, so all three agree.
+     *
+     * 1. The web server says so: $_SERVER['HTTPS'] set and not "off", or
+     *    REQUEST_SCHEME=https (as core decides it).
+     * 2. Otherwise, only when the direct peer (REMOTE_ADDR) is loopback or a
+     *    private address (isPrivateAddress()), i.e. a TLS-terminating reverse
+     *    proxy on the same host or network: the first value of
+     *    X-Forwarded-Proto is "https", or X-Forwarded-Ssl is "on". From a
+     *    public peer those headers are the caller's own and are ignored.
+     * 3. Otherwise not HTTPS.
+     *
+     * Behind a proxy whose address is public (PHP directly behind Cloudflare),
+     * the web server must set HTTPS=on (fastcgi_param HTTPS on).
+     *
+     * Runs before OpenEMR is loaded: no autoloaded module classes.
      *
      * @param array<array-key, mixed> $server
      */
@@ -114,7 +121,55 @@ final class RunEndpoint
             return true;
         }
         $scheme = $server['REQUEST_SCHEME'] ?? '';
-        return is_string($scheme) && strtolower($scheme) === 'https';
+        if (is_string($scheme) && strtolower($scheme) === 'https') {
+            return true;
+        }
+        $peer = $server['REMOTE_ADDR'] ?? '';
+        if (!is_string($peer) || !self::isPrivateAddress($peer)) {
+            return false;
+        }
+        $proto = $server['HTTP_X_FORWARDED_PROTO'] ?? '';
+        if (is_string($proto) && strtolower(trim(explode(',', $proto)[0])) === 'https') {
+            return true;
+        }
+        $ssl = $server['HTTP_X_FORWARDED_SSL'] ?? '';
+        return is_string($ssl) && strtolower(trim($ssl)) === 'on';
+    }
+
+    /**
+     * Loopback or private: 127/8, ::1, 10/8, 172.16/12, 192.168/16,
+     * 100.64/10 (carrier-grade NAT, which FILTER_FLAG_NO_PRIV_RANGE does not
+     * cover), fc00::/7, fe80::/10, and IPv4-mapped IPv6 forms of the IPv4
+     * ranges. Checked by hand, not with filter flags.
+     */
+    public static function isPrivateAddress(string $address): bool
+    {
+        $packed = @inet_pton(trim($address));
+        if (!is_string($packed)) {
+            return false;
+        }
+        if (strlen($packed) === 16) {
+            if ($packed === str_repeat("\0", 15) . "\1") {
+                return true;
+            }
+            if (str_starts_with($packed, str_repeat("\0", 10) . "\xff\xff")) {
+                $packed = substr($packed, 12);
+            } else {
+                $b0 = ord($packed[0]);
+                $b1 = ord($packed[1]);
+                return ($b0 & 0xFE) === 0xFC || ($b0 === 0xFE && ($b1 & 0xC0) === 0x80);
+            }
+        }
+        if (strlen($packed) !== 4) {
+            return false;
+        }
+        $a = ord($packed[0]);
+        $b = ord($packed[1]);
+        return $a === 127
+            || $a === 10
+            || ($a === 172 && ($b & 0xF0) === 16)
+            || ($a === 192 && $b === 168)
+            || ($a === 100 && ($b & 0xC0) === 64);
     }
 
     /**
