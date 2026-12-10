@@ -17,7 +17,7 @@ final class SetupChecklistFactsTest extends TestCase
     private const FACT_KEYS = [
         'environment', 'activeHasKey', 'keyEnvironments', 'hasClientCredentials', 'connectionTest', 'networkCheck',
         'partnerExists', 'partnerSftp', 'payers', 'repointBlocked', 'autoSend', 'autoBill', 'autoPost',
-        'services', 'sendLastRun', 'cronLine', 'runUrlEnabled',
+        'services', 'sendLastRun', 'cronLine', 'runUrlEnabled', 'runUrlLastCall',
         'missingTables', 'missingColumns', 'staleColumns', 'automationUserId', 'automationUser',
         'uploadErrors', 'uploadsWaitingStuck',
     ];

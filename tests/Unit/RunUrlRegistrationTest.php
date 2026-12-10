@@ -173,6 +173,67 @@ final class RunUrlRegistrationTest extends TestCase
         }
     }
 
+    public function testCachedStatusIsReusedUntilRefresh(): void
+    {
+        $cache = null;
+        $fetches = 0;
+        $fetch = static function () use (&$fetches): array {
+            $fetches++;
+            return ['registered' => true, 'paused' => false, 'consecutiveFailures' => $fetches];
+        };
+        $read = static function (string $u) use (&$cache): ?array {
+            return $cache;
+        };
+        $write = static function (string $u, array $status) use (&$cache): void {
+            $cache = $status;
+        };
+        $first = RunUrlRegistration::cachedStatus(self::URL, $fetch, $read, $write, false);
+        $second = RunUrlRegistration::cachedStatus(self::URL, $fetch, $read, $write, false);
+        self::assertSame(1, $fetches);
+        self::assertSame($first, $second);
+        $refreshed = RunUrlRegistration::cachedStatus(self::URL, $fetch, $read, $write, true);
+        self::assertSame(2, $fetches);
+        self::assertSame(2, $refreshed['consecutiveFailures']);
+    }
+
+    public function testUnavailableStatusIsNotCachedAndCacheFaultsAreSkipped(): void
+    {
+        $writes = 0;
+        $status = RunUrlRegistration::cachedStatus(
+            self::URL,
+            static fn (): array => throw new \RuntimeException('timeout'),
+            static fn (): ?array => throw new \RuntimeException('cache unreadable'),
+            static function () use (&$writes): void {
+                $writes++;
+            },
+            false
+        );
+        self::assertSame(RunUrlRegistration::STATUS_UNAVAILABLE, $status['state']);
+        self::assertSame(0, $writes);
+
+        $status = RunUrlRegistration::cachedStatus(
+            self::URL,
+            static fn (): array => ['registered' => true],
+            static fn (): ?array => null,
+            static fn (): never => throw new \RuntimeException('value too long'),
+            false
+        );
+        self::assertSame(RunUrlRegistration::STATUS_OK, $status['state']);
+    }
+
+    public function testCachedNotEnabledStaysNotEnabled(): void
+    {
+        $status = RunUrlRegistration::cachedStatus(
+            self::URL,
+            static fn (): array => throw new \LogicException('not called'),
+            static fn (): ?array => ['state' => RunUrlRegistration::STATUS_NOT_ENABLED],
+            static function (): void {
+            },
+            false
+        );
+        self::assertSame(RunUrlRegistration::STATUS_NOT_ENABLED, $status['state']);
+    }
+
     // --- self-check --------------------------------------------------------
 
     /** @param list<Response|\Throwable> $queue */
@@ -183,19 +244,41 @@ final class RunUrlRegistrationTest extends TestCase
         return new RunUrlSelfCheck(new Client(['handler' => $stack]));
     }
 
-    public function testAnyHttpAnswerMeansTheCertificateVerified(): void
+    public function testSelfCheckIsAGetThatTouchesNoState(): void
     {
         $history = [];
-        self::assertSame(RunUrlSelfCheck::OK, self::selfCheck([new Response(403)], $history)->check(self::URL));
-        self::assertSame(RunUrlSelfCheck::OK, self::selfCheck([new Response(503)])->check(self::URL));
+        self::assertSame(RunUrlSelfCheck::OK, self::selfCheck([new Response(405)], $history)->check(self::URL));
         $request = $history[0]['request'];
-        self::assertSame('POST', $request->getMethod());
+        // precheck() answers a GET with 405 before OpenEMR loads: no counter, no last call.
+        self::assertSame('GET', $request->getMethod());
         self::assertSame('', $request->getHeaderLine('Authorization'));
         self::assertSame('', $request->getHeaderLine('X-ClaimRev-Signature'));
         $options = $history[0]['options'];
         self::assertTrue($options['verify']);
         self::assertSame(5, $options['connect_timeout']);
         self::assertSame(10, $options['timeout']);
+    }
+
+    public function testAnyOtherHttpAnswerMeansTheCertificateVerified(): void
+    {
+        foreach ([new Response(503), new Response(404), new Response(403, [], 'Blocked by WAF'), new Response(200)] as $response) {
+            self::assertSame(RunUrlSelfCheck::OK, self::selfCheck([$response])->check(self::URL), (string) $response->getStatusCode());
+        }
+    }
+
+    public function testEmpty403ToAGetMeansPhpDoesNotSeeHttps(): void
+    {
+        // run.php checks HTTPS before the method, so only "not HTTPS" answers a GET with an empty 403.
+        self::assertSame(RunUrlSelfCheck::NOT_HTTPS, self::selfCheck([new Response(403)])->check(self::URL));
+    }
+
+    public function testNotHttpsBlocksRegistrationWithTheProxyHint(): void
+    {
+        $result = $this->register(self::URL, RunUrlSelfCheck::NOT_HTTPS);
+        self::assertSame(RunUrlRegistration::OUTCOME_NOT_HTTPS, $result['outcome']);
+        self::assertStringContainsString("doesn't see requests as HTTPS", $result['message']);
+        self::assertStringContainsString('HTTPS=on', $result['message']);
+        self::assertSame([], $this->registered);
     }
 
     public function testCertificateErrorsAreCertificate(): void

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace OpenEMR\Modules\ClaimRevConnector\Tests\Unit;
 
 use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
+use OpenEMR\Modules\ClaimRevConnector\RunEndpoint;
 use OpenEMR\Modules\ClaimRevConnector\SetupChecklist;
 use PHPUnit\Framework\TestCase;
 
@@ -555,6 +556,28 @@ final class SetupChecklistTest extends TestCase
         self::assertSame(SetupChecklist::WARN, $item['status']);
         self::assertStringContainsString('run URL is on', $item['detail']);
         self::assertSame('Check the run URL', $item['fix']['label'] ?? null);
+    }
+
+    public function testRunUrlCallThatRanWithErrorsWarnsEvenWhenSendIsCurrent(): void
+    {
+        foreach ([RunEndpoint::RESULT_RAN_WITH_ERRORS => 'ran with errors', RunEndpoint::RESULT_ERROR => 'failed'] as $result => $words) {
+            $item = SetupChecklist::backgroundRunning(self::facts([
+                'runUrlEnabled' => true,
+                'runUrlLastCall' => ['at' => 1765400000, 'address' => '198.51.100.7', 'result' => $result],
+            ]), self::LINKS);
+            self::assertSame(SetupChecklist::WARN, $item['status'], $result);
+            self::assertStringContainsString($words, $item['detail']);
+            self::assertSame('Check the run URL', $item['fix']['label'] ?? null);
+        }
+    }
+
+    public function testRunUrlCallThatRanCleanlyPasses(): void
+    {
+        $item = SetupChecklist::backgroundRunning(self::facts([
+            'runUrlEnabled' => true,
+            'runUrlLastCall' => ['at' => 1765400000, 'address' => '198.51.100.7', 'result' => RunEndpoint::RESULT_RAN],
+        ]), self::LINKS);
+        self::assertSame(SetupChecklist::PASS, $item['status']);
     }
 
     public function testMissingSendServiceWarnsWithSetDefaults(): void

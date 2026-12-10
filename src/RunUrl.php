@@ -18,12 +18,16 @@ use OpenEMR\Core\OEGlobalsBag;
 
 /**
  * problems() mirrors the checks the ClaimRev server makes on Register
- * (https only, no user:pass@, no IP literal, no single-label, .local or
- * .internal host), so Setup can say why before calling it.
+ * (https only, no user:pass@, no IP literal, no single-label host, none
+ * under an internal suffix: INTERNAL_SUFFIXES), so Setup can say why before
+ * calling it.
  */
 final class RunUrl
 {
     public const PATH = '/public/run.php';
+
+    /** Host suffixes that never resolve publicly. */
+    public const INTERNAL_SUFFIXES = ['.local', '.internal', '.localhost', '.lan', '.home.arpa', '.corp'];
 
     public const PROBLEM_NOT_HTTPS = 'not_https';
     public const PROBLEM_CREDENTIALS = 'credentials';
@@ -106,7 +110,8 @@ final class RunUrl
             return $problems;
         }
         $name = rtrim($host, '.');
-        if (!str_contains($name, '.') || str_ends_with($name, '.local') || str_ends_with($name, '.internal')) {
+        $internal = array_filter(self::INTERNAL_SUFFIXES, static fn (string $suffix): bool => str_ends_with($name, $suffix));
+        if (!str_contains($name, '.') || $internal !== []) {
             $problems[] = self::PROBLEM_INTERNAL_NAME;
         }
         return $problems;
@@ -119,7 +124,7 @@ final class RunUrl
             self::PROBLEM_NOT_HTTPS => 'The run URL must use https://. ClaimRev only calls sites over HTTPS.',
             self::PROBLEM_CREDENTIALS => 'The run URL must not contain a user name or password.',
             self::PROBLEM_IP_ADDRESS => 'The run URL uses an IP address. ClaimRev needs a public host name (e.g. emr.yourpractice.com).',
-            self::PROBLEM_INTERNAL_NAME => 'The run URL uses an internal host name (a single name, or one ending in .local or .internal). ClaimRev needs a public host name.',
+            self::PROBLEM_INTERNAL_NAME => 'The run URL uses an internal host name (a single name, or one ending in .local, .internal, .localhost, .lan, .home.arpa or .corp). ClaimRev needs a public host name.',
             self::PROBLEM_NO_HOST => 'The run URL has no host name.',
             default => 'The run URL is not accepted by ClaimRev.',
         };

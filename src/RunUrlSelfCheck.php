@@ -19,17 +19,26 @@ use GuzzleHttp\Client;
 use GuzzleHttp\ClientInterface;
 
 /**
- * A POST with no auth and certificate verification on. Any HTTP answer
- * (normally 403) means TLS verified. A TLS or certificate failure
- * (NetworkCheck::classify() says TLS_FAILED: cURL 60, 51, 77, or 35 with
- * certificate text, ...) means ClaimRev would refuse it too. Anything else
- * (the server can't reach its own public address, common behind NAT) proves
- * nothing either way.
+ * A GET with no auth and certificate verification on. run.php's precheck
+ * answers it before OpenEMR loads, so it counts no failure and records no
+ * call: HTTPS first (403, empty body, when PHP doesn't see the request as
+ * HTTPS), then the method (405). So:
+ *
+ * - 403 with an empty body: TLS verified, but PHP on this server doesn't see
+ *   the request as HTTPS (a TLS-terminating proxy without X-Forwarded-Proto,
+ *   or HTTPS=on missing): NOT_HTTPS, ClaimRev's calls would all be refused.
+ * - any other HTTP answer (normally 405): TLS verified: OK.
+ * - a TLS or certificate failure (NetworkCheck::classify() says TLS_FAILED:
+ *   cURL 60, 51, 77, or 35 with certificate text, ...): ClaimRev would
+ *   refuse it too: CERTIFICATE.
+ * - anything else (the server can't reach its own public address, common
+ *   behind NAT) proves nothing either way: UNREACHABLE.
  */
 final class RunUrlSelfCheck
 {
     public const OK = 'ok';
     public const CERTIFICATE = 'certificate';
+    public const NOT_HTTPS = 'not_https';
     public const UNREACHABLE = 'unreachable';
 
     public const CONNECT_TIMEOUT = 5;
@@ -47,17 +56,20 @@ final class RunUrlSelfCheck
     public function check(string $runUrl): string
     {
         try {
-            $this->client->request('POST', $runUrl, [
+            $response = $this->client->request('GET', $runUrl, [
                 'verify' => true,
                 'connect_timeout' => self::CONNECT_TIMEOUT,
                 'timeout' => self::TIMEOUT,
                 'http_errors' => false,
                 'allow_redirects' => false,
             ]);
-            return self::OK;
         } catch (\Throwable $e) {
             [$status] = NetworkCheck::classify($e);
             return $status === NetworkCheck::TLS_FAILED ? self::CERTIFICATE : self::UNREACHABLE;
         }
+        if ($response->getStatusCode() === 403 && trim((string) $response->getBody()) === '') {
+            return self::NOT_HTTPS;
+        }
+        return self::OK;
     }
 }

@@ -54,8 +54,13 @@ if (!AclMain::aclCheckCore('admin', 'manage_modules')) {
     AccessDeniedHelper::denyWithTemplate("ACL check failed for admin/manage_modules: ClaimRev Connect - Setup", xl("ClaimRev Connect - Setup"));
 }
 
+// Never cached: a response can carry the run URL secret (shown once).
+header('Cache-Control: no-store');
+
 $actionMessage = '';
 $errorMessage = '';
+// Set by "Refresh status" on the Run URL card: ask ClaimRev now instead of using the 90-second cache.
+$runUrlRefreshStatus = false;
 // The run URL secret, set only in the response that generated it: shown once, never stored in the session.
 $runUrlShownSecret = null;
 // The run URL is HTTPS only: generating a secret or registering is refused unless this page came over HTTPS.
@@ -271,7 +276,7 @@ if (ModuleInput::isPostRequest()) {
             }
         }
     }
-    $runUrlActions = ['runUrlEnable', 'runUrlRegenerate', 'runUrlDisable', 'runUrlRegister', 'runUrlUnregister'];
+    $runUrlActions = ['runUrlEnable', 'runUrlRegenerate', 'runUrlDisable', 'runUrlRegister', 'runUrlUnregister', 'runUrlRefreshStatus'];
     if (array_filter($runUrlActions, static fn (string $a): bool => ModuleInput::postExists($a)) !== []) {
         // Run URL card. Never logs or echoes the secret except into the one-time display.
         try {
@@ -283,12 +288,12 @@ if (ModuleInput::isPostRequest()) {
                 SetupChecklistFacts::siteId($runUrlOeGlobals->getString('OE_SITE_DIR'))
             );
             // Checks the URL and certificate first; signs in to ClaimRev only when it gets that far.
-            $runUrlRegister = static function (string $url, string $secret) use ($runUrlLabel): array {
+            $runUrlRegister = static function (string $url, #[\SensitiveParameter] string $secret) use ($runUrlLabel): array {
                 return RunUrlRegistration::register(
                     $url,
                     $secret,
                     static fn (string $u): string => RunUrlSelfCheck::make()->check($u),
-                    static fn (string $u, string $s): array => ClaimRevApi::makeFromGlobals(true)->registerRunner($u, $s, Bootstrap::MODULE_VERSION, $runUrlLabel)
+                    static fn (string $u, #[\SensitiveParameter] string $s): array => ClaimRevApi::makeFromGlobals(true)->registerRunner($u, $s, Bootstrap::MODULE_VERSION, $runUrlLabel)
                 );
             };
             // Message for a register result; records the registration when it worked.
@@ -315,14 +320,20 @@ if (ModuleInput::isPostRequest()) {
             if ($runUrlNeedsHttps && !$runUrlPageHttps) {
                 $errorMessage = text($runUrlHttpsRequired);
             } elseif (ModuleInput::postExists('runUrlEnable')) {
-                $runUrlShownSecret = $runUrlStore->enable();
-                $actionMessage = xlt("The run URL is on. Copy the secret below now: it is not shown again.");
+                if ($runUrlStore->isEnabled()) {
+                    // Never a silent rotation: a second Turn on (another tab, a resubmitted form) changes nothing.
+                    $errorMessage = xlt("The run URL is already on. To replace its secret, click Regenerate secret.");
+                } else {
+                    $runUrlShownSecret = $runUrlStore->enable();
+                    $actionMessage = xlt("The run URL is on. Copy the secret below now: it is not shown again.");
+                }
             } elseif (ModuleInput::postExists('runUrlRegenerate')) {
                 $runUrlShownSecret = $runUrlStore->regenerate(time());
-                $actionMessage = xlt("New secret generated. The old one no longer works. Copy the new one below now: it is not shown again.");
+                $actionMessage = xlt("New secret generated. The old one keeps working for 10 minutes, then stops. Copy the new one below now: it is not shown again.");
                 $runUrlRegistered = $runUrlStore->registration();
                 if ($runUrlRegistered !== null) {
-                    // ClaimRev holds the old secret: send it the new one.
+                    // ClaimRev holds the old secret: send it the new one. If that fails, the old one
+                    // still works for 10 minutes; Re-register before then.
                     $runUrlReport($runUrlRegister($runUrlRegistered['runUrl'], $runUrlShownSecret), $runUrlRegistered['runUrl']);
                 }
             } elseif (ModuleInput::postExists('runUrlDisable')) {
@@ -344,6 +355,8 @@ if (ModuleInput::isPostRequest()) {
                 } else {
                     $runUrlReport($runUrlRegister($runUrlCurrent, $runUrlSecret), $runUrlCurrent);
                 }
+            } elseif (ModuleInput::postExists('runUrlRefreshStatus')) {
+                $runUrlRefreshStatus = true;
             } elseif (ModuleInput::postExists('runUrlUnregister')) {
                 $runUrlRegistered = $runUrlStore->registration();
                 if ($runUrlRegistered !== null) {
@@ -423,18 +436,27 @@ $runUrlCard = null;
 try {
     $runUrlCardStore = new RunUrlStore();
     $runUrlCardRegistration = $runUrlCardStore->registration();
+    $runUrlCardNow = time();
     $runUrlCard = [
         'enabled' => $runUrlCardStore->isEnabled(),
         'url' => RunUrl::forThisSite(),
         'lastCall' => $runUrlCardStore->lastCall(),
+        'lastDenied' => $runUrlCardStore->lastDenied(),
+        'graceUntil' => $runUrlCardStore->graceUntil($runUrlCardNow),
         'registration' => $runUrlCardRegistration,
         'status' => null,
     ];
     $runUrlCard['problems'] = RunUrl::problems($runUrlCard['url']);
     if ($runUrlCard['enabled'] && $runUrlCardRegistration !== null) {
-        $runUrlCard['status'] = RunUrlRegistration::status(
+        // ClaimRev's answer is reused for 90 seconds; "Refresh status" asks again.
+        $runUrlCard['status'] = RunUrlRegistration::cachedStatus(
             $runUrlCardRegistration['runUrl'],
-            static fn (string $u): array => ClaimRevApi::makeFromGlobals(true)->runnerStatus($u)
+            static fn (string $u): array => ClaimRevApi::makeFromGlobals(true)->runnerStatus($u),
+            static fn (string $u): ?array => $runUrlCardStore->cachedStatus($u, $runUrlCardNow),
+            static function (string $u, array $status) use ($runUrlCardStore, $runUrlCardNow): void {
+                $runUrlCardStore->saveStatus($u, $status, $runUrlCardNow);
+            },
+            $runUrlRefreshStatus
         );
     }
 } catch (\Throwable $e) {
@@ -732,6 +754,9 @@ $checklistBadges = [
                                     <?php } else { ?>
                                         <p class="mb-2"><?php echo xlt("Secret"); ?>: <span class="text-muted"><?php echo xlt("set (hidden). Lost it? Regenerate it."); ?></span></p>
                                     <?php } ?>
+                                    <?php if ($runUrlCard['graceUntil'] !== null) { ?>
+                                        <p class="mb-2 text-muted"><?php echo xlt("The previous secret keeps working until"); ?> <?php echo text(date('Y-m-d H:i:s', $runUrlCard['graceUntil'])); ?>.</p>
+                                    <?php } ?>
 
                                     <div class="border rounded p-2 mb-2">
                                         <strong><?php echo xlt("ClaimRev"); ?></strong>
@@ -777,19 +802,42 @@ $checklistBadges = [
                                                 <?php echo $runUrlHidden; ?>
                                             </form>
                                             <form method="post" action="setup.php" class="d-inline">
+                                                <button type="submit" name="runUrlRefreshStatus" class="btn btn-outline-secondary btn-sm"><?php echo xlt("Refresh status"); ?></button>
+                                                <?php echo $runUrlHidden; ?>
+                                            </form>
+                                            <form method="post" action="setup.php" class="d-inline">
                                                 <button type="submit" name="runUrlUnregister" class="btn btn-outline-secondary btn-sm"><?php echo xlt("Unregister"); ?></button>
                                                 <?php echo $runUrlHidden; ?>
                                             </form>
                                         <?php } ?>
                                     </div>
 
-                                    <p class="mb-2"><?php echo xlt("Last call"); ?>:
-                                        <?php if ($runUrlCard['lastCall'] === null) { ?>
+                                    <?php
+                                    $runUrlResultLabels = [
+                                        RunEndpoint::RESULT_RAN => xl("ran"),
+                                        RunEndpoint::RESULT_RAN_WITH_ERRORS => xl("ran with errors; see the server error log"),
+                                        RunEndpoint::RESULT_ERROR => xl("the run failed; see the server error log"),
+                                        RunEndpoint::RESULT_RATE_LIMITED => xl("too soon after the last run (429)"),
+                                    ];
+                                    $runUrlLastCall = $runUrlCard['lastCall'];
+                                    $runUrlLastCallBad = $runUrlLastCall !== null && in_array($runUrlLastCall['result'], [RunEndpoint::RESULT_RAN_WITH_ERRORS, RunEndpoint::RESULT_ERROR], true);
+                                    ?>
+                                    <p class="mb-1"><?php echo xlt("Last call"); ?>:
+                                        <?php if ($runUrlLastCall === null) { ?>
                                             <span class="text-muted"><?php echo xlt("none yet"); ?></span>
                                         <?php } else { ?>
-                                            <?php echo text(date('Y-m-d H:i:s', $runUrlCard['lastCall']['at'])); ?>
-                                            <?php echo xlt("from"); ?> <?php echo text($runUrlCard['lastCall']['address']); ?>
-                                            (<?php echo text($runUrlCard['lastCall']['result']); ?>)
+                                            <?php echo text(date('Y-m-d H:i:s', $runUrlLastCall['at'])); ?>
+                                            <?php echo xlt("from"); ?> <?php echo text($runUrlLastCall['address']); ?>
+                                            <span class="<?php echo $runUrlLastCallBad ? 'text-danger' : ''; ?>">(<?php echo text($runUrlResultLabels[$runUrlLastCall['result']] ?? $runUrlLastCall['result']); ?>)</span>
+                                        <?php } ?>
+                                    </p>
+                                    <p class="mb-2"><?php echo xlt("Last refused call"); ?>:
+                                        <?php if ($runUrlCard['lastDenied'] === null) { ?>
+                                            <span class="text-muted"><?php echo xlt("none"); ?></span>
+                                        <?php } else { ?>
+                                            <?php echo text(date('Y-m-d H:i:s', $runUrlCard['lastDenied']['at'])); ?>
+                                            <?php echo xlt("from"); ?> <?php echo text($runUrlCard['lastDenied']['address']); ?>
+                                            (<?php echo xlt("wrong or missing secret"); ?>)
                                         <?php } ?>
                                     </p>
 
@@ -797,10 +845,10 @@ $checklistBadges = [
                                         <summary><?php echo xlt("Use an external pinger instead"); ?></summary>
                                         <p class="mt-1 mb-1"><?php echo xlt("Have it POST to the run URL every 5 minutes with the secret in a header (never in the URL):"); ?></p>
                                         <pre class="bg-light p-1 mb-1 small"><?php echo text('curl -fsS -X POST -H "' . RunEndpoint::HEADER_AUTHORIZATION . ': Bearer <secret>" ' . $runUrlCard['url']); ?></pre>
-                                        <p class="mb-0"><?php echo xlt("Or sign each call: header X-ClaimRev-Timestamp (unix seconds) and X-ClaimRev-Signature = lowercase hex HMAC-SHA256 of timestamp, newline, POST, newline, the URL path with its query string, keyed with the secret text. Answers: 204 ran, 429 called again within 60 seconds, 403 wrong secret, 503 off."); ?></p>
+                                        <p class="mb-0"><?php echo xlt("Or sign each call: header X-ClaimRev-Timestamp (unix seconds) and X-ClaimRev-Signature = lowercase hex HMAC-SHA256 of timestamp, newline, POST, newline, the URL path with its query string, keyed with the secret text. Answers: 202 accepted and running (the outcome shows above as the last call), 429 called again within 60 seconds, 403 wrong secret, 503 off."); ?></p>
                                     </details>
 
-                                    <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Replace the secret? Pingers using the old one stop working until they get the new one.")); ?>);">
+                                    <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Replace the secret? The old one keeps working for 10 minutes; pingers using it stop working after that until they get the new one.")); ?>);">
                                         <button type="submit" name="runUrlRegenerate" class="btn btn-outline-secondary btn-sm"<?php echo $runUrlHttpsOnly; ?>><?php echo xlt("Regenerate secret"); ?></button>
                                         <?php echo $runUrlHidden; ?>
                                     </form>

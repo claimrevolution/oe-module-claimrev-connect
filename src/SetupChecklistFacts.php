@@ -74,6 +74,7 @@ final class SetupChecklistFacts
             self::siteId($globals->getString('OE_SITE_DIR'))
         ));
         self::fact($facts, 'runUrlEnabled', static fn (): bool => (new RunUrlStore())->isEnabled());
+        self::fact($facts, 'runUrlLastCall', static fn (): ?array => (new RunUrlStore())->lastCall());
 
         self::fact($facts, 'missingTables', static fn (): array => self::missingTables(
             $tableSqlPath ?? dirname(__DIR__) . '/table.sql'

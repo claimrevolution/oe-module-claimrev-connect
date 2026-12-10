@@ -50,6 +50,10 @@ final class RunUrlTest extends TestCase
     {
         self::assertSame([], RunUrl::problems('https://emr.example.com/openemr/interface/modules/custom_modules/oe-module-claimrev-connect/public/run.php'));
         self::assertSame([], RunUrl::problems('https://oe8.claimrev.com:8443/x/run.php?site=default'));
+        // Only whole labels count: these merely contain the words.
+        self::assertSame([], RunUrl::problems('https://emr.corporation.com/run.php'));
+        self::assertSame([], RunUrl::problems('https://lan.example.com/run.php'));
+        self::assertSame([], RunUrl::problems('https://myhome.arpa-clinic.com/run.php'));
     }
 
     /** @return iterable<string, array{0: string, 1: string}> */
@@ -68,6 +72,11 @@ final class RunUrlTest extends TestCase
         yield '.local' => ['https://emr.clinic.local/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
         yield '.LOCAL' => ['https://EMR.LOCAL/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
         yield '.internal' => ['https://openemr.internal/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.localhost' => ['https://emr.localhost/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.lan' => ['https://emr.lan/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.home.arpa' => ['https://emr.home.arpa/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.corp' => ['https://emr.clinic.corp/run.php', RunUrl::PROBLEM_INTERNAL_NAME];
+        yield '.CORP trailing dot' => ['https://EMR.CORP./run.php', RunUrl::PROBLEM_INTERNAL_NAME];
         yield 'no host' => ['https:///run.php', RunUrl::PROBLEM_NO_HOST];
     }
 

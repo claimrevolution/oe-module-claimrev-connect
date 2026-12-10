@@ -520,13 +520,28 @@ final class SetupChecklist
         $at = TypeCoerce::asString($last['at'] ?? '');
         $minutes = TypeCoerce::asInt($last['minutesAgo'] ?? 0);
         $never = TypeCoerce::asBool($last['never'] ?? false);
+        $runUrlOn = TypeCoerce::asBool($facts['runUrlEnabled'] ?? false);
+        $runUrlLast = $facts['runUrlLastCall'] ?? null;
+        $runUrlResult = is_array($runUrlLast) ? TypeCoerce::asString($runUrlLast['result'] ?? '') : '';
         if (!$never && $minutes <= BackgroundRunStatus::CHECKLIST_MINUTES) {
+            if ($runUrlOn && in_array($runUrlResult, [RunEndpoint::RESULT_RAN_WITH_ERRORS, RunEndpoint::RESULT_ERROR], true)) {
+                $callAt = is_array($runUrlLast) ? TypeCoerce::asInt($runUrlLast['at'] ?? 0) : 0;
+                return self::item(
+                    $key,
+                    self::WARN,
+                    $title,
+                    BackgroundRunStatus::SEND_SERVICE . " last ran at $at, but the run URL's last call"
+                        . ($callAt > 0 ? ' (' . date('Y-m-d H:i:s', $callAt) . ')' : '')
+                        . ($runUrlResult === RunEndpoint::RESULT_ERROR ? ' failed' : ' ran with errors')
+                        . '. Details are in the server error log.',
+                    ['label' => 'Check the run URL', 'href' => $links['runUrl'] ?? '#claimrev-run-url']
+                );
+            }
             return self::item($key, self::PASS, $title, BackgroundRunStatus::SEND_SERVICE . " last ran at $at.", null);
         }
         $when = $never
             ? BackgroundRunStatus::SEND_SERVICE . ' has never run.'
             : BackgroundRunStatus::SEND_SERVICE . " last ran at $at, $minutes minutes ago.";
-        $runUrlOn = TypeCoerce::asBool($facts['runUrlEnabled'] ?? false);
         $cron = TypeCoerce::asString($facts['cronLine'] ?? '');
         $fix = 'OpenEMR runs background services only while someone is logged in, unless cron runs them. '
             . ($cron !== ''
