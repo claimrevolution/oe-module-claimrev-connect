@@ -34,9 +34,11 @@ use OpenEMR\Core\OEGlobalsBag;
  *   AND NOW() > next_run, run only when that changed a row, then running = 0.
  *
  * Each service bounds its own run (ClaimRev_Send 25 files, ERA auto-post 5
- * pages by default). No new service is started after DEADLINE_SECONDS, so
- * the request ends inside run.php's 120-second limit; the rest are due on
- * the next call.
+ * pages by default). No new service is started after the deadline
+ * (DEADLINE_SECONDS once run.php has answered and detached; less when the
+ * connection could not be detached, RunEndpoint::ATTACHED_DEADLINE_SECONDS),
+ * so the request ends inside run.php's 120-second limit; the rest are due
+ * on the next call.
  *
  * @phpstan-type Definition array{name: string, title: string, function: string, requireOnce: string, executeInterval: int, sortOrder: int, active: bool}
  */
@@ -105,7 +107,7 @@ final class RunUrlServiceRunner
     }
 
     /** @return list<array{name: string, status: string}> */
-    public function runDue(): array
+    public function runDue(int $deadlineSeconds = self::DEADLINE_SECONDS): array
     {
         $definitions = [];
         foreach (ClaimRevModuleSetup::backgroundServiceDefinitions() as $definition) {
@@ -121,7 +123,7 @@ final class RunUrlServiceRunner
             if (!isset($definitions[$name])) {
                 continue;
             }
-            if (($this->clock)() - $start > self::DEADLINE_SECONDS) {
+            if (($this->clock)() - $start > $deadlineSeconds) {
                 $results[] = ['name' => $name, 'status' => 'deferred'];
                 continue;
             }

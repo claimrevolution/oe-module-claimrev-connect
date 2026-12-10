@@ -63,8 +63,16 @@ final class AutomationState
     public const RUN_URL_SECRET = 'run_url_secret';
     /** Unix time the run URL last started a run: its 60-second rate limit. */
     public const RUN_URL_LAST_RUN = 'run_url_last_run';
-    /** JSON {at, address, result} of the run URL's last call. */
+    /** JSON {at, address, result} of the run URL's last authorized call. */
     public const RUN_URL_LAST_CALL = 'run_url_last_call';
+    /** JSON {at, address} of the run URL's last refused (counted) call. */
+    public const RUN_URL_LAST_DENIED = 'run_url_last_denied';
+    /** The last accepted X-ClaimRev-Timestamp: signed calls must be strictly newer. */
+    public const RUN_URL_LAST_SIGNED = 'run_url_last_signed';
+    /** JSON {secret (CryptoGen), until (unix)}: the secret Regenerate replaced, accepted until `until`. */
+    public const RUN_URL_PREV_SECRET = 'run_url_prev_secret';
+    /** JSON {at, runUrl, status} of ClaimRev's last Status answer, reused for 90 seconds. */
+    public const RUN_URL_STATUS_CACHE = 'run_url_status_cache';
     /** JSON {runUrl, at} once the run URL is registered with ClaimRev. */
     public const RUN_URL_REGISTRATION = 'run_url_registration';
     /** Prefix of the per-address failed-auth counters (JSON {n, since, until}). */
@@ -112,11 +120,14 @@ final class AutomationState
     }
 
     /**
+     * @param bool $noLog true for high-frequency bookkeeping (the run URL's
+     *        counters and last call): skips core's audit log, like core's own
+     *        background-service bookkeeping (sqlStatementNoLog)
      * @throws \RuntimeException when $value is longer than the column still
      *         allows before Run Upgrade (it would be cut off, or refused), or
      *         the write fails
      */
-    public static function set(string $name, string $value): void
+    public static function set(string $name, string $value, bool $noLog = false): void
     {
         if (mb_strlen($value) > self::LEGACY_VALUE_MAX && !self::valueColumnIsText()) {
             throw new \RuntimeException(
@@ -127,13 +138,15 @@ final class AutomationState
         QueryUtils::sqlStatementThrowException(
             'INSERT INTO mod_claimrev_automation_state (`name`, `value`, `updated_at`) VALUES (?, ?, NOW()) '
             . 'ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), `updated_at` = NOW()',
-            [$name, $value]
+            [$name, $value],
+            $noLog
         );
     }
 
-    public static function delete(string $name): void
+    /** @param bool $noLog see set() */
+    public static function delete(string $name, bool $noLog = false): void
     {
-        QueryUtils::sqlStatementThrowException('DELETE FROM mod_claimrev_automation_state WHERE `name` = ?', [$name]);
+        QueryUtils::sqlStatementThrowException('DELETE FROM mod_claimrev_automation_state WHERE `name` = ?', [$name], $noLog);
     }
 
     /**

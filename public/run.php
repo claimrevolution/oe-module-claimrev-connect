@@ -13,6 +13,10 @@
  * "<timestamp>\nPOST\n<path with query>"), or Authorization: Bearer <secret>.
  * Never a query-string key. HTTPS only (RunEndpoint::isHttps()).
  *
+ * A call that gets as far as running is answered 202 (empty body) first and
+ * the connection closed; the services then run, and their outcome is
+ * recorded as the last call on the Setup card.
+ *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
  * @author    Brad Sharp <brad.sharp@claimrev.com>
@@ -26,17 +30,37 @@ use OpenEMR\Modules\ClaimRevConnector\RunEndpoint;
 use OpenEMR\Modules\ClaimRevConnector\RunUrlServiceRunner;
 use OpenEMR\Modules\ClaimRevConnector\RunUrlStore;
 
-$claimrevRunAnswer = static function (int $status, string $body = ''): never {
+// Headers every answer carries, and never a session cookie: this endpoint has no session to offer.
+$claimrevRunHeaders = static function (int $status): void {
     while (ob_get_level() > 0) {
         ob_end_clean();
+    }
+    if (function_exists('header_remove')) {
+        header_remove('Set-Cookie');
     }
     http_response_code($status);
     header('Cache-Control: no-store');
     header('X-Content-Type-Options: nosniff');
+};
+
+// Drop the session core started for this request (it was only ever used to carry site_id).
+$claimrevRunEndSession = static function (): void {
+    if (session_status() === PHP_SESSION_ACTIVE) {
+        @session_destroy();
+    }
+};
+
+/** @param array<string, string> $extraHeaders */
+$claimrevRunAnswer = static function (int $status, string $body = '', array $extraHeaders = []) use ($claimrevRunHeaders, $claimrevRunEndSession): never {
+    $claimrevRunHeaders($status);
     if ($status === 405) {
         header('Allow: POST');
     }
-    if ($status !== 204 && $body !== '') {
+    foreach ($extraHeaders as $name => $value) {
+        header($name . ': ' . $value);
+    }
+    $claimrevRunEndSession();
+    if ($body !== '') {
         header('Content-Type: text/plain; charset=utf-8');
         echo $body;
     }
@@ -44,13 +68,16 @@ $claimrevRunAnswer = static function (int $status, string $body = ''): never {
 };
 
 // RunEndpoint is not autoloaded until OpenEMR has loaded the module; its
-// precheck needs nothing else. HTTPS is checked first, before any auth
-// header is read: a plain-HTTP call gets 403 with an empty body.
+// precheck needs nothing else and touches no database. HTTPS is checked
+// first, before any auth header is read: a plain-HTTP call gets 403 with an
+// empty body. Then POST only, the query string, the site, and the shape of
+// the auth headers, so junk never loads OpenEMR.
 require_once __DIR__ . '/../src/RunEndpoint.php';
 $claimrevMethod = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? ''));
 $claimrevHttps = RunEndpoint::isHttps($_SERVER);
 $claimrevSitesBase = dirname(__DIR__, 5) . '/sites';
-$claimrevPrecheck = RunEndpoint::precheck($claimrevHttps, $claimrevMethod, $_GET, $claimrevSitesBase);
+$claimrevHeaders = RunEndpoint::headersFrom($_SERVER);
+$claimrevPrecheck = RunEndpoint::precheck($claimrevHttps, $claimrevMethod, $_GET, $claimrevSitesBase, $claimrevHeaders, time());
 if ($claimrevPrecheck !== null) {
     $claimrevRunAnswer($claimrevPrecheck, match (true) {
         !$claimrevHttps => '',
@@ -59,10 +86,13 @@ if ($claimrevPrecheck !== null) {
     });
 }
 
-// Only these reach OpenEMR: the auth headers and the validated site.
+// Only these reach OpenEMR: the auth headers and the validated site. No
+// cookie, so no existing session is resumed; no upload.
 $_GET = ['site' => RunEndpoint::siteFrom($_GET)];
 $_POST = [];
 $_REQUEST = $_GET;
+$_COOKIE = [];
+$_FILES = [];
 $ignoreAuth = 1;
 // Core's cron entry does the same: the session must store site_id.
 $sessionAllowWrite = true;
@@ -71,28 +101,64 @@ ob_start();
 require_once __DIR__ . '/../../../../globals.php';
 
 if (!class_exists(RunUrlStore::class)) {
-    // The module is not enabled, so its classes are not loaded.
-    $claimrevRunAnswer(503, 'disabled');
+    // The module is not enabled in OpenEMR, so the run URL is off.
+    $claimrevRunAnswer(503, '', [RunEndpoint::HEADER_RUN => RunEndpoint::HEADER_RUN_DISABLED]);
 }
 
 ignore_user_abort(true);
 set_time_limit(120);
 
+// Sends 202 with an empty body and ends the caller's request before the run.
+// True when the connection is detached (PHP-FPM, LiteSpeed); under mod_php
+// the response is complete (Content-Length: 0, Connection: close) but the
+// caller may still be held, so the run gets a shorter budget.
+$claimrevSent = false;
+$claimrevAccept = static function () use ($claimrevRunHeaders, &$claimrevSent): bool {
+    $claimrevSent = true;
+    $claimrevRunHeaders(202);
+    header('Content-Length: 0');
+    if (function_exists('fastcgi_finish_request')) {
+        fastcgi_finish_request();
+        ob_start();
+        return true;
+    }
+    if (function_exists('litespeed_finish_request')) {
+        litespeed_finish_request();
+        ob_start();
+        return true;
+    }
+    header('Connection: close');
+    flush();
+    // Nothing the services print may follow the empty answer.
+    ob_start();
+    return false;
+};
+
 try {
     $claimrevServer = $_SERVER;
     $claimrevResult = (new RunEndpoint(
         new RunUrlStore(),
-        static fn (): array => RunUrlServiceRunner::make()->runDue(),
-        static fn (): int => time()
+        static fn (int $deadline): array => RunUrlServiceRunner::make()->runDue($deadline),
+        static fn (): int => time(),
+        $claimrevAccept
     ))->handle(
         $claimrevMethod,
         (string) ($_SERVER['REQUEST_URI'] ?? ''),
-        RunEndpoint::headersFrom($claimrevServer),
-        RunEndpoint::addressFrom($claimrevServer)
+        $claimrevHeaders,
+        RunEndpoint::addressFrom($claimrevServer),
+        RunEndpoint::peerFrom($claimrevServer)
     );
 } catch (\Throwable $e) {
     // Before Run Upgrade, or the database is down. Never logs the secret.
     error_log('ClaimRev Connect run URL: ' . get_class($e) . ': ' . $e->getMessage());
-    $claimrevResult = ['status' => 503, 'body' => 'unavailable'];
+    $claimrevResult = ['status' => 503, 'body' => 'unavailable', 'headers' => [], 'sent' => false];
 }
-$claimrevRunAnswer($claimrevResult['status'], $claimrevResult['body']);
+if ($claimrevSent || $claimrevResult['sent']) {
+    // Already answered 202; the run is over.
+    while (ob_get_level() > 0) {
+        ob_end_clean();
+    }
+    $claimrevRunEndSession();
+    exit;
+}
+$claimrevRunAnswer($claimrevResult['status'], $claimrevResult['body'], $claimrevResult['headers']);

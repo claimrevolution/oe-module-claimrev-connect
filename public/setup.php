@@ -318,7 +318,7 @@ if (ModuleInput::isPostRequest()) {
                 $runUrlShownSecret = $runUrlStore->enable();
                 $actionMessage = xlt("The run URL is on. Copy the secret below now: it is not shown again.");
             } elseif (ModuleInput::postExists('runUrlRegenerate')) {
-                $runUrlShownSecret = $runUrlStore->regenerate();
+                $runUrlShownSecret = $runUrlStore->regenerate(time());
                 $actionMessage = xlt("New secret generated. The old one no longer works. Copy the new one below now: it is not shown again.");
                 $runUrlRegistered = $runUrlStore->registration();
                 if ($runUrlRegistered !== null) {

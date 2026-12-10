@@ -24,15 +24,32 @@ use OpenEMR\Common\Database\QueryUtils;
  * a handful of keys, no new table to create before the feature works. The
  * secret is encrypted with CryptoGen, not hashed, because verifying an HMAC
  * needs it. Failed-auth counters are one row per caller address, keyed by a
- * hash of the address, and pruned an hour after their last change.
+ * hash of the address, pruned an hour after their last change, and capped
+ * at FAIL_ROWS_MAX rows.
+ *
+ * What run.php writes (counters, last call, last denied, rate limit, signed
+ * timestamp) is bookkeeping for unauthenticated calls and is written with
+ * noLog, so it never floods core's audit log. Setup's changes (turn on,
+ * regenerate, turn off, register) are admin actions and stay audited.
  */
 final class RunUrlStore implements RunEndpointState
 {
     /** NamedLock name that keeps two run URL calls from running at once. */
     public const LOCK = 'openemr.claimrev_run_url';
 
+    /** How long the secret Regenerate replaced keeps working. */
+    public const GRACE_SECONDS = 600;
+
+    /** No new failed-auth counter is written while more than this many exist. */
+    public const FAIL_ROWS_MAX = 500;
+
+    /** How long ClaimRev's Status answer is reused. */
+    public const STATUS_CACHE_SECONDS = 90;
+
     private const FAIL_PRUNE_SQL = 'DELETE FROM mod_claimrev_automation_state WHERE `name` LIKE ? '
         . 'AND (updated_at IS NULL OR updated_at < (NOW() - INTERVAL 1 HOUR))';
+
+    private const FAIL_COUNT_SQL = 'SELECT COUNT(*) AS n FROM mod_claimrev_automation_state WHERE `name` LIKE ?';
 
     public function isEnabled(): bool
     {
@@ -53,17 +70,54 @@ final class RunUrlStore implements RunEndpointState
         return $secret;
     }
 
-    /** Turn the run URL on with a new secret. Returns the secret, to show once. */
+    public function graceSecret(int $now): ?string
+    {
+        $data = self::decode(AutomationState::get(AutomationState::RUN_URL_PREV_SECRET));
+        if ($data === null || TypeCoerce::asInt($data['until'] ?? 0) <= $now) {
+            return null;
+        }
+        $encrypted = TypeCoerce::asString($data['secret'] ?? '');
+        $secret = $encrypted === '' ? false : self::crypto()->decryptStandard($encrypted);
+        return is_string($secret) && $secret !== '' ? $secret : null;
+    }
+
+    /** Unix time the previous secret stops working, or null when there is none in grace at $now. */
+    public function graceUntil(int $now): ?int
+    {
+        $data = self::decode(AutomationState::get(AutomationState::RUN_URL_PREV_SECRET));
+        $until = TypeCoerce::asInt($data['until'] ?? 0);
+        return $until > $now ? $until : null;
+    }
+
+    /**
+     * Turn the run URL on with a new secret. Returns the secret, to show once.
+     *
+     * @throws \LogicException when it is already on: Regenerate replaces a secret, never this
+     */
     public function enable(): string
     {
+        if ($this->isEnabled()) {
+            throw new \LogicException('The run URL is already on; use Regenerate to replace its secret.');
+        }
         $secret = $this->storeNewSecret();
         AutomationState::set(AutomationState::RUN_URL_ENABLED, '1');
         return $secret;
     }
 
-    /** Replace the secret. Returns the new one, to show once. */
-    public function regenerate(): string
+    /**
+     * Replace the secret. The old one keeps working for GRACE_SECONDS, so
+     * calls already signed with it (and ClaimRev, until it is re-registered)
+     * aren't refused. Returns the new one, to show once.
+     */
+    public function regenerate(int $now): string
     {
+        $old = AutomationState::get(AutomationState::RUN_URL_SECRET);
+        if ($old !== null && $old !== '') {
+            AutomationState::set(
+                AutomationState::RUN_URL_PREV_SECRET,
+                json_encode(['secret' => $old, 'until' => $now + self::GRACE_SECONDS], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)
+            );
+        }
         return $this->storeNewSecret();
     }
 
@@ -71,6 +125,8 @@ final class RunUrlStore implements RunEndpointState
     {
         AutomationState::set(AutomationState::RUN_URL_ENABLED, '0');
         AutomationState::delete(AutomationState::RUN_URL_SECRET);
+        AutomationState::delete(AutomationState::RUN_URL_PREV_SECRET);
+        AutomationState::delete(AutomationState::RUN_URL_STATUS_CACHE);
         $this->clearRegistration();
     }
 
@@ -88,10 +144,35 @@ final class RunUrlStore implements RunEndpointState
         ];
     }
 
+    /**
+     * Prunes old counters first. A new address's counter is not written
+     * while more than FAIL_ROWS_MAX counters exist, so a flood from many
+     * addresses can't grow the table without bound (those addresses are
+     * then never blocked, which costs nothing: they still need the secret).
+     */
     public function saveFailures(string $address, array $failures): void
     {
-        AutomationState::set(self::failureKey($address), json_encode($failures, JSON_THROW_ON_ERROR));
-        QueryUtils::sqlStatementThrowException(self::FAIL_PRUNE_SQL, [self::likePrefix(AutomationState::RUN_URL_FAIL_PREFIX)]);
+        $like = self::likePrefix(AutomationState::RUN_URL_FAIL_PREFIX);
+        QueryUtils::sqlStatementThrowException(self::FAIL_PRUNE_SQL, [$like], true);
+        $key = self::failureKey($address);
+        if (
+            AutomationState::get($key) === null
+            && TypeCoerce::asInt(QueryUtils::fetchSingleValue(self::FAIL_COUNT_SQL, 'n', [$like]) ?? 0) > self::FAIL_ROWS_MAX
+        ) {
+            return;
+        }
+        AutomationState::set($key, json_encode($failures, JSON_THROW_ON_ERROR), true);
+    }
+
+    public function lastSignedTimestamp(): int
+    {
+        $value = AutomationState::get(AutomationState::RUN_URL_LAST_SIGNED);
+        return $value !== null && is_numeric($value) ? (int) $value : 0;
+    }
+
+    public function saveSignedTimestamp(int $timestamp): void
+    {
+        AutomationState::set(AutomationState::RUN_URL_LAST_SIGNED, (string) $timestamp, true);
     }
 
     public function tryBeginRun(int $now, int $minGapSeconds): bool
@@ -105,7 +186,7 @@ final class RunUrlStore implements RunEndpointState
             return false;
         }
         try {
-            AutomationState::set(AutomationState::RUN_URL_LAST_RUN, (string) $now);
+            AutomationState::set(AutomationState::RUN_URL_LAST_RUN, (string) $now, true);
         } catch (\Throwable $e) {
             NamedLock::release(self::LOCK);
             throw $e;
@@ -122,11 +203,21 @@ final class RunUrlStore implements RunEndpointState
     {
         AutomationState::set(
             AutomationState::RUN_URL_LAST_CALL,
-            json_encode(['at' => $now, 'address' => $address, 'result' => $result], JSON_THROW_ON_ERROR)
+            json_encode(['at' => $now, 'address' => $address, 'result' => $result], JSON_THROW_ON_ERROR),
+            true
         );
     }
 
-    /** @return array{at: int, address: string, result: string}|null */
+    public function recordDenied(int $now, string $address): void
+    {
+        AutomationState::set(
+            AutomationState::RUN_URL_LAST_DENIED,
+            json_encode(['at' => $now, 'address' => $address], JSON_THROW_ON_ERROR),
+            true
+        );
+    }
+
+    /** @return array{at: int, address: string, result: string}|null the last authorized call */
     public function lastCall(): ?array
     {
         $data = self::decode(AutomationState::get(AutomationState::RUN_URL_LAST_CALL));
@@ -138,6 +229,24 @@ final class RunUrlStore implements RunEndpointState
             'address' => TypeCoerce::asString($data['address'] ?? ''),
             'result' => TypeCoerce::asString($data['result'] ?? ''),
         ];
+    }
+
+    /** @return array{at: int, address: string}|null the last refused call */
+    public function lastDenied(): ?array
+    {
+        $data = self::decode(AutomationState::get(AutomationState::RUN_URL_LAST_DENIED));
+        if ($data === null) {
+            return null;
+        }
+        return [
+            'at' => TypeCoerce::asInt($data['at'] ?? 0),
+            'address' => TypeCoerce::asString($data['address'] ?? ''),
+        ];
+    }
+
+    public function registeredRunUrl(): ?string
+    {
+        return $this->registration()['runUrl'] ?? null;
     }
 
     /** @return array{runUrl: string, at: string}|null */
@@ -157,11 +266,44 @@ final class RunUrlStore implements RunEndpointState
             AutomationState::RUN_URL_REGISTRATION,
             json_encode(['runUrl' => $runUrl, 'at' => $at], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES)
         );
+        AutomationState::delete(AutomationState::RUN_URL_STATUS_CACHE, true);
     }
 
     public function clearRegistration(): void
     {
         AutomationState::delete(AutomationState::RUN_URL_REGISTRATION);
+        AutomationState::delete(AutomationState::RUN_URL_STATUS_CACHE, true);
+    }
+
+    /**
+     * ClaimRev's Status for $runUrl when it was cached less than
+     * STATUS_CACHE_SECONDS before $now, else null.
+     *
+     * @return array<string, mixed>|null
+     */
+    public function cachedStatus(string $runUrl, int $now): ?array
+    {
+        $data = self::decode(AutomationState::get(AutomationState::RUN_URL_STATUS_CACHE));
+        if (
+            $data === null
+            || TypeCoerce::asString($data['runUrl'] ?? '') !== $runUrl
+            || $now - TypeCoerce::asInt($data['at'] ?? 0) >= self::STATUS_CACHE_SECONDS
+            || !is_array($data['status'] ?? null)
+        ) {
+            return null;
+        }
+        /** @var array<string, mixed> */
+        return $data['status'];
+    }
+
+    /** @param array<string, mixed> $status */
+    public function saveStatus(string $runUrl, array $status, int $now): void
+    {
+        AutomationState::set(
+            AutomationState::RUN_URL_STATUS_CACHE,
+            json_encode(['at' => $now, 'runUrl' => $runUrl, 'status' => $status], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES),
+            true
+        );
     }
 
     private function storeNewSecret(): string

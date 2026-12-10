@@ -14,13 +14,18 @@ final class RunUrlStoreTest extends TestCase
     /** @var array<string, string> the automation_state rows */
     private array $rows = [];
     private bool $lockFree = true;
+    private int $failRows = 0;
 
     protected function setUp(): void
     {
         \ClaimRevStubState::reset();
         $this->rows = [];
         $this->lockFree = true;
+        $this->failRows = 0;
         \ClaimRevStubState::$responder = function (string $sql, array $binds): mixed {
+            if (str_starts_with($sql, 'SELECT COUNT(*)')) {
+                return $this->failRows;
+            }
             if (str_contains($sql, 'GET_LOCK')) {
                 return $this->lockFree ? 1 : 0;
             }
@@ -60,13 +65,40 @@ final class RunUrlStoreTest extends TestCase
         self::assertSame($secret, $store->secret());
     }
 
-    public function testRegenerateReplacesTheSecret(): void
+    public function testEnableRefusesWhenAlreadyOn(): void
     {
         $store = new RunUrlStore();
         $first = $store->enable();
-        $second = $store->regenerate();
+        try {
+            $store->enable();
+            self::fail('enable() rotated the secret silently');
+        } catch (\LogicException) {
+        }
+        self::assertSame($first, $store->secret());
+    }
+
+    public function testRegenerateReplacesTheSecretAndKeepsTheOldOneFor10Minutes(): void
+    {
+        $store = new RunUrlStore();
+        $first = $store->enable();
+        $second = $store->regenerate(1000);
         self::assertNotSame($first, $second);
         self::assertSame($second, $store->secret());
+        self::assertSame($first, $store->graceSecret(1000));
+        self::assertSame($first, $store->graceSecret(1000 + RunUrlStore::GRACE_SECONDS - 1));
+        self::assertNull($store->graceSecret(1000 + RunUrlStore::GRACE_SECONDS));
+        self::assertSame(1600, $store->graceUntil(1000));
+        self::assertNull($store->graceUntil(1600));
+        // The grace secret is stored encrypted.
+        self::assertStringNotContainsString($first, $this->rows[AutomationState::RUN_URL_PREV_SECRET]);
+        self::assertLessThanOrEqual(AutomationState::LEGACY_VALUE_MAX, strlen($this->rows[AutomationState::RUN_URL_PREV_SECRET]));
+    }
+
+    public function testNoGraceSecretBeforeAnyRegenerate(): void
+    {
+        $store = new RunUrlStore();
+        $store->enable();
+        self::assertNull($store->graceSecret(0));
     }
 
     public function testDisableForgetsTheSecretAndRegistration(): void
@@ -79,6 +111,16 @@ final class RunUrlStoreTest extends TestCase
         self::assertNull($store->secret());
         self::assertNull($store->registration());
         self::assertArrayNotHasKey(AutomationState::RUN_URL_SECRET, $this->rows);
+        self::assertArrayNotHasKey(AutomationState::RUN_URL_PREV_SECRET, $this->rows);
+    }
+
+    public function testDisableAlsoForgetsTheGraceSecret(): void
+    {
+        $store = new RunUrlStore();
+        $store->enable();
+        $store->regenerate(1000);
+        $store->disable();
+        self::assertNull($store->graceSecret(1000));
     }
 
     public function testUndecryptableSecretIsNotUsable(): void
@@ -110,6 +152,89 @@ final class RunUrlStoreTest extends TestCase
         ));
         self::assertCount(1, $prune);
         self::assertSame(['run\_url\_fail\_%'], $prune[0]['binds']);
+    }
+
+    public function testNoNewCounterIsWrittenPastTheCap(): void
+    {
+        $store = new RunUrlStore();
+        $this->failRows = RunUrlStore::FAIL_ROWS_MAX + 1;
+        $store->saveFailures('203.0.113.9', ['n' => 1, 'since' => 100, 'until' => 0]);
+        self::assertNull($store->failures('203.0.113.9'));
+        // At the cap, and for an address that already has a row, it is still written.
+        $this->failRows = RunUrlStore::FAIL_ROWS_MAX;
+        $store->saveFailures('203.0.113.9', ['n' => 1, 'since' => 100, 'until' => 0]);
+        $this->failRows = RunUrlStore::FAIL_ROWS_MAX + 50;
+        $store->saveFailures('203.0.113.9', ['n' => 2, 'since' => 100, 'until' => 0]);
+        self::assertSame(2, $store->failures('203.0.113.9')['n'] ?? null);
+    }
+
+    public function testRunUrlBookkeepingWritesSkipTheAuditLog(): void
+    {
+        $store = new RunUrlStore();
+        $store->saveFailures('203.0.113.9', ['n' => 1, 'since' => 100, 'until' => 0]);
+        $store->recordCall(1, '203.0.113.9', 'ran');
+        $store->recordDenied(1, '203.0.113.9');
+        $store->saveSignedTimestamp(1);
+        self::assertTrue($store->tryBeginRun(1000, 60));
+        $store->endRun();
+        $store->saveStatus('https://emr.example.com/run.php', ['state' => 'ok'], 1);
+        $writes = array_filter(
+            \ClaimRevStubState::$queries,
+            static fn (array $q): bool => str_starts_with($q['sql'], 'INSERT') || str_starts_with($q['sql'], 'DELETE')
+        );
+        self::assertCount(7, $writes);
+        foreach ($writes as $q) {
+            self::assertTrue($q['noLog'], $q['sql']);
+        }
+    }
+
+    public function testSetupChangesStayAudited(): void
+    {
+        $store = new RunUrlStore();
+        $store->enable();
+        foreach (\ClaimRevStubState::$queries as $q) {
+            if (str_starts_with($q['sql'], 'INSERT')) {
+                self::assertFalse($q['noLog'], (string) $q['binds'][0]);
+            }
+        }
+    }
+
+    public function testDeniedCallsAreRecordedSeparately(): void
+    {
+        $store = new RunUrlStore();
+        $store->recordCall(100, '198.51.100.7', 'ran');
+        $store->recordDenied(200, '203.0.113.9');
+        self::assertSame(['at' => 100, 'address' => '198.51.100.7', 'result' => 'ran'], $store->lastCall());
+        self::assertSame(['at' => 200, 'address' => '203.0.113.9'], $store->lastDenied());
+    }
+
+    public function testSignedTimestampRoundTrips(): void
+    {
+        $store = new RunUrlStore();
+        self::assertSame(0, $store->lastSignedTimestamp());
+        $store->saveSignedTimestamp(1765400000);
+        self::assertSame(1765400000, $store->lastSignedTimestamp());
+    }
+
+    public function testStatusIsCachedFor90SecondsPerUrl(): void
+    {
+        $store = new RunUrlStore();
+        $url = 'https://emr.example.com/run.php';
+        self::assertNull($store->cachedStatus($url, 1000));
+        $store->saveStatus($url, ['state' => 'ok', 'paused' => false], 1000);
+        self::assertSame(['state' => 'ok', 'paused' => false], $store->cachedStatus($url, 1089));
+        self::assertNull($store->cachedStatus($url, 1090));
+        self::assertNull($store->cachedStatus('https://other.example.com/run.php', 1001));
+        $store->saveRegistration($url, 'now');
+        self::assertNull($store->cachedStatus($url, 1001));
+    }
+
+    public function testRegisteredRunUrl(): void
+    {
+        $store = new RunUrlStore();
+        self::assertNull($store->registeredRunUrl());
+        $store->saveRegistration('https://emr.example.com/run.php?site=a', 'now');
+        self::assertSame('https://emr.example.com/run.php?site=a', $store->registeredRunUrl());
     }
 
     public function testCorruptFailureRowIsIgnored(): void

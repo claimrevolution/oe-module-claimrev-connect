@@ -20,36 +20,58 @@ use OpenEMR\BC\ServiceContainer;
  * public/run.php is a thin shell over this class. It runs without an
  * OpenEMR login, so:
  *
- * - precheck() runs before OpenEMR is loaded (no database): HTTPS only
- *   (isHttps(), checked before any auth header is read), POST only, no
- *   query-string parameter except `site`, and `site` must name an existing
- *   site directory. A secret in the query string is never accepted: it
- *   would land in web server and proxy logs.
- * - handle() runs after: the failed-auth throttle, then the on/off switch,
- *   then auth (HMAC or bearer), then the 60-second rate limit, then the due
- *   ClaimRev services.
+ * - precheck() runs before OpenEMR is loaded (no database, nothing written):
+ *   HTTPS only (isHttps(), checked before any auth header is read), POST
+ *   only, no query-string parameter except `site`, `site` must name an
+ *   existing site directory, and the auth headers must be well formed
+ *   (wellFormedAuth(): a signature pair with a timestamp inside the window,
+ *   or a bearer token shaped like a secret). A secret in the query string is
+ *   never accepted: it would land in web server and proxy logs. Junk is
+ *   refused here without touching the database or the audit log.
+ * - handle() runs after: the on/off switch (503 with X-ClaimRev-Run:
+ *   disabled), then auth (HMAC or bearer, current secret or the previous one
+ *   during its grace window). A caller that proves the secret always goes
+ *   on, whatever its address's failed-auth counter says. A caller that
+ *   doesn't is refused; the failed-auth block only decides whether that
+ *   refusal is counted and recorded (not while blocked). Then the 60-second
+ *   rate limit, then the answer (202, sent and the connection closed by the
+ *   accept closure), then the due ClaimRev services.
  *
- * Responses: 204 ran, 429 too soon, 403 not HTTPS (empty body) or bad or
- * missing auth (or blocked),
- * 503 off or not set up, 405 not POST, 500 the run itself failed. The body
- * is empty or one word; details go to the server log only, and the secret
- * is never logged.
+ * Responses: 202 accepted and running (the run's outcome is recorded as the
+ * last call, not answered), 429 too soon, 403 not HTTPS (empty body) or bad
+ * or missing auth, 503 off or not set up (empty body, X-ClaimRev-Run:
+ * disabled), 405 not POST. The body is empty or one word; details go to the
+ * server log only, and the secret is never logged.
+ *
+ * @phpstan-type Response array{status: int, body: string, headers: array<string, string>, sent: bool}
  */
 final class RunEndpoint
 {
     public const HEADER_TIMESTAMP = 'X-ClaimRev-Timestamp';
     public const HEADER_SIGNATURE = 'X-ClaimRev-Signature';
     public const HEADER_AUTHORIZATION = 'Authorization';
+    /** Sent only on the 503 for "the run URL is off or has no secret": ClaimRev pauses the registration on it. */
+    public const HEADER_RUN = 'X-ClaimRev-Run';
+    public const HEADER_RUN_DISABLED = 'disabled';
 
     public const RATE_LIMIT_SECONDS = 60;
     public const FAIL_LIMIT = 10;
     public const FAIL_WINDOW_SECONDS = 600;
     public const BLOCK_SECONDS = 900;
+    /** Accepted clock difference for X-ClaimRev-Timestamp (RunUrlSignature::MAX_SKEW_SECONDS). */
+    public const MAX_SKEW_SECONDS = 300;
+
+    /** No new service starts after this once the answer is sent and the connection detached (PHP-FPM, LiteSpeed). */
+    public const RUN_DEADLINE_SECONDS = 90;
+    /** The same when the connection could not be detached (mod_php): the caller may still be waiting. */
+    public const ATTACHED_DEADLINE_SECONDS = 25;
 
     /** The only query-string parameter accepted. */
     public const ALLOWED_QUERY_KEYS = ['site'];
 
     public const RESULT_RAN = 'ran';
+    /** The run finished but at least one service reported an error. */
+    public const RESULT_RAN_WITH_ERRORS = 'ran-with-errors';
     public const RESULT_RATE_LIMITED = 'rate-limited';
     public const RESULT_DENIED = 'denied';
     public const RESULT_ERROR = 'error';
@@ -57,13 +79,16 @@ final class RunEndpoint
     private const ADDRESS_MAX = 100;
 
     /**
-     * @param \Closure(): list<array{name: string, status: string}> $runServices
+     * @param \Closure(int): list<array{name: string, status: string}> $runServices runs the due services, starting none after the given seconds
      * @param \Closure(): int $clock unix seconds
+     * @param \Closure(): bool $accept sends 202 and closes the connection before the run; true when the
+     *        connection was detached (the run may use RUN_DEADLINE_SECONDS), false when not
      */
     public function __construct(
         private readonly RunEndpointState $state,
         private readonly \Closure $runServices,
         private readonly \Closure $clock,
+        private readonly \Closure $accept,
     ) {
     }
 
@@ -73,8 +98,10 @@ final class RunEndpoint
      *
      * @param bool $https isHttps($_SERVER)
      * @param array<array-key, mixed> $query $_GET
+     * @param array<string, string> $headers headersFrom($_SERVER)
+     * @param int $now time()
      */
-    public static function precheck(bool $https, string $method, array $query, string $sitesBase): ?int
+    public static function precheck(bool $https, string $method, array $query, string $sitesBase, array $headers, int $now): ?int
     {
         // HTTPS only, decided before any auth header is read.
         if (!$https) {
@@ -91,7 +118,31 @@ final class RunEndpoint
         if (array_key_exists('site', $query) && (!is_string($query['site']) || !self::validSite($query['site'], $sitesBase))) {
             return 403;
         }
+        if (!self::wellFormedAuth($headers, $now)) {
+            return 403;
+        }
         return null;
+    }
+
+    /**
+     * Whether the auth headers could possibly be right, without the secret:
+     * X-ClaimRev-Timestamp (1-12 digits, within MAX_SKEW_SECONDS of $now) and
+     * X-ClaimRev-Signature (64 hex) together, or, when neither signature
+     * header is sent, Authorization: Bearer with a 43-character base64url
+     * token (RunUrlSignature::generateSecret()'s shape).
+     *
+     * @param array<string, string> $headers
+     */
+    public static function wellFormedAuth(array $headers, int $now): bool
+    {
+        $timestamp = $headers[self::HEADER_TIMESTAMP] ?? '';
+        $signature = $headers[self::HEADER_SIGNATURE] ?? '';
+        if ($timestamp !== '' || $signature !== '') {
+            return preg_match('/^\d{1,12}$/', $timestamp) === 1
+                && abs($now - (int) $timestamp) <= self::MAX_SKEW_SECONDS
+                && preg_match('/^[0-9a-fA-F]{64}$/', $signature) === 1;
+        }
+        return preg_match('/^Bearer\s+[A-Za-z0-9_-]{43}\s*$/i', $headers[self::HEADER_AUTHORIZATION] ?? '') === 1;
     }
 
     /**
@@ -224,10 +275,10 @@ final class RunEndpoint
     }
 
     /**
-     * The caller's address the way core's collectIpAddresses() builds its
-     * ip_string for the login throttle: REMOTE_ADDR, plus X-Forwarded-For
-     * in brackets. Behind a reverse proxy that keeps one caller's failures
-     * from blocking every other caller. Capped at 100 characters.
+     * The caller's address for display (the last call, the log): REMOTE_ADDR,
+     * plus X-Forwarded-For in brackets the way core's collectIpAddresses()
+     * builds its ip_string. Capped at 100 characters. Never used as the
+     * failed-auth key: X-Forwarded-For is the caller's to choose (peerFrom()).
      *
      * @param array<array-key, mixed> $server
      */
@@ -242,60 +293,147 @@ final class RunEndpoint
     }
 
     /**
+     * The failed-auth key: REMOTE_ADDR only. Behind a reverse proxy every
+     * caller shares the proxy's address, which is acceptable because a
+     * caller with the secret is never refused (handle()).
+     *
+     * @param array<array-key, mixed> $server
+     */
+    public static function peerFrom(array $server): string
+    {
+        return substr(TypeCoerce::asString($server['REMOTE_ADDR'] ?? ''), 0, self::ADDRESS_MAX);
+    }
+
+    /**
      * @param string $path the request path including any query string (REQUEST_URI)
      * @param array<string, string> $headers headersFrom()
-     * @return array{status: int, body: string}
+     * @param string $address addressFrom(), recorded and logged
+     * @param string|null $peer peerFrom(), the failed-auth key; $address when null
+     * @return Response
      */
-    public function handle(string $method, string $path, array $headers, string $address): array
+    public function handle(string $method, string $path, array $headers, string $address, ?string $peer = null): array
     {
         if (strtoupper($method) !== 'POST') {
             return self::respond(405, 'method');
         }
         $now = ($this->clock)();
+        $peer ??= $address;
 
-        $failures = $this->state->failures($address);
-        if ($failures !== null && $failures['until'] > $now) {
-            return self::respond(403, 'forbidden');
+        $secrets = [];
+        if ($this->state->isEnabled()) {
+            $secrets = array_values(array_filter(
+                [$this->state->secret(), $this->state->graceSecret($now)],
+                static fn (?string $s): bool => $s !== null && $s !== ''
+            ));
+        }
+        if ($secrets === []) {
+            return self::respond(503, '', [self::HEADER_RUN => self::HEADER_RUN_DISABLED]);
         }
 
-        $secret = $this->state->isEnabled() ? $this->state->secret() : null;
-        if ($secret === null || $secret === '') {
-            return self::respond(503, 'disabled');
-        }
-
-        if (!$this->authorized($secret, $path, $headers, $now)) {
-            $this->countFailure($address, $failures, $now);
-            $this->state->recordCall($now, $address, self::RESULT_DENIED);
-            ServiceContainer::getLogger()->warning('ClaimRev run URL: refused a call with missing or wrong auth', ['address' => $address]);
+        $signedAt = $this->authorized($secrets, $this->signedPaths($path), $headers, $now);
+        if ($signedAt === null || ($signedAt > 0 && $signedAt <= $this->state->lastSignedTimestamp())) {
+            // Refused. The failed-auth block only decides whether this is counted and recorded.
+            $failures = $this->state->failures($peer);
+            if ($failures !== null && $failures['until'] > $now) {
+                return self::respond(403, 'forbidden');
+            }
+            $this->countFailure($peer, $failures, $now);
+            $this->state->recordDenied($now, $address);
+            ServiceContainer::getLogger()->warning(
+                $signedAt === null
+                    ? 'ClaimRev run URL: refused a call with missing or wrong auth'
+                    : 'ClaimRev run URL: refused a signed call whose timestamp was not newer than the last one (replay)',
+                ['address' => $address]
+            );
             return self::respond(403, 'forbidden');
+        }
+        if ($signedAt > 0) {
+            $this->state->saveSignedTimestamp($signedAt);
         }
 
         if (!$this->state->tryBeginRun($now, self::RATE_LIMIT_SECONDS)) {
             $this->state->recordCall($now, $address, self::RESULT_RATE_LIMITED);
             return self::respond(429, 'wait');
         }
+        $sent = false;
         try {
-            ($this->runServices)();
+            // Answer first: the caller learns the run started, not how it went.
+            $detached = ($this->accept)();
+            $sent = true;
+            $results = ($this->runServices)($detached ? self::RUN_DEADLINE_SECONDS : self::ATTACHED_DEADLINE_SECONDS);
             $result = self::RESULT_RAN;
+            foreach ($results as $one) {
+                if (($one['status'] ?? '') === 'error') {
+                    $result = self::RESULT_RAN_WITH_ERRORS;
+                    break;
+                }
+            }
         } catch (\Throwable $e) {
             ServiceContainer::getLogger()->error('ClaimRev run URL: running the background services failed', ['exception' => $e]);
             $result = self::RESULT_ERROR;
         } finally {
             $this->state->endRun();
         }
-        $this->state->recordCall($now, $address, $result);
-        return $result === self::RESULT_RAN ? self::respond(204, '') : self::respond(500, 'error');
+        try {
+            $this->state->recordCall($now, $address, $result);
+        } catch (\Throwable $e) {
+            if (!$sent) {
+                throw $e;
+            }
+            ServiceContainer::getLogger()->error('ClaimRev run URL: could not record the call', ['error' => $e->getMessage()]);
+        }
+        return $sent ? ['status' => 202, 'body' => '', 'headers' => [], 'sent' => true] : self::respond(503, 'unavailable');
     }
 
-    /** @param array<string, string> $headers */
-    private function authorized(string $secret, string $path, array $headers, int $now): bool
+    /**
+     * The paths a signature may cover: the path the web server received
+     * (REQUEST_URI) and the path with query of the run URL registered with
+     * ClaimRev, which signs Uri.PathAndQuery of that URL verbatim. Both are
+     * site-controlled; the second keeps signatures working behind a proxy
+     * that rewrites the path.
+     *
+     * @return list<string>
+     */
+    private function signedPaths(string $requestUri): array
+    {
+        $paths = [$requestUri];
+        $registered = $this->state->registeredRunUrl();
+        if ($registered !== null && $registered !== '') {
+            $parts = parse_url($registered);
+            if (is_array($parts) && isset($parts['path'])) {
+                $pathAndQuery = $parts['path'] . (isset($parts['query']) ? '?' . $parts['query'] : '');
+                if ($pathAndQuery !== $requestUri) {
+                    $paths[] = $pathAndQuery;
+                }
+            }
+        }
+        return $paths;
+    }
+
+    /**
+     * Null when not authorized; the signed timestamp for a good signature;
+     * 0 for a good bearer token.
+     *
+     * @param list<string> $secrets the current secret, then the grace secret
+     * @param list<string> $paths
+     * @param array<string, string> $headers
+     */
+    private function authorized(#[\SensitiveParameter] array $secrets, array $paths, array $headers, int $now): ?int
     {
         $timestamp = $headers[self::HEADER_TIMESTAMP] ?? '';
         $signature = $headers[self::HEADER_SIGNATURE] ?? '';
-        if ($timestamp !== '' || $signature !== '') {
-            return RunUrlSignature::verify($secret, $timestamp, $signature, $path, $now);
+        foreach ($secrets as $secret) {
+            if ($timestamp !== '' || $signature !== '') {
+                foreach ($paths as $path) {
+                    if (RunUrlSignature::verify($secret, $timestamp, $signature, $path, $now)) {
+                        return (int) $timestamp;
+                    }
+                }
+            } elseif (RunUrlSignature::bearerMatches($secret, $headers[self::HEADER_AUTHORIZATION] ?? '')) {
+                return 0;
+            }
         }
-        return RunUrlSignature::bearerMatches($secret, $headers[self::HEADER_AUTHORIZATION] ?? '');
+        return null;
     }
 
     /**
@@ -304,7 +442,7 @@ final class RunEndpoint
      *
      * @param array{n: int, since: int, until: int}|null $failures
      */
-    private function countFailure(string $address, ?array $failures, int $now): void
+    private function countFailure(string $peer, ?array $failures, int $now): void
     {
         if ($failures === null || $now - $failures['since'] >= self::FAIL_WINDOW_SECONDS) {
             $failures = ['n' => 0, 'since' => $now, 'until' => 0];
@@ -312,14 +450,17 @@ final class RunEndpoint
         $failures['n']++;
         if ($failures['n'] >= self::FAIL_LIMIT) {
             $failures = ['n' => 0, 'since' => $now, 'until' => $now + self::BLOCK_SECONDS];
-            ServiceContainer::getLogger()->warning('ClaimRev run URL: blocking an address after repeated failed auth', ['address' => $address]);
+            ServiceContainer::getLogger()->warning('ClaimRev run URL: blocking an address after repeated failed auth', ['address' => $peer]);
         }
-        $this->state->saveFailures($address, $failures);
+        $this->state->saveFailures($peer, $failures);
     }
 
-    /** @return array{status: int, body: string} */
-    private static function respond(int $status, string $body): array
+    /**
+     * @param array<string, string> $headers
+     * @return Response
+     */
+    private static function respond(int $status, string $body, array $headers = []): array
     {
-        return ['status' => $status, 'body' => $body];
+        return ['status' => $status, 'body' => $body, 'headers' => $headers, 'sent' => false];
     }
 }

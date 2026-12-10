@@ -21,12 +21,13 @@ namespace OpenEMR\Common\Database;
 class QueryUtils
 {
     /** @param array<int|string, mixed> $binds */
-    private static function record(string $sql, array $binds): void
+    private static function record(string $sql, array $binds, bool $noLog = false): void
     {
         \ClaimRevStubState::$queries[] = [
             'sql' => $sql,
             'binds' => $binds,
             'seq' => \ClaimRevStubState::nextSequence(),
+            'noLog' => $noLog,
         ];
     }
 
@@ -49,9 +50,9 @@ class QueryUtils
      * @param array<int|string, mixed> $binds
      * @return list<array<string, mixed>>
      */
-    public static function fetchRecords(string $sql, array $binds = []): array
+    public static function fetchRecords(string $sql, array $binds = [], bool $noLog = false): array
     {
-        self::record($sql, $binds);
+        self::record($sql, $binds, $noLog);
         $next = \ClaimRevStubState::resultFor($sql, $binds, []);
         if ($next instanceof \Throwable) {
             throw $next;
@@ -80,9 +81,9 @@ class QueryUtils
     }
 
     /** @param array<int|string, mixed> $binds */
-    public static function sqlStatementThrowException(string $sql, array $binds): mixed
+    public static function sqlStatementThrowException(string $sql, array $binds, bool $noLog = false): mixed
     {
-        self::record($sql, $binds);
+        self::record($sql, $binds, $noLog);
         $next = \ClaimRevStubState::resultFor($sql, $binds, true);
         if ($next instanceof \Throwable) {
             throw $next;

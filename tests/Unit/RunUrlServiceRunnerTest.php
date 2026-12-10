@@ -172,6 +172,26 @@ final class RunUrlServiceRunnerTest extends TestCase
         self::assertSame('deferred', $results[1]['status']);
     }
 
+    public function testAShorterDeadlineIsHonoured(): void
+    {
+        $this->respondDue([
+            ['name' => 'ClaimRev_Send', 'execute_interval' => '1'],
+            ['name' => 'ClaimRev_Receive', 'execute_interval' => '240'],
+        ]);
+        $runner = new RunUrlServiceRunner(
+            null,
+            static fn (): int => 1,
+            function (array $definition): void {
+                $this->invoked[] = $definition['name'];
+                $this->now += 26;
+            },
+            fn (): int => $this->now
+        );
+        $results = $runner->runDue(25);
+        self::assertSame(['ClaimRev_Send'], $this->invoked);
+        self::assertSame('deferred', $results[1]['status']);
+    }
+
     public function testNothingDueRunsNothing(): void
     {
         $this->respondDue([]);
