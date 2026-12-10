@@ -52,6 +52,9 @@ $claimrevRunEndSession = static function (): void {
 
 /** @param array<string, string> $extraHeaders */
 $claimrevRunAnswer = static function (int $status, string $body = '', array $extraHeaders = []) use ($claimrevRunHeaders, $claimrevRunEndSession): never {
+    // End the session first: destroying it can queue a cookie-deletion header,
+    // which $claimrevRunHeaders() then removes.
+    $claimrevRunEndSession();
     $claimrevRunHeaders($status);
     if ($status === 405) {
         header('Allow: POST');
@@ -59,7 +62,6 @@ $claimrevRunAnswer = static function (int $status, string $body = '', array $ext
     foreach ($extraHeaders as $name => $value) {
         header($name . ': ' . $value);
     }
-    $claimrevRunEndSession();
     if ($body !== '') {
         header('Content-Type: text/plain; charset=utf-8');
         echo $body;
@@ -76,7 +78,12 @@ require_once __DIR__ . '/../src/RunEndpoint.php';
 $claimrevMethod = strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? ''));
 $claimrevHttps = RunEndpoint::isHttps($_SERVER);
 $claimrevSitesBase = dirname(__DIR__, 5) . '/sites';
-$claimrevHeaders = RunEndpoint::headersFrom($_SERVER);
+// Apache drops "Authorization: Bearer" from $_SERVER unless it is told to pass
+// it through, so also read the raw request headers where PHP offers them.
+$claimrevHeaders = RunEndpoint::headersFrom(
+    $_SERVER,
+    function_exists('getallheaders') ? (getallheaders() ?: []) : []
+);
 $claimrevPrecheck = RunEndpoint::precheck($claimrevHttps, $claimrevMethod, $_GET, $claimrevSitesBase, $claimrevHeaders, time());
 if ($claimrevPrecheck !== null) {
     $claimrevRunAnswer($claimrevPrecheck, match (true) {

@@ -587,6 +587,27 @@ final class RunEndpointTest extends TestCase
         @mkdir($base . '/nosqlconf', 0777, true);
         return $base;
     }
+
+    public function testHeadersFromFallsBackToRawRequestHeadersForAuthorization(): void
+    {
+        // Apache strips Authorization from $_SERVER unless configured; getallheaders() still has it.
+        $headers = RunEndpoint::headersFrom([], ['authorization' => 'Bearer abc', 'X-Other' => 'x']);
+        self::assertSame('Bearer abc', $headers[RunEndpoint::HEADER_AUTHORIZATION]);
+    }
+
+    public function testHeadersFromPrefersServerValues(): void
+    {
+        $headers = RunEndpoint::headersFrom(
+            ['HTTP_AUTHORIZATION' => 'Bearer from-server'],
+            ['Authorization' => 'Bearer from-raw']
+        );
+        self::assertSame('Bearer from-server', $headers[RunEndpoint::HEADER_AUTHORIZATION]);
+    }
+
+    public function testHeadersFromIgnoresNonStringRawHeaders(): void
+    {
+        self::assertSame([], RunEndpoint::headersFrom([], [0 => 'x', 'Authorization' => '']));
+    }
 }
 
 /** In-memory RunEndpointState. */

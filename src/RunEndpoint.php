@@ -253,11 +253,21 @@ final class RunEndpoint
      * Authorization as REDIRECT_HTTP_AUTHORIZATION.
      *
      * @param array<array-key, mixed> $server
+     * @param array<array-key, mixed> $requestHeaders getallheaders(), when available
      * @return array<string, string>
      */
-    public static function headersFrom(array $server): array
+    public static function headersFrom(array $server, array $requestHeaders = []): array
     {
         $headers = [];
+        // Raw request headers (getallheaders()), matched case-insensitively. Used
+        // only when $server lacks the value: Apache strips Authorization from
+        // $_SERVER unless configured to pass it through.
+        $raw = [];
+        foreach ($requestHeaders as $name => $value) {
+            if (is_string($name) && is_string($value) && $value !== '') {
+                $raw[strtolower($name)] = $value;
+            }
+        }
         $map = [
             self::HEADER_TIMESTAMP => ['HTTP_X_CLAIMREV_TIMESTAMP'],
             self::HEADER_SIGNATURE => ['HTTP_X_CLAIMREV_SIGNATURE'],
@@ -269,6 +279,9 @@ final class RunEndpoint
                     $headers[$header] = $server[$key];
                     break;
                 }
+            }
+            if (!isset($headers[$header]) && isset($raw[strtolower($header)])) {
+                $headers[$header] = $raw[strtolower($header)];
             }
         }
         return $headers;
