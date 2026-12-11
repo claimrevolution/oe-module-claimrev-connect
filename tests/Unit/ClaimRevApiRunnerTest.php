@@ -84,6 +84,21 @@ final class ClaimRevApiRunnerTest extends TestCase
         self::assertSame('/api/OpenEmrRunner/v1/Register?runUrl=' . rawurlencode(self::URL), $factory->requestTarget());
     }
 
+    /** ASP.NET decodes the query once, so a %20 in the run URL must arrive as %2520. */
+    public function testRunUrlWithEscapesIsEncodedOnceMoreForDeleteAndStatus(): void
+    {
+        $url = 'https://emr.example.com/oe/run.php?site=my%20clinic&x=1';
+        $expected = 'runUrl=https%3A%2F%2Femr.example.com%2Foe%2Frun.php%3Fsite%3Dmy%2520clinic%26x%3D1';
+
+        $delete = new MockApiFactory([new Response(200, [], '')]);
+        $delete->api->unregisterRunner($url);
+        self::assertSame('/api/OpenEmrRunner/v1/Register?' . $expected, $delete->requestTarget());
+
+        $status = MockApiFactory::withJson(['registered' => false]);
+        $status->api->runnerStatus($url);
+        self::assertSame('/api/OpenEmrRunner/v1/Status?' . $expected, $status->requestTarget());
+    }
+
     public function testStatusReadsTheAgreedFields(): void
     {
         $factory = MockApiFactory::withJson([
