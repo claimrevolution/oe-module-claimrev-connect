@@ -114,6 +114,14 @@ final class RunUrlRegistrationTest extends TestCase
         self::assertStringContainsString('Host does not resolve publicly', $result['message']);
     }
 
+    /** ClaimRev answers 403 when the key's user has no default ClaimRev account. */
+    public function test403SaysTheAccountIsNotAllowed(): void
+    {
+        $result = $this->register(self::URL, RunUrlSelfCheck::OK, new ClaimRevApiException('HTTP 403', 403, '', '/api/OpenEmrRunner/v1/Register'));
+        self::assertSame(RunUrlRegistration::OUTCOME_FAILED, $result['outcome']);
+        self::assertSame(RunUrlRegistration::FORBIDDEN_MESSAGE, $result['message']);
+    }
+
     public function testOtherFailuresAreReportedWithoutTheSecret(): void
     {
         $result = $this->register(self::URL, RunUrlSelfCheck::OK, new \RuntimeException('token failed'));

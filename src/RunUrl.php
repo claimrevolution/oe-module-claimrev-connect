@@ -73,8 +73,13 @@ final class RunUrl
     public static function siteLabel(string $openemrName, string $siteId): string
     {
         $label = trim($openemrName) !== '' ? trim($openemrName) : 'OpenEMR';
-        return $siteId !== '' && $siteId !== 'default' ? $label . ' (' . $siteId . ')' : $label;
+        $suffix = $siteId !== '' && $siteId !== 'default' ? ' (' . $siteId . ')' : '';
+        $room = max(1, self::SITE_LABEL_MAX - mb_strlen($suffix));
+        return mb_substr(rtrim(mb_substr($label, 0, $room)) . $suffix, 0, self::SITE_LABEL_MAX);
     }
+
+    /** ClaimRev refuses a longer site label on Register. */
+    public const SITE_LABEL_MAX = 200;
 
     public static function isHttps(string $url): bool
     {

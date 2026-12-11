@@ -48,6 +48,8 @@ final class RunUrlRegistration
     public const NOT_HTTPS_MESSAGE = "PHP on this server doesn't see requests as HTTPS, so the run URL would refuse every call. "
         . "Behind a reverse proxy, forward X-Forwarded-Proto (or set HTTPS=on / fastcgi_param HTTPS on); see the README, Sites without cron.";
     public const NOT_ENABLED_MESSAGE = "ClaimRev hasn't enabled this yet — use an external pinger with the URL and secret.";
+    public const FORBIDDEN_MESSAGE = "ClaimRev refused this login (403): the ZITADEL key's user needs a default ClaimRev account. "
+        . "Ask ClaimRev support to set one, then register again.";
     public const UNREACHABLE_NOTE = "This server could not reach its own run URL to check its certificate, so it was registered anyway. ClaimRev's status is the authority.";
 
     /**
@@ -85,6 +87,9 @@ final class RunUrlRegistration
                 return self::result(self::OUTCOME_NOT_ENABLED, self::NOT_ENABLED_MESSAGE);
             }
             ServiceContainer::getLogger()->error('ClaimRev run URL: Register failed', ['status' => $e->httpStatusCode, 'error' => $e->getMessage()]);
+            if ($e->httpStatusCode === 403) {
+                return self::result(self::OUTCOME_FAILED, self::FORBIDDEN_MESSAGE);
+            }
             return self::result(self::OUTCOME_FAILED, 'ClaimRev did not register the run URL: ' . $e->getMessage());
         } catch (\Throwable $e) {
             ServiceContainer::getLogger()->error('ClaimRev run URL: Register failed', ['error' => $e->getMessage()]);

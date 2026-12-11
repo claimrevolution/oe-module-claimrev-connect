@@ -121,6 +121,16 @@ final class RunUrlTest extends TestCase
         self::assertSame('OpenEMR', RunUrl::siteLabel('', 'default'));
     }
 
+    /** ClaimRev refuses a site label over 200 characters, so it is cut, keeping the site id. */
+    public function testSiteLabelFitsClaimRevsLimit(): void
+    {
+        $long = str_repeat('é', 250);
+        $label = RunUrl::siteLabel($long, 'clinic2');
+        self::assertSame(RunUrl::SITE_LABEL_MAX, mb_strlen($label));
+        self::assertStringEndsWith(' (clinic2)', $label);
+        self::assertSame(RunUrl::SITE_LABEL_MAX, mb_strlen(RunUrl::siteLabel($long, 'default')));
+    }
+
     public function testIsHttps(): void
     {
         self::assertTrue(RunUrl::isHttps('https://a.example.com/x'));
