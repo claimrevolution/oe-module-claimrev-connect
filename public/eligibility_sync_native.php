@@ -19,6 +19,7 @@ use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
 use OpenEMR\Modules\ClaimRevConnector\EligibilityData;
 use OpenEMR\Modules\ClaimRevConnector\EligibilityTransfer;
 use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
+use OpenEMR\Modules\ClaimRevConnector\PatientContext;
 
 header('Content-Type: application/json');
 
@@ -34,16 +35,23 @@ if (!CsrfHelper::verifyCsrfToken(ModuleInput::postString('csrf_token'), 'eligibi
     exit;
 }
 
-$pid = ModuleInput::postString('pid');
+$pid = ModuleInput::postInt('pid');
 $payerResponsibility = ModuleInput::postString('payer_responsibility');
 
-if ($pid === '' || $payerResponsibility === '') {
+if ($pid <= 0 || $payerResponsibility === '') {
     http_response_code(400);
     echo json_encode(['success' => false, 'message' => 'Missing pid or payer_responsibility']);
     exit;
 }
 
-$record = EligibilityData::getRaw271($pid, $payerResponsibility);
+// acct/bill alone is not enough: only the patient open in this session (issue #26).
+if (!PatientContext::pidMatchesActivePatient($pid)) {
+    http_response_code(403);
+    echo json_encode(['success' => false, 'message' => 'Patient context mismatch']);
+    exit;
+}
+
+$record = EligibilityData::getRaw271((string) $pid, $payerResponsibility);
 if ($record === null || $record['raw271'] === '') {
     echo json_encode(['success' => false, 'message' => 'No raw 271 data available for this eligibility check']);
     exit;

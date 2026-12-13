@@ -1,3 +1,7 @@
+# Unreleased
+**Security fix: eligibility sync now checks the patient (issue #26).**
+- `public/eligibility_sync_native.php` checked only `acct/bill` and trusted the `pid` in the request. A billing user who could not open a patient could still write that patient's `eligibility_verification` and `benefit_eligibility` rows from a cached 271. It now refuses any `pid` other than the patient open in the session (403, "Patient context mismatch"), as the other three eligibility endpoints already did. A unit test checks that every `public/eligibility_*.php` endpoint that takes a `pid` makes this check before using it.
+
 # 2.2.1
 **The eligibility card now shows the patient's primary care provider.**
 - Quick Info, on both the Eligibility and Coverage Discovery tabs, adds Primary Care Provider, PCP NPI, PCP Address and PCP Phone directly below Coverage Status. Each line appears only when the payer returned that value, so responses without a PCP look exactly as before.
