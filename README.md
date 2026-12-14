@@ -79,7 +79,7 @@ events, no posting endpoints) — pages that try to load show
 | `oe_claimrev_notification_recipient`             | Semicolon-separated OpenEMR usernames to receive notifications. Default `admin`.                                            |
 | `oe_claimrev_enable_test_mode`                   | Switches every test-mode-capable page (Payment Advice, ERA, Reconciliation, Eligibility) to mock data generated from local billing rows. ERA Download returns a 0-byte placeholder; Reconciliation row actions short-circuit to fake-success. |
 | `oe_claimrev_enable_sweep`                       | Master switch for the eligibility sweep background service.                                                                 |
-| `oe_claimrev_sweep_days`                         | Comma-separated day-of-week numbers (`0` = Sunday … `6` = Saturday). Default `1,4` (Mon + Thu).                             |
+| `oe_claimrev_sweep_days`                         | Comma-separated day-of-week numbers (`0` = Sunday … `6` = Saturday). Default `1,2,3,4,5` (every weekday).                             |
 | `oe_claimrev_sweep_lookahead`                    | Days ahead to sweep. Default `7`.                                                                                            |
 | `oe_claimrev_enable_calendar_indicators`         | Color-code OpenEMR calendar events by eligibility status. May impact calendar performance on busy schedules.                |
 | `oe_claimrev_automation_user`                    | OpenEMR user automatic billing and ERA posting are recorded under. Required for auto-bill and auto-post; global-only, no per-user override. |

@@ -53,6 +53,8 @@ class GlobalConfig
     public const CONFIG_ENABLE_TEST_MODE = 'oe_claimrev_enable_test_mode';
     public const CONFIG_ENABLE_SWEEP = 'oe_claimrev_enable_sweep';
     public const CONFIG_SWEEP_DAYS = 'oe_claimrev_sweep_days';
+    /** Every weekday, so a short-notice booking is checked before the visit. */
+    public const DEFAULT_SWEEP_DAYS = '1,2,3,4,5';
     public const CONFIG_SWEEP_LOOKAHEAD = 'oe_claimrev_sweep_lookahead';
     public const CONFIG_ENABLE_CALENDAR_INDICATORS = 'oe_claimrev_enable_calendar_indicators';
 
@@ -416,9 +418,9 @@ class GlobalConfig
             ],
             self::CONFIG_SWEEP_DAYS => [
                 'title' => 'Sweep Days',
-                'description' => 'Comma-separated day numbers (0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat). E.g. 1,4 for Monday and Thursday.',
+                'description' => 'Comma-separated day numbers (0=Sun, 1=Mon, 2=Tue, 3=Wed, 4=Thu, 5=Fri, 6=Sat). Default 1,2,3,4,5 (every weekday). Each run checks only appointments with no result or a stale one, so running daily is cheap.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
-                'default' => '1,4',
+                'default' => self::DEFAULT_SWEEP_DAYS,
             ],
             self::CONFIG_SWEEP_LOOKAHEAD => [
                 'title' => 'Sweep Lookahead Days',

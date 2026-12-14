@@ -36,9 +36,9 @@ class EligibilitySweepService
             return;
         }
 
-        $sweepDaysConfig = TypeCoerce::asString($globals->get(GlobalConfig::CONFIG_SWEEP_DAYS) ?? '1,4');
+        $sweepDaysConfig = TypeCoerce::asString($globals->get(GlobalConfig::CONFIG_SWEEP_DAYS) ?? GlobalConfig::DEFAULT_SWEEP_DAYS);
         if ($sweepDaysConfig === '') {
-            $sweepDaysConfig = '1,4';
+            $sweepDaysConfig = GlobalConfig::DEFAULT_SWEEP_DAYS;
         }
         // array_filter without a callback drops '0' (Sunday) — use an explicit
         // empty-string check so a 'Sunday + Wednesday' config of '0,3' survives.
