@@ -126,7 +126,7 @@ final class SettingsSchema
             GlobalConfig::CONFIG_AUTO_SEND_CLAIM_FILES => ['label' => 'Send claim files to ClaimRev automatically', 'type' => self::TYPE_SWITCH,
                 'help' => 'Off: claim files wait in the X12 Tracker until someone sends them.'],
             GlobalConfig::CONFIG_ENABLE_AUTO_BILL => ['label' => 'Auto-billing', 'type' => self::TYPE_SWITCH,
-                'help' => 'Bill encounters marked Ready to bill automatically.'],
+                'help' => 'Bills encounters that someone has marked Ready to bill (on the encounter page or the fee sheet), as long as their charges have not changed since. Nothing is billed until a person marks it.'],
             GlobalConfig::CONFIG_AUTOMATION_USER => ['label' => 'Automation User', 'type' => self::TYPE_USER,
                 'help' => 'Claims and ERA postings made automatically are recorded under this user. Required for auto-billing and ERA auto-post.'],
             GlobalConfig::CONFIG_AUTO_BILL_INTERVAL => ['label' => 'Bill Ready encounters every', 'type' => self::TYPE_NUMBER, 'min' => 5, 'max' => 1440, 'unit' => 'minutes',
