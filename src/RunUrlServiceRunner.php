@@ -53,6 +53,13 @@ final class RunUrlServiceRunner
     public const LEGACY_CLAIM_SQL = 'UPDATE background_services SET running = 1, next_run = NOW() + INTERVAL ? MINUTE '
         . 'WHERE name = ? AND running < 1 AND NOW() > next_run';
 
+    /** runNow(): one named service's row. */
+    public const NAMED_SQL = 'SELECT name, execute_interval, active FROM background_services WHERE name = ?';
+
+    /** runNow(): the same claim without the due check; still never while it is running. */
+    public const LEGACY_FORCE_CLAIM_SQL = 'UPDATE background_services SET running = 1, next_run = NOW() + INTERVAL ? MINUTE '
+        . 'WHERE name = ? AND running < 1';
+
     public const LEGACY_RELEASE_SQL = 'UPDATE background_services SET running = 0 WHERE name = ?';
 
     private const CORE_RUNNER = 'OpenEMR\\Services\\Background\\BackgroundServiceRunner';
@@ -63,7 +70,7 @@ final class RunUrlServiceRunner
     private bool $shutdownRegistered = false;
 
     /**
-     * @param (\Closure(string): string)|null $coreRun runs one named service through core's runner, returning its status; null on 7.0.2 / 8.0
+     * @param (\Closure(string, bool): string)|null $coreRun runs one named service through core's runner (bool: force, skip the due check), returning its status; null on 7.0.2 / 8.0
      * @param \Closure(): int $affectedRows rows the last statement changed (legacy claim)
      * @param \Closure(Definition): void $invoke loads and calls one service's function (legacy path)
      * @param \Closure(): int $clock unix seconds
@@ -81,11 +88,11 @@ final class RunUrlServiceRunner
         $coreRun = null;
         if (class_exists(self::CORE_RUNNER)) {
             $runner = null;
-            $coreRun = static function (string $name) use (&$runner): string {
+            $coreRun = static function (string $name, bool $force) use (&$runner): string {
                 $class = self::CORE_RUNNER;
                 $runner ??= new $class();
                 /** @var list<array{name: string, status: string}> $results */
-                $results = $runner->run($name, false);
+                $results = $runner->run($name, $force);
                 return TypeCoerce::asString($results[0]['status'] ?? 'error');
             };
         }
@@ -109,12 +116,7 @@ final class RunUrlServiceRunner
     /** @return list<array{name: string, status: string}> */
     public function runDue(int $deadlineSeconds = self::DEADLINE_SECONDS): array
     {
-        $definitions = [];
-        foreach (ClaimRevModuleSetup::backgroundServiceDefinitions() as $definition) {
-            if (str_starts_with($definition['name'], 'ClaimRev_')) {
-                $definitions[$definition['name']] = $definition;
-            }
-        }
+        $definitions = self::definitions();
 
         $start = ($this->clock)();
         $results = [];
@@ -133,22 +135,60 @@ final class RunUrlServiceRunner
         return $results;
     }
 
+    /**
+     * Run these services now, in this order, whether or not they are due
+     * (the dashboard's Send now). Like runDue(), only active ClaimRev_*
+     * services this module defines, and never one that is already running:
+     * core's lock (8.1+) or the running flag (7.0.2 / 8.0) still applies, so
+     * cron or the browser poll never runs it a second time.
+     *
+     * @param list<string> $names
+     * @return list<array{name: string, status: string}> status: executed, already_running, skipped, error (or core's own)
+     */
+    public function runNow(array $names): array
+    {
+        $definitions = self::definitions();
+        $results = [];
+        foreach ($names as $name) {
+            $row = isset($definitions[$name]) ? (QueryUtils::fetchRecords(self::NAMED_SQL, [$name], true)[0] ?? null) : null;
+            if ($row === null || !TypeCoerce::asBool($row['active'] ?? false)) {
+                $results[] = ['name' => $name, 'status' => 'skipped'];
+                continue;
+            }
+            $interval = max(1, TypeCoerce::asInt($row['execute_interval'] ?? 1));
+            $results[] = ['name' => $name, 'status' => $this->runOne($definitions[$name], $interval, true)];
+        }
+        return $results;
+    }
+
+    /** @return array<string, Definition> the ClaimRev_* services this module defines, by name */
+    private static function definitions(): array
+    {
+        $definitions = [];
+        foreach (ClaimRevModuleSetup::backgroundServiceDefinitions() as $definition) {
+            if (str_starts_with($definition['name'], 'ClaimRev_')) {
+                $definitions[$definition['name']] = $definition;
+            }
+        }
+        return $definitions;
+    }
+
     /** @param Definition $definition */
-    private function runOne(array $definition, int $interval): string
+    private function runOne(array $definition, int $interval, bool $force = false): string
     {
         $name = $definition['name'];
         if ($this->coreRun !== null) {
             try {
-                return ($this->coreRun)($name);
+                return ($this->coreRun)($name, $force);
             } catch (\Throwable $e) {
                 ServiceContainer::getLogger()->error('ClaimRev run URL: service failed', ['service' => $name, 'exception' => $e]);
                 return 'error';
             }
         }
 
-        QueryUtils::sqlStatementThrowException(self::LEGACY_CLAIM_SQL, [$interval, $name], true);
+        QueryUtils::sqlStatementThrowException($force ? self::LEGACY_FORCE_CLAIM_SQL : self::LEGACY_CLAIM_SQL, [$interval, $name], true);
         if (($this->affectedRows)() < 1) {
-            return 'not_due';
+            return $force ? 'already_running' : 'not_due';
         }
         $this->registerShutdownRelease();
         $this->current = $name;

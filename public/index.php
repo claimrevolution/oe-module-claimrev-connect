@@ -25,6 +25,7 @@ use OpenEMR\Modules\ClaimRevConnector\AutomationDashboardService;
 use OpenEMR\Modules\ClaimRevConnector\BackgroundRunStatus;
 use OpenEMR\Modules\ClaimRevConnector\Bootstrap;
 use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
+use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
 use OpenEMR\Modules\ClaimRevConnector\DashboardService;
 use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
 use OpenEMR\Modules\ClaimRevConnector\ModuleVersionCheckService;
@@ -245,6 +246,13 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
                                     <td class="text-right"><?php echo text((string) $autoBill['notFlagged']); ?></td>
                                 </tr>
                             </table>
+                            <div class="mt-2 d-flex align-items-center">
+                                <button type="button" class="btn btn-sm btn-primary" id="claimrev-send-now"
+                                        title="<?php echo xla("Bill encounters marked Ready and send claim files to ClaimRev now, instead of waiting for the background service"); ?>">
+                                    <i class="fa fa-paper-plane"></i> <?php echo xlt("Send now"); ?>
+                                </button>
+                                <span class="small text-muted ml-2" id="claimrev-send-now-status"></span>
+                            </div>
                             <?php } ?>
                         </div>
                     </div>
@@ -425,5 +433,36 @@ $supportEmail = is_string($contactArr['supportEmail'] ?? null) ? $contactArr['su
             </div>
             <?php } // end else block — module not disabled, show KPIs ?>
         </div>
+        <script>
+            (function () {
+                var b = document.getElementById('claimrev-send-now');
+                if (!b) {
+                    return;
+                }
+                var status = document.getElementById('claimrev-send-now-status');
+                b.addEventListener('click', function () {
+                    b.disabled = true;
+                    status.textContent = <?php echo xlj('Sending…'); ?>;
+                    var body = new URLSearchParams({ action: 'send_now', csrf_token: <?php echo js_escape(CsrfHelper::collectCsrfToken('automation')); ?> });
+                    fetch('automation_action.php', { method: 'POST', credentials: 'same-origin', body: body })
+                        .then(function (r) { return r.json(); })
+                        .then(function (res) {
+                            if (res.success) {
+                                status.textContent = res.message + ' ' + <?php echo xlj('Refreshing…'); ?>;
+                                setTimeout(function () { window.location.reload(); }, 1500);
+                            } else {
+                                b.disabled = false;
+                                status.textContent = '';
+                                alert(res.message);
+                            }
+                        })
+                        .catch(function () {
+                            b.disabled = false;
+                            status.textContent = '';
+                            alert(<?php echo xlj('Action failed'); ?>);
+                        });
+                });
+            })();
+        </script>
     </body>
 </html>

@@ -192,6 +192,97 @@ final class RunUrlServiceRunnerTest extends TestCase
         self::assertSame('deferred', $results[1]['status']);
     }
 
+    // --- runNow (the dashboard's Send now) ----------------------------------
+
+    /** @param array<string, array<string, mixed>> $rows service row by name; a missing name has no row */
+    private function respondNamed(array $rows): void
+    {
+        \ClaimRevStubState::$responder = static fn (string $sql, array $binds): mixed => $sql === RunUrlServiceRunner::NAMED_SQL
+            ? (isset($rows[$binds[0]]) ? [$rows[$binds[0]]] : [])
+            : \ClaimRevStubState::PASS;
+    }
+
+    public function testRunNowRunsTheNamedServicesInOrderWhetherOrNotTheyAreDue(): void
+    {
+        $this->respondNamed([
+            'ClaimRev_Auto_Bill' => ['name' => 'ClaimRev_Auto_Bill', 'execute_interval' => '5', 'active' => '1'],
+            'ClaimRev_Send' => ['name' => 'ClaimRev_Send', 'execute_interval' => '1', 'active' => '1'],
+        ]);
+        $results = $this->legacy()->runNow(['ClaimRev_Auto_Bill', 'ClaimRev_Send']);
+        self::assertSame(['ClaimRev_Auto_Bill', 'ClaimRev_Send'], $this->invoked);
+        self::assertSame([
+            ['name' => 'ClaimRev_Auto_Bill', 'status' => 'executed'],
+            ['name' => 'ClaimRev_Send', 'status' => 'executed'],
+        ], $results);
+
+        $claims = array_values(array_filter(\ClaimRevStubState::$queries, static fn (array $q): bool => $q['sql'] === RunUrlServiceRunner::LEGACY_FORCE_CLAIM_SQL));
+        self::assertSame([[5, 'ClaimRev_Auto_Bill'], [1, 'ClaimRev_Send']], array_column($claims, 'binds'));
+        self::assertStringContainsString('running < 1', RunUrlServiceRunner::LEGACY_FORCE_CLAIM_SQL);
+        self::assertStringNotContainsString('next_run <', RunUrlServiceRunner::LEGACY_FORCE_CLAIM_SQL);
+        self::assertStringNotContainsString('NOW() > next_run', RunUrlServiceRunner::LEGACY_FORCE_CLAIM_SQL);
+        self::assertCount(2, self::sqlLike('SET running = 0'));
+    }
+
+    public function testRunNowNeverRunsAServiceAlreadyRunning(): void
+    {
+        $this->respondNamed(['ClaimRev_Send' => ['name' => 'ClaimRev_Send', 'execute_interval' => '1', 'active' => '1']]);
+        $this->affected = 0;
+        $results = $this->legacy()->runNow(['ClaimRev_Send']);
+        self::assertSame([], $this->invoked);
+        self::assertSame([['name' => 'ClaimRev_Send', 'status' => 'already_running']], $results);
+        self::assertSame([], self::sqlLike('SET running = 0'));
+    }
+
+    public function testRunNowSkipsInactiveMissingAndForeignServices(): void
+    {
+        $this->respondNamed([
+            'ClaimRev_Auto_Bill' => ['name' => 'ClaimRev_Auto_Bill', 'execute_interval' => '5', 'active' => '0'],
+            'phimail' => ['name' => 'phimail', 'execute_interval' => '5', 'active' => '1'],
+        ]);
+        $results = $this->legacy()->runNow(['ClaimRev_Auto_Bill', 'ClaimRev_Send', 'phimail']);
+        self::assertSame([], $this->invoked);
+        self::assertSame([
+            ['name' => 'ClaimRev_Auto_Bill', 'status' => 'skipped'],
+            ['name' => 'ClaimRev_Send', 'status' => 'skipped'],
+            ['name' => 'phimail', 'status' => 'skipped'],
+        ], $results);
+        self::assertSame([], self::sqlLike('UPDATE background_services'));
+    }
+
+    public function testRunNowForcesCoresRunner(): void
+    {
+        $this->respondNamed(['ClaimRev_Send' => ['name' => 'ClaimRev_Send', 'execute_interval' => '1', 'active' => '1']]);
+        $asked = [];
+        $runner = new RunUrlServiceRunner(
+            static function (string $name, bool $force) use (&$asked): string {
+                $asked[] = [$name, $force];
+                return 'executed';
+            },
+            static fn (): int => throw new \LogicException('legacy path must not run'),
+            static fn (array $d): never => throw new \LogicException('legacy path must not run'),
+            static fn (): int => 0
+        );
+        self::assertSame([['name' => 'ClaimRev_Send', 'status' => 'executed']], $runner->runNow(['ClaimRev_Send']));
+        self::assertSame([['ClaimRev_Send', true]], $asked);
+    }
+
+    public function testRunDueDoesNotForceCoresRunner(): void
+    {
+        $this->respondDue([['name' => 'ClaimRev_Send', 'execute_interval' => '1']]);
+        $forced = null;
+        $runner = new RunUrlServiceRunner(
+            static function (string $name, bool $force) use (&$forced): string {
+                $forced = $force;
+                return 'executed';
+            },
+            static fn (): int => 0,
+            static fn (array $d): never => throw new \LogicException('legacy path must not run'),
+            static fn (): int => 0
+        );
+        $runner->runDue();
+        self::assertFalse($forced);
+    }
+
     public function testNothingDueRunsNothing(): void
     {
         $this->respondDue([]);

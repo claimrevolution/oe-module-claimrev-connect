@@ -4,6 +4,7 @@
  * JSON actions for the automation lists:
  *   action=clear_flag   pid, encounter      -> remove a Ready-to-bill flag
  *   action=dismiss_era  paymentAdviceId     -> drop a held ERA and mark it worked on ClaimRev
+ *   action=send_now                         -> run auto-billing and the claim upload now
  *
  * @package   OpenEMR
  * @link      https://www.open-emr.org
@@ -25,6 +26,7 @@ use OpenEMR\Modules\ClaimRevConnector\PaymentAdvicePage;
 use OpenEMR\Modules\ClaimRevConnector\PaymentAdvicePostingService;
 use OpenEMR\Modules\ClaimRevConnector\ReadyToBillRepository;
 use OpenEMR\Modules\ClaimRevConnector\ReadyToBillState;
+use OpenEMR\Modules\ClaimRevConnector\SendNow;
 use OpenEMR\Modules\ClaimRevConnector\TypeCoerce;
 
 header('Content-Type: application/json');
@@ -73,6 +75,14 @@ try {
         }
         // Only after the worked toggle succeeded (or it was already worked).
         EraExceptionRepository::clear($id);
+    } elseif ($action === 'send_now') {
+        // Billing and uploading can take a while; finish even if the user
+        // closes the page (the services' own locks make a rerun safe).
+        ignore_user_abort(true);
+        set_time_limit(300);
+        $outcome = SendNow::outcome(SendNow::run());
+        echo json_encode(['success' => $outcome['success'], 'message' => xl($outcome['message'])]);
+        exit;
     } else {
         http_response_code(400);
         echo json_encode(['success' => false, 'message' => xl('Unknown action')]);
