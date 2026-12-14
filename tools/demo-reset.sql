@@ -8,7 +8,8 @@
 -- WHAT IT DOES
 --   1. Removes everything the previous run left for the nine test patients:
 --      payment sessions and lines, claim versions, billing, encounters and
---      their forms rows, and the module's claim mirror and timeline.
+--      their forms rows, the module's claim mirror and timeline, and (2.3.0)
+--      their Ready-to-bill flags and held ERAs.
 --   2. Recreates the test payer (insurer 210, payer ID TEST01), the nine
 --      patients and one UNBILLED encounter each, with NEW encounter numbers.
 --   3. Checks the billing setup a claim needs to get past ClaimRev's edits
@@ -79,6 +80,14 @@ DELETE FROM insurance_data  WHERE pid        BETWEEN 9101 AND 9109;
 DELETE FROM patient_data    WHERE pid        BETWEEN 9101 AND 9109;
 DELETE FROM mod_claimrev_claim_events WHERE pid BETWEEN 9101 AND 9109;
 DELETE FROM mod_claimrev_claims       WHERE pid BETWEEN 9101 AND 9109;
+-- 2.3.0 tables (Ready-to-bill flags, held ERAs). Skipped when the module's
+-- SQL upgrade has not created them yet.
+SET @sql := IF((SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'mod_claimrev_ready_to_bill') > 0,
+    'DELETE FROM mod_claimrev_ready_to_bill WHERE pid BETWEEN 9101 AND 9109', 'DO 0');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
+SET @sql := IF((SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = DATABASE() AND table_name = 'mod_claimrev_era_exceptions') > 0,
+    'DELETE FROM mod_claimrev_era_exceptions WHERE pid BETWEEN 9101 AND 9109', 'DO 0');
+PREPARE stmt FROM @sql; EXECUTE stmt; DEALLOCATE PREPARE stmt;
 DELETE FROM addresses       WHERE foreign_id = 210;
 DELETE FROM insurance_companies WHERE id     = 210;
 
