@@ -19,6 +19,7 @@ declare(strict_types=1);
     use OpenEMR\Common\Csrf\CsrfUtils;
     use OpenEMR\Core\Header;
     use OpenEMR\Core\OEGlobalsBag;
+    use OpenEMR\Modules\ClaimRevConnector\BackgroundRunStatus;
     use OpenEMR\Modules\ClaimRevConnector\Bootstrap;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevApi;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevApiException;
@@ -430,6 +431,21 @@ $hasNpiBillAccess = AclMain::aclCheckCore('acct', 'bill');
 
 $services = ClaimRevModuleSetup::getBackgroundServices();
 
+// Cron lines for this install (shown on the background services card).
+$cronLines = null;
+try {
+    $cronGlobals = OEGlobalsBag::getInstance();
+    $cronHasConsole = BackgroundRunStatus::hasConsoleCommand();
+    $cronRoot = $cronGlobals->getString('fileroot');
+    $cronSite = SetupChecklistFacts::siteId($cronGlobals->getString('OE_SITE_DIR'));
+    $cronLines = [
+        'plain' => BackgroundRunStatus::cronLine($cronHasConsole, $cronRoot, $cronSite),
+        'docker' => BackgroundRunStatus::dockerCronLine($cronHasConsole, $cronRoot, $cronSite),
+    ];
+} catch (\Throwable $e) {
+    error_log('oe-module-claimrev-connect: cron line unavailable: ' . $e->getMessage());
+}
+
 // Run URL card: stored state only, plus ClaimRev's Status when a registration is
 // recorded. Fault-bounded so it never blanks the Setup page.
 $runUrlCard = null;
@@ -707,18 +723,28 @@ $checklistBadges = [
 
                     <div class="card mb-3" id="claimrev-run-url">
                         <div class="card-header d-flex justify-content-between align-items-center">
-                            <h6 class="mb-0"><?php echo xlt("Run URL (sites without cron)"); ?></h6>
+                            <h6 class="mb-0"><?php echo xlt("Background services: cron, or the run URL"); ?></h6>
                             <?php if ($runUrlCard !== null) { ?>
                                 <span class="badge <?php echo $runUrlCard['enabled'] ? 'badge-success' : 'badge-secondary'; ?>"><?php echo $runUrlCard['enabled'] ? xlt("On") : xlt("Off"); ?></span>
                             <?php } ?>
                         </div>
                         <div class="card-body small">
+                            <p class="mb-1"><?php echo xlt("OpenEMR runs background services (sending claims, picking up reports, auto-billing, posting ERAs) only while someone is logged in, unless something runs them on a schedule."); ?></p>
+                            <?php if ($cronLines !== null) { ?>
+                                <p class="mb-1 font-weight-bold"><?php echo xlt("Best: a cron job, every minute"); ?></p>
+                                <p class="mb-1"><?php echo xlt("On the OpenEMR server, open the web server user's crontab (for example: sudo crontab -u apache -e, or www-data on Debian/Ubuntu) and add this line:"); ?></p>
+                                <input type="text" readonly class="form-control form-control-sm text-monospace mb-2" value="<?php echo attr($cronLines['plain']); ?>" onclick="this.select();" aria-label="<?php echo xla("Cron line"); ?>" />
+                                <p class="mb-1"><?php echo xlt("OpenEMR in Docker (the official image): add this to the host's crontab instead (sudo crontab -e), replacing <container> with the OpenEMR container's name from docker ps:"); ?></p>
+                                <input type="text" readonly class="form-control form-control-sm text-monospace mb-2" value="<?php echo attr($cronLines['docker']); ?>" onclick="this.select();" aria-label="<?php echo xla("Docker cron line"); ?>" />
+                                <p class="mb-3 text-muted"><?php echo xlt("Within a few minutes the checklist's Background services row turns green. Nothing else needs to be on."); ?></p>
+                            <?php } ?>
+                            <p class="mb-1 font-weight-bold"><?php echo xlt("No cron? The run URL"); ?></p>
                             <?php if ($runUrlCard === null) { ?>
                                 <p class="text-warning mb-0"><?php echo xlt("The run URL settings could not be loaded. If you just upgraded the module, click Run Upgrade. Details are in the server error log."); ?></p>
                             <?php } else {
                                 $runUrlHidden = '<input type="hidden" name="csrf_token_form" value="' . attr(CsrfHelper::collectCsrfToken('ClaimRevModule')) . '" />';
                                 ?>
-                                <p><?php echo xlt("OpenEMR runs background services only while someone is logged in, unless cron runs them. If you can't add cron, ClaimRev (or any external pinger) can call this URL every few minutes to send claims, pick up reports and post ERAs. A call runs only the ClaimRev services that are due, and only with the secret."); ?></p>
+                                <p><?php echo xlt("If you can't add cron, ClaimRev (or any external pinger) can call this URL every few minutes instead. A call runs only the ClaimRev services that are due, and only with the secret."); ?></p>
                                 <?php if (!$runUrlPageHttps) { ?>
                                     <div class="alert alert-warning py-1 mb-2"><?php echo text($runUrlHttpsRequired); ?></div>
                                 <?php } ?>

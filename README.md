@@ -203,7 +203,8 @@ every minute (`ClaimRev_Send` runs every minute). Replace the path and site:
 * * * * * php /var/www/localhost/htdocs/openemr/library/ajax/execute_background_services.php default
 ```
 
-The checklist row shows the exact line for the installed version.
+Setup → **Background services: cron, or the run URL** shows the exact line
+for the installed version and site, plus the Docker version, ready to copy.
 `background:services` exists in the 8.1.0 and 8.4.1+ tags (and the 8.1.x
 test tags in between). In the official Docker image, add it to the **host's**
 crontab and run it inside the container as `apache`:
@@ -212,8 +213,8 @@ crontab and run it inside the container as `apache`:
 * * * * * docker exec -u apache <container> php /var/www/localhost/htdocs/openemr/bin/console background:services run --site=default
 ```
 
-**If cron isn't possible: the run URL.** Setup → **Run URL (sites without
-cron)** → **Turn on and generate a secret**. The secret (32 random bytes,
+**If cron isn't possible: the run URL.** Setup → **Background services: cron,
+or the run URL** → **Turn on and generate a secret**. The secret (32 random bytes,
 base64url) is shown once and stored encrypted; **Regenerate secret** replaces
 it (the old one keeps working for 10 minutes, so pingers can catch up),
 **Turn off** deletes it. Off by default.

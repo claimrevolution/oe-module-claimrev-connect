@@ -81,11 +81,25 @@ final class BackgroundRunStatus
      */
     public static function cronLine(bool $hasConsoleCommand, string $fileroot, string $site): string
     {
+        return '* * * * * ' . self::command($hasConsoleCommand, $fileroot, $site);
+    }
+
+    /**
+     * The same job for the official Docker image: it goes in the host's
+     * crontab and runs inside the container as apache. <container> is left
+     * for the reader; the container can't know its own name.
+     */
+    public static function dockerCronLine(bool $hasConsoleCommand, string $fileroot, string $site): string
+    {
+        return '* * * * * docker exec -u apache <container> ' . self::command($hasConsoleCommand, $fileroot, $site);
+    }
+
+    private static function command(bool $hasConsoleCommand, string $fileroot, string $site): string
+    {
         $root = rtrim($fileroot, '/');
-        $command = $hasConsoleCommand
+        return $hasConsoleCommand
             ? 'php ' . self::shellWord($root . '/bin/console') . ' background:services run --site=' . self::shellWord($site)
             : 'php ' . self::shellWord($root . '/library/ajax/execute_background_services.php') . ' ' . self::shellWord($site);
-        return '* * * * * ' . $command;
     }
 
     /** Whether this OpenEMR has `bin/console background:services` (8.1+). */

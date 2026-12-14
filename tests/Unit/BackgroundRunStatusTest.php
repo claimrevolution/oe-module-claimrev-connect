@@ -91,4 +91,17 @@ final class BackgroundRunStatusTest extends TestCase
             BackgroundRunStatus::cronLine(false, '/var/www/openemr', 'clinic2')
         );
     }
+
+    /** In the official Docker image cron runs on the host, inside the container as apache. */
+    public function testDockerCronLine(): void
+    {
+        self::assertSame(
+            '* * * * * docker exec -u apache <container> php /var/www/openemr/bin/console background:services run --site=default',
+            BackgroundRunStatus::dockerCronLine(true, '/var/www/openemr', 'default')
+        );
+        self::assertSame(
+            '* * * * * docker exec -u apache <container> php /var/www/openemr/library/ajax/execute_background_services.php clinic2',
+            BackgroundRunStatus::dockerCronLine(false, '/var/www/openemr', 'clinic2')
+        );
+    }
 }
