@@ -70,19 +70,56 @@ final class AutoPostServiceTest extends TestCase
         self::assertSame(1, $factory->requestBody(1)['pagingSearch']['pageIndex']);
     }
 
-    public function testCompletedPastDaysAdvanceTheCursorUpToYesterday(): void
+    public function testACatchUpReadsTheWholeSpanInOneSearchAndStopsTheCursorAtYesterday(): void
     {
-        [$service, $factory] = $this->service([
-            self::page([self::advice('d1')], 1),
-            self::page([], 0),
-            self::page([self::advice('d3')], 1),
-        ], 5, '2026-12-03');
+        [$service, $factory] = $this->service([self::page([self::advice('d1'), self::advice('d3')], 2)], 5, '2026-12-03');
         $summary = $service->process('2026-12-01');
         // Today (12-03) is read, but the cursor stops at yesterday (12-02) so
         // the next run re-reads both: UTC/local day boundary, 23:59:59 end of day.
-        self::assertSame(3, $factory->requestCount());
+        self::assertSame(1, $factory->requestCount());
+        self::assertSame('2026-12-01', $factory->requestBody(0)['receivedDateStart']);
+        self::assertSame('2026-12-03', $factory->requestBody(0)['receivedDateEnd']);
         self::assertSame('2026-12-02', $summary['cursor']);
-        self::assertSame([['d1'], ['d3']], $this->posted);
+        self::assertSame([['d1', 'd3']], $this->posted);
+    }
+
+    /** First run with the default 30-day lookback: no empty day costs a page, so today's ERAs post on this run. */
+    public function testThirtyEmptyDaysThenERAsTodayPostInOneRun(): void
+    {
+        $today = array_map(fn ($i) => self::advice("t$i"), range(1, 6));
+        [$service, $factory] = $this->service([self::page($today, 6)], 5, '2026-12-07');
+        $summary = $service->process('2026-11-07');
+        self::assertSame(1, $factory->requestCount());
+        self::assertSame(6, $summary['posted']);
+        self::assertSame('2026-12-06', $summary['cursor']);
+    }
+
+    public function testASpanTooBigForTheBudgetFallsBackToDaysWithoutPostingThePartRead(): void
+    {
+        $full = array_map(fn ($i) => self::advice("p$i"), range(1, 50));
+        [$service, $factory] = $this->service([
+            self::page($full, 300), // more than 5 pages of 50: give up on the span
+            self::page([self::advice('d1')], 1),
+            self::page([], 0),
+            self::page([], 0),
+            self::page([], 0),
+        ], 5, '2026-12-07');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(5, $factory->requestCount());
+        self::assertSame('2026-12-01', $factory->requestBody(1)['receivedDateStart']);
+        self::assertSame('2026-12-01', $factory->requestBody(1)['receivedDateEnd']);
+        self::assertSame([['d1']], $this->posted);
+        self::assertSame('2026-12-05', $summary['cursor']);
+    }
+
+    public function testAFetchErrorOnTheSpanKeepsTheCursor(): void
+    {
+        [$service, $factory] = $this->service([new Response(500)], 5, '2026-12-07');
+        $summary = $service->process('2026-12-01');
+        self::assertSame(1, $factory->requestCount());
+        self::assertSame('2026-12-01', $summary['cursor']);
+        self::assertStringContainsString('500', $summary['fetchError']);
+        self::assertSame([], $this->posted);
     }
 
     public function testACursorOnYesterdayReadsYesterdayAndTodayAndStays(): void
@@ -104,7 +141,7 @@ final class AutoPostServiceTest extends TestCase
         // page 2 repeats a1 and the day comes up one short of totalRecords.
         $page1 = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
         $page2 = array_map(fn ($i) => self::advice("a$i"), range(50, 59));
-        [$service, $factory] = $this->service([self::page($page1, 61), self::page($page2, 61)], 5, '2026-12-07');
+        [$service, $factory] = $this->service([self::page($page1, 61), self::page($page2, 61)], 5, '2026-12-02');
         $summary = $service->process('2026-12-01');
         self::assertSame(2, $factory->requestCount());
         self::assertSame('2026-12-01', $summary['cursor']);
@@ -124,7 +161,7 @@ final class AutoPostServiceTest extends TestCase
     public function testBudgetRunningOutMidDayKeepsTheCursor(): void
     {
         $full = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
-        [$service] = $this->service([self::page($full, 120)], 1, '2026-12-07');
+        [$service] = $this->service([self::page($full, 120)], 1, '2026-12-02');
         $summary = $service->process('2026-12-01');
         self::assertSame('2026-12-01', $summary['cursor']);
     }
@@ -402,12 +439,14 @@ final class AutoPostServiceTest extends TestCase
 
     public function testAFetchErrorEndsTheRunKeepingTheFailingDay(): void
     {
-        [$service, $factory] = $this->service([self::page([self::advice('d1')], 1), new Response(500)], 5, '2026-12-05');
+        // The span is too big, so days are read one at a time; days fully read before the error are done.
+        $full = array_map(fn ($i) => self::advice("p$i"), range(1, 50));
+        [$service, $factory] = $this->service([self::page($full, 300), self::page([self::advice('d1')], 1), new Response(500)], 5, '2026-12-05');
         $summary = $service->process('2026-12-01');
         self::assertSame('2026-12-02', $summary['cursor']);
         self::assertStringContainsString('500', $summary['fetchError']);
         self::assertSame([['d1']], $this->posted);
-        self::assertSame(2, $factory->requestCount());
+        self::assertSame(3, $factory->requestCount());
         self::assertSame([], self::queriesLike('ORDER BY last_seen_at'), 'no recheck after a fetch error');
     }
 
@@ -430,7 +469,7 @@ final class AutoPostServiceTest extends TestCase
     public function testAPageOfAlreadyReadAdvicesStopsTheDayWithoutCompletingIt(): void
     {
         $full = array_map(fn ($i) => self::advice("a$i"), range(1, 50));
-        [$service, $factory] = $this->service([self::page($full, 120), self::page($full, 120)], 5, '2026-12-07');
+        [$service, $factory] = $this->service([self::page($full, 120), self::page($full, 120)], 5, '2026-12-02');
         $summary = $service->process('2026-12-01');
         self::assertSame(2, $factory->requestCount());
         self::assertSame('2026-12-01', $summary['cursor']);

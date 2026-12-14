@@ -18,12 +18,17 @@ use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Core\OEGlobalsBag;
 
 /**
- * The ERA auto-post run. Works one received-date day at a time: ClaimRev's
- * SearchPaymentInfo sorts by payer name then received date (sortField is
- * ignored) and filters by whole days, so a day is the stable unit to page
- * through. A day is read in full (up to the page budget) before anything is
- * posted, because posting removes advices from the unworked list and would
- * shift the pages under a read-while-posting loop.
+ * The ERA auto-post run. When the cursor is behind yesterday it first asks
+ * for the whole span from the cursor to today in one search: a catch-up
+ * (first run, auto-post just switched on, a long outage) would otherwise
+ * spend a page of the budget on every day, empty ones included, and creep
+ * forward a few days per run. If the span holds more advices than the page
+ * budget can read, it falls back to one received-date day at a time:
+ * ClaimRev's SearchPaymentInfo sorts by payer name then received date
+ * (sortField is ignored) and filters by whole days, so a day is the stable
+ * unit to page through. A span or day is read in full (up to the page
+ * budget) before anything is posted, because posting removes advices from
+ * the unworked list and would shift the pages under a read-while-posting loop.
  * See docs/superpowers/specs/2026-12-07-era-auto-post-design.md.
  *
  * @phpstan-type Summary array{cursor: string, posted: int, held: int, errors: int, newHolds: list<string>, fetchError: string}
@@ -232,9 +237,30 @@ final class AutoPostService
             $yesterday = self::nextDay($this->today, -1);
             $cursor = $day;
             $budget = $this->maxPages;
-            while ($budget > 0) {
+            $byDay = true;
+            if ($day < $yesterday) {
                 try {
-                    [$advices, $complete, $used] = $this->readDay($day, $budget);
+                    [$advices, $complete, $used] = $this->readSpan($day, $this->today, $budget, true);
+                    if ($complete) {
+                        foreach (array_chunk($advices, self::PAGE_SIZE) as $page) {
+                            $this->workPage($page, $summary);
+                        }
+                        $cursor = $yesterday;
+                        $byDay = false;
+                    } else {
+                        // Too many for one run, or the pages overlapped: read
+                        // day by day with what is left (at least one page, so
+                        // the cursor can still move).
+                        $budget = max(1, $budget - $used);
+                    }
+                } catch (ClaimRevException $e) {
+                    $summary['fetchError'] = $e->getMessage();
+                    $byDay = false;
+                }
+            }
+            while ($byDay && $budget > 0) {
+                try {
+                    [$advices, $complete, $used] = $this->readSpan($day, $day, $budget, false);
                 } catch (ClaimRevException $e) {
                     // Nothing of this day was posted; the next run re-reads it.
                     $summary['fetchError'] = $e->getMessage();
@@ -279,9 +305,13 @@ final class AutoPostService
     }
 
     /**
-     * @return array{0: list<array<string, mixed>>, 1: bool, 2: int} advices, whole day read, pages used
+     * Read the unworked advices received from $start to $end (whole days).
+     *
+     * @param bool $giveUpIfOver stop after the first page when its total is
+     *     more than the budget can read, instead of reading a part of it
+     * @return array{0: list<array<string, mixed>>, 1: bool, 2: int} advices, whole span read, pages used
      */
-    private function readDay(string $day, int $budget): array
+    private function readSpan(string $start, string $end, int $budget, bool $giveUpIfOver): array
     {
         /** @var array<string, array<string, mixed>> $all */
         $all = [];
@@ -289,8 +319,8 @@ final class AutoPostService
         while ($page < $budget) {
             $model = new PaymentAdviceSearchModel();
             $model->isWorked = false;
-            $model->receivedDateStart = $day;
-            $model->receivedDateEnd = $day;
+            $model->receivedDateStart = $start;
+            $model->receivedDateEnd = $end;
             $model->pagingSearch->pageIndex = $page;
             $model->pagingSearch->pageSize = self::PAGE_SIZE;
             $raw = $this->api->searchPaymentInfo($model);
@@ -318,6 +348,9 @@ final class AutoPostService
             $complete = $total > 0 ? count($all) >= $total : count($results) < self::PAGE_SIZE;
             if ($complete) {
                 return [array_values($all), true, $page];
+            }
+            if ($giveUpIfOver && $total > $budget * self::PAGE_SIZE) {
+                return [[], false, $page];
             }
             if (count($results) < self::PAGE_SIZE) {
                 // The last page came up short of the total. Not complete; the
