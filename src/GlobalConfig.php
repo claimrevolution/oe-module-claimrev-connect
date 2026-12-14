@@ -373,9 +373,9 @@ class GlobalConfig
             ],
             self::CONFIG_ENABLE_RESULTS_ELIGIBILITY => [
                 'title' => 'Eligibility Age To Stale',
-                'description' => 'THis is the number of days to consider eligibility stale',
+                'description' => 'Days an eligibility result stays good. Older results show as stale on the calendar and the appointments page, and the eligibility sweep checks them again. Empty means 30.',
                 'type' => GlobalSetting::DATA_TYPE_TEXT,
-                'default' => '',
+                'default' => '30',
             ],
             self::CONFIG_ENABLE_AUTO_SEND_ELIGIBILITY => [
                 'title' => 'Turn on Eligibility Send Service',
