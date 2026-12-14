@@ -550,6 +550,15 @@ class GlobalConfig
                 'default' => '',
             ],
         ];
+        // One value per site (2.3.0): a background service has no logged-in
+        // user, so a per-user override only made users see different values.
+        $onSettingsTab = SettingsSchema::keys();
+        foreach ($settings as $key => $config) {
+            $settings[$key]['user_setting'] = false;
+            if (in_array($key, $onSettingsTab, true)) {
+                $settings[$key]['description'] = rtrim($config['description']) . ' More under ClaimRev Connect > Settings.';
+            }
+        }
         return $settings;
     }
 

@@ -27,20 +27,17 @@ declare(strict_types=1);
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevEnvironment;
     use OpenEMR\Modules\ClaimRevConnector\ClaimRevModuleSetup;
     use OpenEMR\Modules\ClaimRevConnector\CsrfHelper;
-    use OpenEMR\Modules\ClaimRevConnector\EligibilityNpiRepository;
-    use OpenEMR\Modules\ClaimRevConnector\EligibilityNpiResolver;
     use OpenEMR\Modules\ClaimRevConnector\GlobalConfig;
     use OpenEMR\Modules\ClaimRevConnector\ModuleInput;
     use OpenEMR\Modules\ClaimRevConnector\ModuleNotConfiguredException;
-    use OpenEMR\Modules\ClaimRevConnector\ModuleSession;
     use OpenEMR\Modules\ClaimRevConnector\ModuleWeb;
     use OpenEMR\Modules\ClaimRevConnector\NetworkCheck;
-    use OpenEMR\Modules\ClaimRevConnector\NpiValidator;
     use OpenEMR\Modules\ClaimRevConnector\RunEndpoint;
     use OpenEMR\Modules\ClaimRevConnector\RunUrl;
     use OpenEMR\Modules\ClaimRevConnector\RunUrlRegistration;
     use OpenEMR\Modules\ClaimRevConnector\RunUrlSelfCheck;
     use OpenEMR\Modules\ClaimRevConnector\RunUrlStore;
+    use OpenEMR\Modules\ClaimRevConnector\SettingsSchema;
     use OpenEMR\Modules\ClaimRevConnector\SetupChecklist;
     use OpenEMR\Modules\ClaimRevConnector\SetupChecklistFacts;
     use OpenEMR\Modules\ClaimRevConnector\SetupConnectionCheck;
@@ -377,57 +374,8 @@ if (ModuleInput::isPostRequest()) {
         ClaimRevModuleSetup::createPartnerRecord($idNumber, $senderId);
         $actionMessage = xlt("X12 partner record has been created.");
     }
-    if (ModuleInput::postExists('saveNpiOverride') || ModuleInput::postExists('deleteNpiOverride')) {
-        if (!AclMain::aclCheckCore('acct', 'bill')) {
-            $errorMessage = xlt("You need billing access (acct/bill) to change payer NPI overrides.");
-        } elseif (ModuleInput::postExists('deleteNpiOverride')) {
-            try {
-                EligibilityNpiRepository::delete(ModuleInput::postInt('npiInsuranceCompanyId'));
-                $actionMessage = xlt("Payer NPI override removed.");
-            } catch (\Throwable $e) {
-                error_log('ClaimRev Connect: deleting a payer NPI override failed: ' . $e->getMessage());
-                $errorMessage = xlt("The payer NPI override was not removed. If you just upgraded the module, click Run Upgrade and try again.");
-            }
-        } else {
-            $npiPayerId = ModuleInput::postInt('npiInsuranceCompanyId');
-            $npiSource = ModuleInput::postString('npiSource');
-            $npiValue = trim(ModuleInput::postString('npiValue'));
-            if ($npiPayerId < 1) {
-                $errorMessage = xlt("Choose a payer.");
-            } elseif (!in_array($npiSource, EligibilityNpiResolver::SOURCES, true)) {
-                $errorMessage = xlt("Choose an NPI source.");
-            } elseif ($npiSource === EligibilityNpiResolver::SOURCE_CUSTOM && !NpiValidator::isValid($npiValue)) {
-                $errorMessage = xlt("The custom NPI is not valid. An NPI is 10 digits and its last digit must match the NPI check digit.");
-            } else {
-                try {
-                    EligibilityNpiRepository::save($npiPayerId, $npiSource, $npiValue, TypeCoerce::asInt(ModuleSession::get('authUserID')));
-                    $actionMessage = xlt("Payer NPI override saved.");
-                } catch (\Throwable $e) {
-                    error_log('ClaimRev Connect: saving a payer NPI override failed: ' . $e->getMessage());
-                    $errorMessage = xlt("The payer NPI override was not saved. If you just upgraded the module, click Run Upgrade and try again.");
-                }
-            }
-        }
-    }
 }
 
-// The rules table may not exist until the SQL upgrade runs; never let that blank the Setup page.
-$npiOverrides = [];
-$npiPayers = [];
-$npiOverridesUnavailable = false;
-try {
-    $npiPayers = EligibilityNpiRepository::listPayers();
-    $npiOverrides = EligibilityNpiRepository::listAll();
-} catch (\Throwable $e) {
-    error_log('ClaimRev Connect: loading payer NPI overrides failed: ' . $e->getMessage());
-    $npiOverridesUnavailable = true;
-}
-$npiSourceLabels = [
-    EligibilityNpiResolver::SOURCE_PROVIDER => xl("Provider NPI"),
-    EligibilityNpiResolver::SOURCE_FACILITY => xl("Facility NPI"),
-    EligibilityNpiResolver::SOURCE_CUSTOM => xl("Custom NPI"),
-];
-$hasNpiBillAccess = AclMain::aclCheckCore('acct', 'bill');
 
 $services = ClaimRevModuleSetup::getBackgroundServices();
 
@@ -962,106 +910,7 @@ $claimrevSectionEnd = static function (): void {
                         </div>
                     <?php $claimrevSectionEnd(); ?>
 
-                    <?php
-                    $claimrevSectionStart(
-                        SetupChecklist::SECTION_NPI,
-                        xl("Payer NPI overrides"),
-                        $npiOverridesUnavailable ? '' : '<span class="badge badge-light border mr-1">' . text((string) count($npiOverrides)) . '</span>'
-                    );
-                    ?>
-                            <p class="small text-muted"><?php echo xlt("Eligibility checks normally send the facility NPI, or the provider NPI when Use Facility for Eligibility is off. Add a rule to send a different NPI to one payer. Rules apply to eligibility checks only, not claims."); ?></p>
-                            <?php if ($npiOverridesUnavailable) { ?>
-                                <p class="text-warning mb-0"><?php echo xlt("Payer NPI overrides could not be loaded. If you just upgraded the module, click Run Upgrade under Background services, Maintenance."); ?></p>
-                            <?php } else { ?>
-                                <?php if (!$hasNpiBillAccess) { ?>
-                                    <p class="small text-muted"><?php echo xlt("Billing access is needed to change payer NPI overrides."); ?></p>
-                                <?php } ?>
-                                <?php if ($npiOverrides === []) { ?>
-                                    <p><?php echo xlt("No payer NPI overrides. Every payer gets the default NPI."); ?></p>
-                                <?php } else { ?>
-                                    <table class="table table-sm table-striped">
-                                        <thead>
-                                            <tr>
-                                                <th scope="col"><?php echo xlt("Payer"); ?></th>
-                                                <th scope="col"><?php echo xlt("Source"); ?></th>
-                                                <th scope="col"><?php echo xlt("NPI"); ?></th>
-                                                <?php if ($hasNpiBillAccess) { ?>
-                                                    <th scope="col"></th>
-                                                <?php } ?>
-                                            </tr>
-                                        </thead>
-                                        <tbody>
-                                            <?php foreach ($npiOverrides as $npiRule) {
-                                                $npiRuleId = TypeCoerce::asInt($npiRule['insurance_company_id'] ?? 0);
-                                                $npiRuleName = TypeCoerce::asString($npiRule['payer_name'] ?? '');
-                                                $npiRuleSource = TypeCoerce::asString($npiRule['npi_source'] ?? '');
-                                                ?>
-                                                <tr>
-                                                    <td><?php echo text($npiRuleName !== '' ? $npiRuleName : xl('Unknown payer') . ' #' . $npiRuleId); ?></td>
-                                                    <td><?php echo text($npiSourceLabels[$npiRuleSource] ?? $npiRuleSource); ?></td>
-                                                    <td><?php echo text(TypeCoerce::asString($npiRule['npi'] ?? '')); ?></td>
-                                                    <?php if ($hasNpiBillAccess) { ?>
-                                                        <td class="text-right">
-                                                            <form method="post" action="setup.php" class="d-inline" onsubmit="return confirm(<?php echo attr_js(xl("Remove this payer NPI override? The payer will get the default NPI.")); ?>);">
-                                                                <input type="hidden" name="npiInsuranceCompanyId" value="<?php echo attr((string) $npiRuleId); ?>" />
-                                                                <button type="submit" name="deleteNpiOverride" class="btn btn-outline-danger btn-sm"><?php echo xlt("Delete"); ?></button>
-                                                                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                                                            </form>
-                                                        </td>
-                                                    <?php } ?>
-                                                </tr>
-                                            <?php } ?>
-                                        </tbody>
-                                    </table>
-                                <?php } ?>
-
-                                <?php if ($hasNpiBillAccess) { ?>
-                                    <h6 class="mt-3"><?php echo xlt("Add or update"); ?></h6>
-                                    <form method="post" action="setup.php" autocomplete="off">
-                                        <div class="form-group">
-                                            <label for="npiInsuranceCompanyId"><?php echo xlt("Payer"); ?></label>
-                                            <select class="form-control form-control-sm" id="npiInsuranceCompanyId" name="npiInsuranceCompanyId" required>
-                                                <option value=""><?php echo xlt("Choose a payer"); ?></option>
-                                                <?php foreach ($npiPayers as $npiPayer) { ?>
-                                                    <option value="<?php echo attr((string) $npiPayer['id']); ?>"><?php echo text($npiPayer['name'] !== '' ? $npiPayer['name'] : '#' . $npiPayer['id']); ?></option>
-                                                <?php } ?>
-                                            </select>
-                                            <small class="form-text text-muted"><?php echo xlt("Saving a payer that already has a rule replaces it."); ?></small>
-                                        </div>
-                                        <div class="form-group">
-                                            <label for="npiSource"><?php echo xlt("Source"); ?></label>
-                                            <select class="form-control form-control-sm" id="npiSource" name="npiSource">
-                                                <?php foreach ($npiSourceLabels as $npiSourceValue => $npiSourceLabel) { ?>
-                                                    <option value="<?php echo attr($npiSourceValue); ?>"><?php echo text($npiSourceLabel); ?></option>
-                                                <?php } ?>
-                                            </select>
-                                            <small class="form-text text-muted"><?php echo xlt("Provider or Facility falls back to the other NPI when the chosen one is blank."); ?></small>
-                                        </div>
-                                        <div class="form-group" id="npiValueGroup" style="display: none;">
-                                            <label for="npiValue"><?php echo xlt("Custom NPI"); ?></label>
-                                            <input type="text" class="form-control form-control-sm" id="npiValue" name="npiValue" maxlength="10" pattern="[0-9]{10}" inputmode="numeric" placeholder="<?php echo xla("10 digits"); ?>" />
-                                        </div>
-                                        <button type="submit" name="saveNpiOverride" class="btn btn-primary btn-sm"><?php echo xlt("Save"); ?></button>
-                                        <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                                    </form>
-                                    <script>
-                                        (function () {
-                                            var source = document.getElementById('npiSource');
-                                            var group = document.getElementById('npiValueGroup');
-                                            var input = document.getElementById('npiValue');
-                                            var custom = <?php echo js_escape(EligibilityNpiResolver::SOURCE_CUSTOM); ?>;
-                                            function sync() {
-                                                var isCustom = source.value === custom;
-                                                group.style.display = isCustom ? '' : 'none';
-                                                input.required = isCustom;
-                                            }
-                                            source.addEventListener('change', sync);
-                                            sync();
-                                        })();
-                                    </script>
-                                <?php } ?>
-                            <?php } ?>
-                    <?php $claimrevSectionEnd(); ?>
+                    <p class="small text-muted mb-2"><?php echo xlt("Payer NPI overrides for eligibility have moved to"); ?> <a href="settings.php#<?php echo attr(SettingsSchema::SECTION_ELIGIBILITY); ?>"><?php echo xlt("Settings, Eligibility"); ?></a>.</p>
             </div>
 
             <script>

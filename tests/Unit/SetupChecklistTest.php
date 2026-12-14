@@ -128,7 +128,6 @@ final class SetupChecklistTest extends TestCase
         self::assertSame(SetupChecklist::WARN, $status[SetupChecklist::SECTION_KEYS]);
         self::assertSame(SetupChecklist::PASS, $status[SetupChecklist::SECTION_PARTNER]);
         self::assertSame(SetupChecklist::FAIL, $status[SetupChecklist::SECTION_SERVICES]);
-        self::assertArrayNotHasKey(SetupChecklist::SECTION_NPI, $status);
     }
 
     public function testSectionWithOnlyInfoOrUnknownRows(): void
@@ -147,7 +146,7 @@ final class SetupChecklistTest extends TestCase
         self::assertSame(SetupChecklist::SECTION_SERVICES, SetupChecklist::sectionForPost(['runUrlRegenerate' => '']));
         self::assertSame(SetupChecklist::SECTION_SERVICES, SetupChecklist::sectionForPost(['runMigrations' => '']));
         self::assertSame(SetupChecklist::SECTION_PARTNER, SetupChecklist::sectionForPost(['createPartner' => '1']));
-        self::assertSame(SetupChecklist::SECTION_NPI, SetupChecklist::sectionForPost(['deleteNpiOverride' => '']));
+        self::assertNull(SetupChecklist::sectionForPost(['deleteNpiOverride' => '']));
         self::assertNull(SetupChecklist::sectionForPost(['testConnection' => '']));
         self::assertNull(SetupChecklist::sectionForPost([]));
     }

@@ -317,7 +317,7 @@ OpenEMR `#IfNotRow / #IfNotColumnType / #IfNotTable / #EndIf` directives.
 | `mod_claimrev_era_exceptions`        | ERAs auto-post held for a person to review: reason, classification, amount, attempts (for retried post errors). |
 | `mod_claimrev_automation_state`      | Key/value store for the auto-bill and auto-post background services: last-run times, the auto-post day cursor, fetch-failure counts. |
 | `mod_claimrev_uploads`               | One row per claim batch file sent to ClaimRev: status (waiting/in-progress/success/claim-file-error/upload-error/login-error/changed-after-upload), last message, upload attempts, first seen / uploaded times, the claiming run's token, and the size and SHA-256 of what was sent. Files are found on core's `claims` table (billed to the ClaimRev X12 partner), so core's `x12_remote_tracker` and its SFTP setting aren't needed. Shown on the X12 Tracker page. |
-| `mod_claimrev_eligibility_npi`       | Per-payer NPI override for eligibility requests (one row per insurance company): source provider/facility/custom, the custom NPI, who changed it and when. Managed on the Setup page. |
+| `mod_claimrev_eligibility_npi`       | Per-payer NPI override for eligibility requests (one row per insurance company): source provider/facility/custom, the custom NPI, who changed it and when. Managed on the Settings page, under Eligibility. |
 
 ---
 

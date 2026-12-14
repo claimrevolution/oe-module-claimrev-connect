@@ -118,11 +118,10 @@ final class SetupChecklist
     public const SECTION_KEYS = 'claimrev-keys';
     public const SECTION_PARTNER = 'claimrev-partner';
     public const SECTION_SERVICES = 'claimrev-services';
-    public const SECTION_NPI = 'claimrev-npi';
     /** The run URL, folded inside the services section. */
     public const ANCHOR_RUN_URL = 'claimrev-run-url';
 
-    public const ANCHORS = [self::SECTION_KEYS, self::SECTION_PARTNER, self::SECTION_SERVICES, self::SECTION_NPI, self::ANCHOR_RUN_URL];
+    public const ANCHORS = [self::SECTION_KEYS, self::SECTION_PARTNER, self::SECTION_SERVICES, self::ANCHOR_RUN_URL];
 
     /** Which checklist rows report on which Setup section. */
     private const SECTION_ROWS = [
@@ -178,8 +177,6 @@ final class SetupChecklist
         'runUrlRegister' => self::SECTION_SERVICES,
         'runUrlRefreshStatus' => self::SECTION_SERVICES,
         'runUrlUnregister' => self::SECTION_SERVICES,
-        'saveNpiOverride' => self::SECTION_NPI,
-        'deleteNpiOverride' => self::SECTION_NPI,
     ];
 
     /**

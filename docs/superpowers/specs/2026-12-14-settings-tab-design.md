@@ -1,6 +1,6 @@
 # Settings tab
 
-Status: draft for review (2026-12-14). Ships in 2.3.0.
+Status: approved (2026-12-14). Ships in 2.3.0.
 
 ## Why
 
@@ -104,7 +104,7 @@ Warning: auto-post on but no Automation User.
 | Send eligibility | switch | "Required: without it, queued checks never leave OpenEMR. Check now works either way." |
 | Eligibility card on the patient dashboard | switch | |
 | Calendar indicators | switch | "Colours appointments by eligibility. Can slow the calendar on very busy schedules." |
-| Use facility for eligibility | switch | "Sends the facility as the requester instead of the provider." Links to Payer NPI overrides (see open question 1). |
+| Use facility for eligibility | switch | "Sends the facility as the requester instead of the provider." The Payer NPI overrides (moved from Setup) sit right below it. |
 | Results stay good for | number, days, 1–365, **default 30** | Live hint: "A result from Dec 1 counts as current until Dec 31." |
 | Eligibility sweep | switch | |
 | Sweep on | weekday checkboxes Mon–Sun, **default Mon–Fri** | Stored as today's `1,2,3,4,5`. Live hint from `background_services.next_run`: "Next sweep: Tue Dec 15 around 16:33. It checks appointments in the next 7 days that have no result or one older than 30 days." |
@@ -140,8 +140,8 @@ Warnings: sweep on but Send eligibility off; sweep on with no days ticked.
 - **Per-user values.** Most of these settings are currently allowed as
   per-user overrides (User Settings), which makes no sense for a background
   service and means one user can see different values. The automation
-  settings are already global-only. Proposal: make every module setting
-  global-only, the same way (open question 2).
+  settings are already global-only. Every module setting becomes
+  global-only, the same way (decision 2).
 - **Saved but not yet used:** core loads Globals per request, so a change
   takes effect on the next background run. Only the menu item needs a
   reload.
@@ -156,19 +156,17 @@ Warnings: sweep on but Send eligibility off; sweep on with no days ticked.
 - `public/settings.php`: renders the schema, ACL checks, CSRF, and
   per-section save. No logic of its own beyond the live hints' data (next
   sweep run, user list).
-- `GlobalConfig`: shorter descriptions, and `user_setting => false` if
-  open question 2 is agreed.
+- `GlobalConfig`: shorter descriptions, and `user_setting => false` on
+  every setting.
 - Works on OpenEMR 7.0.2 through 8.5: plain forms, `<details>`, no new JS
   libraries.
 
-## Open questions
+## Decisions (2026-12-14)
 
-1. **Payer NPI overrides:** move them from Setup to Settings → Eligibility?
-   They're a setting, not setup. Recommendation: move them, and leave a link
-   on Setup.
-2. **Global-only:** make all module settings global-only (no per-user
-   override)? Recommendation: yes. A site that set per-user values today
-   would see the global value instead; the upgrade note should say so.
-3. **Auto-bill interval default:** keep 60 minutes, or lower it to 15? With
-   Send now on the dashboard, 60 is fine for most sites. A lower default
-   only adds cheap runs that find nothing to bill.
+1. **Payer NPI overrides move to Settings → Eligibility.** Setup keeps a
+   one-line link to them.
+2. **Every module setting is global-only** (`user_setting => false`). The
+   CHANGELOG says so: a site that had per-user values now sees the global
+   value.
+3. **Auto-bill interval default stays 60 minutes.** Send now covers urgent
+   claims.

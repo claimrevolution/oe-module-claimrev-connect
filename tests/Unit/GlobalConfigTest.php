@@ -38,6 +38,16 @@ final class GlobalConfigTest extends TestCase
         self::assertSame('1', $config[GlobalConfig::CONFIG_ENABLE_MENU]['default']);
     }
 
+    public function testEverySettingIsGlobalOnlyAndPointsToTheSettingsTab(): void
+    {
+        foreach ((new GlobalConfig([]))->getGlobalSettingSectionConfiguration() as $key => $config) {
+            self::assertFalse($config['user_setting'] ?? true, $key);
+        }
+        $config = (new GlobalConfig([]))->getGlobalSettingSectionConfiguration();
+        self::assertStringEndsWith('More under ClaimRev Connect > Settings.', $config[GlobalConfig::CONFIG_SWEEP_DAYS]['description']);
+        self::assertStringNotContainsString('Settings.', $config[GlobalConfig::CONFIG_OPTION_DEV_API_URL]['description']);
+    }
+
     public function testAutomationSettingsAreGlobalOnly(): void
     {
         $config = new GlobalConfig(\ClaimRevStubState::$globals);
@@ -48,16 +58,6 @@ final class GlobalConfigTest extends TestCase
             self::assertArrayHasKey('user_setting', $settings[$key], "$key should declare user_setting");
             self::assertFalse($settings[$key]['user_setting'], "$key must be global-only (user_setting => false)");
         }
-    }
-
-    public function testNonAutomationSettingsDefaultToUserOverridable(): void
-    {
-        $config = new GlobalConfig(\ClaimRevStubState::$globals);
-        $settings = $config->getGlobalSettingSectionConfiguration();
-
-        // A representative non-automation setting should not declare
-        // user_setting => false; Bootstrap falls back to true for these.
-        self::assertArrayNotHasKey('user_setting', $settings[GlobalConfig::CONFIG_ENABLE_MENU]);
     }
 
     public function testAutomationUserOptionsKeepsAnInactiveSavedValue(): void

@@ -82,6 +82,11 @@ declare(strict_types=1);
                                 } ?>" >
                 <a class="nav-link" href="setup.php"><?php echo xlt("Setup"); ?></a>
             </li>
+            <li class="nav-item <?php if ($tab == "settings") {
+                echo "active";
+                                } ?>" >
+                <a class="nav-link" href="settings.php"><?php echo xlt("Settings"); ?></a>
+            </li>
             <li class="nav-item <?php if ($tab == "connectivity") {
                 echo "active";
                                 } ?>" >
