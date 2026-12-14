@@ -30,9 +30,16 @@ final class SettingsStore
     {
         $globals = OEGlobalsBag::getInstance();
         $defaults = (new GlobalConfig([]))->getGlobalSettingSectionConfiguration();
+        $fields = SettingsSchema::fields();
         $values = [];
         foreach (SettingsSchema::keys() as $key) {
-            $values[$key] = TypeCoerce::asString($globals->get($key) ?? ($defaults[$key]['default'] ?? ''));
+            $default = $defaults[$key]['default'] ?? '';
+            $value = TypeCoerce::asString($globals->get($key) ?? $default);
+            // Every reader treats an empty number as its default, so show that.
+            if ($value === '' && $fields[$key]['type'] === SettingsSchema::TYPE_NUMBER) {
+                $value = $default;
+            }
+            $values[$key] = $value;
         }
         return $values;
     }

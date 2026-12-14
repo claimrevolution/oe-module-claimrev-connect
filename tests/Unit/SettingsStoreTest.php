@@ -24,6 +24,16 @@ final class SettingsStoreTest extends TestCase
         self::assertSame('1', $current[GlobalConfig::CONFIG_ENABLE_MENU]);
     }
 
+    /** A number saved empty already means its default, so the field shows that instead of failing on save. */
+    public function testAnEmptySavedNumberShowsItsDefault(): void
+    {
+        \ClaimRevStubState::$globals[GlobalConfig::CONFIG_ENABLE_RESULTS_ELIGIBILITY] = '';
+        \ClaimRevStubState::$globals[GlobalConfig::CONFIG_SERVICE_TYPE_CODES] = '';
+        $current = SettingsStore::current();
+        self::assertSame('30', $current[GlobalConfig::CONFIG_ENABLE_RESULTS_ELIGIBILITY]);
+        self::assertSame('', $current[GlobalConfig::CONFIG_SERVICE_TYPE_CODES]);
+    }
+
     public function testSaveWritesOnlyChangedValuesAndAuditsEach(): void
     {
         $audited = [];
