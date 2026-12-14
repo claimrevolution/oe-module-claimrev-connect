@@ -302,6 +302,16 @@ class GlobalConfig
         return $this->getGlobalSetting(self::CONFIG_AUTO_SEND_CLAIM_FILES);
     }
 
+    /**
+     * The menu item shows unless an admin switched it off. A fresh install
+     * has never saved the setting (null), so the menu is there as soon as the
+     * module is enabled; unticking it in Globals saves '' (or '0').
+     */
+    public static function menuEnabled(mixed $value): bool
+    {
+        return $value === null || ($value !== '' && $value !== '0' && $value !== 0 && $value !== false);
+    }
+
     public function getGlobalSetting(string $settingKey): mixed
     {
         return $this->globalsArray[$settingKey] ?? null;
@@ -357,9 +367,9 @@ class GlobalConfig
             ],
             self::CONFIG_ENABLE_MENU => [
                 'title' => 'Add module menu item',
-                'description' => 'Adding a menu item to the system (requires logging out and logging in again)',
+                'description' => 'Show ClaimRev Connect in the main menu (Modules). On by default; after changing it, reload OpenEMR to see the menu change.',
                 'type' => GlobalSetting::DATA_TYPE_BOOL,
-                'default' => '',
+                'default' => '1',
             ],
             self::CONFIG_ENABLE_ELIGIBILITY_CARD => [
                 'title' => 'Add ClaimRev Eligibility Card To Patient Dashboard',

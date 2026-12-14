@@ -26,6 +26,18 @@ final class GlobalConfigTest extends TestCase
         \ClaimRevStubState::reset();
     }
 
+    /** Never saved (a fresh install) shows the menu; an admin unticking it in Globals saves '' or '0'. */
+    public function testMenuShowsUnlessSwitchedOff(): void
+    {
+        self::assertTrue(GlobalConfig::menuEnabled(null));
+        self::assertTrue(GlobalConfig::menuEnabled('1'));
+        self::assertTrue(GlobalConfig::menuEnabled(1));
+        self::assertFalse(GlobalConfig::menuEnabled(''));
+        self::assertFalse(GlobalConfig::menuEnabled('0'));
+        $config = (new GlobalConfig([]))->getGlobalSettingSectionConfiguration();
+        self::assertSame('1', $config[GlobalConfig::CONFIG_ENABLE_MENU]['default']);
+    }
+
     public function testAutomationSettingsAreGlobalOnly(): void
     {
         $config = new GlobalConfig(\ClaimRevStubState::$globals);

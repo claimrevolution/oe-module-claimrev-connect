@@ -69,7 +69,7 @@ events, no posting endpoints) — pages that try to load show
 | `oe_claimrev_config_service_type_codes`          | Comma-separated 270 service-type codes. Empty asks for all benefits.                                                        |
 | `oe_claimrev_benefit_code_filter`                | Comma-separated benefit codes (1, 6, A, B, C, …). Filters the eligibility detail view locally; not sent to ClaimRev.        |
 | `oe_claimrev_config_auto_send_claim_files`       | Auto-send X12 claim files. When off, files queue but are sent manually.                                                     |
-| `oe_claimrev_config_add_menu_button`             | Add the module's top-nav menu item (re-login required).                                                                     |
+| `oe_claimrev_config_add_menu_button`             | Show ClaimRev Connect in the main menu. On unless an admin switches it off, so the menu appears as soon as the module is enabled. |
 | `oe_claimrev_config_add_eligibility_card`        | Add the eligibility card to the patient dashboard.                                                                          |
 | `oe_claimrev_config_use_facility_for_eligibility`| Use the facility (rather than the appointment provider) as the 270 information receiver.                                    |
 | `oe_claimrev_eligibility_results_age`            | Days a stored eligibility result stays good (default and empty: 30). Used by the sweep, calendar indicators and Appointments page.                       |

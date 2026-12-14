@@ -288,7 +288,7 @@ class Bootstrap
 
     public function registerMenuItems()
     {
-        if ($this->getGlobalConfig()->getGlobalSetting(GlobalConfig::CONFIG_ENABLE_MENU)) {
+        if (GlobalConfig::menuEnabled($this->getGlobalConfig()->getGlobalSetting(GlobalConfig::CONFIG_ENABLE_MENU))) {
             /**
              * @var    EventDispatcherInterface $eventDispatcher
              * @var    array $module
