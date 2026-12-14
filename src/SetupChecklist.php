@@ -114,17 +114,101 @@ final class SetupChecklist
      *
      * @return array<string, string>
      */
+    /** Setup page sections (the element ids the checklist links to). */
+    public const SECTION_KEYS = 'claimrev-keys';
+    public const SECTION_PARTNER = 'claimrev-partner';
+    public const SECTION_SERVICES = 'claimrev-services';
+    public const SECTION_NPI = 'claimrev-npi';
+    /** The run URL, folded inside the services section. */
+    public const ANCHOR_RUN_URL = 'claimrev-run-url';
+
+    public const ANCHORS = [self::SECTION_KEYS, self::SECTION_PARTNER, self::SECTION_SERVICES, self::SECTION_NPI, self::ANCHOR_RUN_URL];
+
+    /** Which checklist rows report on which Setup section. */
+    private const SECTION_ROWS = [
+        self::SECTION_KEYS => ['signIn', 'network', 'environmentKey'],
+        self::SECTION_PARTNER => ['partner', 'partnerSftp'],
+        self::SECTION_SERVICES => ['services', 'backgroundRunning', 'database'],
+    ];
+
+    /** Worst first; INFO says nothing about health. */
+    private const SEVERITY = [self::FAIL => 4, self::WARN => 3, self::UNKNOWN => 2, self::PASS => 1];
+
+    /**
+     * Each Setup section's status: the worst of its checklist rows. A
+     * section with no rows, or only INFO rows, is left out.
+     *
+     * @param list<array{key: string, status: string, title: string, detail: string, fix: array<string, string>|null}> $items
+     * @return array<string, string> section id => PASS, UNKNOWN, WARN or FAIL
+     */
+    public static function sectionStatus(array $items): array
+    {
+        $byKey = array_column($items, 'status', 'key');
+        $result = [];
+        foreach (self::SECTION_ROWS as $section => $keys) {
+            $worst = null;
+            foreach ($keys as $key) {
+                $status = $byKey[$key] ?? null;
+                if ($status === null || !isset(self::SEVERITY[$status])) {
+                    continue;
+                }
+                if ($worst === null || self::SEVERITY[$status] > self::SEVERITY[$worst]) {
+                    $worst = $status;
+                }
+            }
+            if ($worst !== null) {
+                $result[$section] = $worst;
+            }
+        }
+        return $result;
+    }
+
+    /** The section each Setup form button lives in. */
+    private const POST_SECTIONS = [
+        'saveZitadelKey' => self::SECTION_KEYS,
+        'removeZitadelKey' => self::SECTION_KEYS,
+        'useEnvironment' => self::SECTION_KEYS,
+        'createPartner' => self::SECTION_PARTNER,
+        'backgroundService' => self::SECTION_SERVICES,
+        'runMigrations' => self::SECTION_SERVICES,
+        'activateServices' => self::SECTION_SERVICES,
+        'runUrlEnable' => self::SECTION_SERVICES,
+        'runUrlRegenerate' => self::SECTION_SERVICES,
+        'runUrlDisable' => self::SECTION_SERVICES,
+        'runUrlRegister' => self::SECTION_SERVICES,
+        'runUrlRefreshStatus' => self::SECTION_SERVICES,
+        'runUrlUnregister' => self::SECTION_SERVICES,
+        'saveNpiOverride' => self::SECTION_NPI,
+        'deleteNpiOverride' => self::SECTION_NPI,
+    ];
+
+    /**
+     * The section to open after a form post: the one whose button was used,
+     * so its result (and a run URL secret, shown only once) is in view.
+     *
+     * @param array<array-key, mixed> $post
+     */
+    public static function sectionForPost(array $post): ?string
+    {
+        foreach (self::POST_SECTIONS as $name => $section) {
+            if (array_key_exists($name, $post)) {
+                return $section;
+            }
+        }
+        return null;
+    }
+
     public static function links(string $webroot): array
     {
         $root = rtrim($webroot, '/');
         return [
-            'keys' => '#claimrev-keys',
-            'partner' => '#claimrev-partner',
+            'keys' => '#' . self::SECTION_KEYS,
+            'partner' => '#' . self::SECTION_PARTNER,
             'globals' => $root . '/interface/super/edit_globals.php',
             'insurance' => $root . '/controller.php?practice_settings&insurance_company&action=list',
             'x12Partners' => $root . '/controller.php?practice_settings&x12_partner&action=list',
             'tracker' => 'x12Tracker.php',
-            'runUrl' => '#claimrev-run-url',
+            'runUrl' => '#' . self::ANCHOR_RUN_URL,
         ];
     }
 

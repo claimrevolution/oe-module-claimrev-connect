@@ -107,6 +107,60 @@ final class SetupChecklistTest extends TestCase
         self::assertSame(['passing' => 1, 'total' => 3], SetupChecklist::summary($items));
     }
 
+    /** @return array{key: string, status: string, title: string, detail: string, fix: null} */
+    private static function row(string $key, string $status): array
+    {
+        return ['key' => $key, 'status' => $status, 'title' => $key, 'detail' => '', 'fix' => null];
+    }
+
+    public function testSectionStatusIsTheWorstOfItsRows(): void
+    {
+        $items = [
+            self::row('signIn', SetupChecklist::PASS),
+            self::row('environmentKey', SetupChecklist::WARN),
+            self::row('partner', SetupChecklist::PASS),
+            self::row('partnerSftp', SetupChecklist::INFO),
+            self::row('services', SetupChecklist::PASS),
+            self::row('backgroundRunning', SetupChecklist::FAIL),
+            self::row('database', SetupChecklist::UNKNOWN),
+        ];
+        $status = SetupChecklist::sectionStatus($items);
+        self::assertSame(SetupChecklist::WARN, $status[SetupChecklist::SECTION_KEYS]);
+        self::assertSame(SetupChecklist::PASS, $status[SetupChecklist::SECTION_PARTNER]);
+        self::assertSame(SetupChecklist::FAIL, $status[SetupChecklist::SECTION_SERVICES]);
+        self::assertArrayNotHasKey(SetupChecklist::SECTION_NPI, $status);
+    }
+
+    public function testSectionWithOnlyInfoOrUnknownRows(): void
+    {
+        $status = SetupChecklist::sectionStatus([
+            self::row('partnerSftp', SetupChecklist::INFO),
+            self::row('database', SetupChecklist::UNKNOWN),
+        ]);
+        self::assertArrayNotHasKey(SetupChecklist::SECTION_PARTNER, $status);
+        self::assertSame(SetupChecklist::UNKNOWN, $status[SetupChecklist::SECTION_SERVICES]);
+    }
+
+    public function testTheSectionAButtonBelongsToOpensAfterIt(): void
+    {
+        self::assertSame(SetupChecklist::SECTION_KEYS, SetupChecklist::sectionForPost(['csrf_token_form' => 'x', 'saveZitadelKey' => '']));
+        self::assertSame(SetupChecklist::SECTION_SERVICES, SetupChecklist::sectionForPost(['runUrlRegenerate' => '']));
+        self::assertSame(SetupChecklist::SECTION_SERVICES, SetupChecklist::sectionForPost(['runMigrations' => '']));
+        self::assertSame(SetupChecklist::SECTION_PARTNER, SetupChecklist::sectionForPost(['createPartner' => '1']));
+        self::assertSame(SetupChecklist::SECTION_NPI, SetupChecklist::sectionForPost(['deleteNpiOverride' => '']));
+        self::assertNull(SetupChecklist::sectionForPost(['testConnection' => '']));
+        self::assertNull(SetupChecklist::sectionForPost([]));
+    }
+
+    public function testEveryLinkedSectionExists(): void
+    {
+        foreach (SetupChecklist::links('') as $href) {
+            if (str_starts_with($href, '#')) {
+                self::assertContains(substr($href, 1), SetupChecklist::ANCHORS, $href);
+            }
+        }
+    }
+
     public function testLinksAreWebrootAware(): void
     {
         $links = SetupChecklist::links('/openemr');

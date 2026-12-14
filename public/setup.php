@@ -500,11 +500,49 @@ $checklistBadges = [
     SetupChecklist::UNKNOWN => ['badge-secondary', xl("Couldn't check")],
 ];
 
+// Folding sections. Each opens by itself when its checklist rows have a
+// problem, or when the button just used lives in it (so its result, and a
+// run URL secret shown only once, is in view). Otherwise the browser
+// remembers what the user opened (see the script at the end).
+$claimrevSectionStatus = $checklistItems !== null ? SetupChecklist::sectionStatus($checklistItems) : [];
+$claimrevPostedSection = ModuleInput::isPostRequest() ? SetupChecklist::sectionForPost($_POST) : null;
+$claimrevRunUrlOpen = ($runUrlCard !== null && $runUrlCard['enabled'])
+    || array_filter(array_keys($_POST), static fn ($name): bool => is_string($name) && str_starts_with($name, 'runUrl')) !== [];
+$claimrevSectionStart = static function (string $id, string $title, string $extraBadgesHtml = '') use ($claimrevSectionStatus, $claimrevPostedSection, $checklistBadges): void {
+    $status = $claimrevSectionStatus[$id] ?? null;
+    $problem = $status === SetupChecklist::FAIL || $status === SetupChecklist::WARN;
+    $open = $problem || $claimrevPostedSection === $id;
+    $badge = '';
+    if ($status === SetupChecklist::PASS) {
+        $badge = '<span class="badge badge-success">' . xlt("OK") . '</span>';
+    } elseif ($status !== null) {
+        [$badgeClass, $badgeLabel] = $checklistBadges[$status];
+        $badge = '<span class="badge ' . attr($badgeClass) . '">' . text($badgeLabel) . '</span>';
+    }
+    echo '<details class="card mb-2 claimrev-section" id="' . attr($id) . '"'
+        . ($open ? ' open data-claimrev-forced="1"' : '') . '>'
+        . '<summary class="card-header d-flex justify-content-between align-items-center" style="cursor: pointer;">'
+        . '<h6 class="mb-0 d-inline">' . text($title) . '</h6>'
+        . '<span>' . $extraBadgesHtml . $badge . '</span>'
+        . '</summary><div class="card-body">';
+};
+$claimrevSectionEnd = static function (): void {
+    echo '</div></details>';
+};
+
 ?>
 <html>
     <head>
         <title><?php echo xlt("ClaimRev Connect - Setup"); ?></title>
         <?php Header::setupHeader(); ?>
+        <style>
+            .claimrev-section > summary { list-style: none; }
+            .claimrev-section > summary::-webkit-details-marker { display: none; }
+            .claimrev-section > summary h6::before { content: "\25B8"; display: inline-block; width: 1.1em; transition: transform .15s; }
+            .claimrev-section[open] > summary h6::before { transform: rotate(90deg); }
+            .claimrev-section:not([open]) > summary { border-bottom: 0; }
+            #claimrev-run-url > summary { cursor: pointer; }
+        </style>
     </head>
     <body class="body_top">
         <div class="container-fluid">
@@ -583,17 +621,16 @@ $checklistBadges = [
                 <?php } ?>
             </div>
 
-            <div class="row mt-3">
-                <div class="col-lg-6">
+            <div id="claimrev-sections" class="mt-3">
                     <?php
                     $zitadelKeys = ZitadelKeyStore::listKeys();
                     $activeEnvironment = ClaimRevEnvironment::active();
+                    $claimrevSectionStart(
+                        SetupChecklist::SECTION_KEYS,
+                        xl("Sign-in keys (ZITADEL)"),
+                        '<span class="badge badge-light border mr-1">' . text(xl(ClaimRevEnvironment::name($activeEnvironment))) . '</span>'
+                    );
                     ?>
-                    <div class="card mb-3" id="claimrev-keys">
-                        <div class="card-header">
-                            <h6 class="mb-0"><?php echo xlt("ClaimRev Sign-In Keys (ZITADEL)"); ?></h6>
-                        </div>
-                        <div class="card-body">
                             <p class="small"><?php echo xlt("Each ClaimRev environment has its own key. The module signs in with the active environment's key. An environment without one uses the Client ID and Client Secret in Globals."); ?></p>
                             <table class="table table-sm small">
                                 <thead>
@@ -670,14 +707,9 @@ $checklistBadges = [
                                     reader.readAsText(file);
                                 });
                             </script>
-                        </div>
-                    </div>
+                    <?php $claimrevSectionEnd(); ?>
 
-                    <div class="card mb-3" id="claimrev-partner">
-                        <div class="card-header">
-                            <h6 class="mb-0"><?php echo xlt("x12 Partner Record"); ?></h6>
-                        </div>
-                        <div class="card-body">
+                    <?php $claimrevSectionStart(SetupChecklist::SECTION_PARTNER, xl("X12 partner record")); ?>
                             <?php
                             /** @var array<string, mixed> $globalsForConfig */
                             $globalsForConfig = $GLOBALS;
@@ -701,34 +733,16 @@ $checklistBadges = [
                                 <?php
                             }
                             ?>
-                        </div>
-                    </div>
+                    <?php $claimrevSectionEnd(); ?>
 
-                    <div class="card mb-3">
-                        <div class="card-header">
-                            <h6 class="mb-0"><?php echo xlt("Background Services"); ?></h6>
-                        </div>
-                        <div class="card-body">
-                            <p><?php echo xlt("There are required background services that are needed to send claims, pick up reports, and check eligibility. They are listed below in a table, but if there is something strange going on use the button to re-create the records."); ?></p>
-                            <form method="post" action="setup.php" class="d-inline">
-                                <button type="submit" name="backgroundService" class="btn btn-primary"><?php echo xlt("Set Defaults"); ?></button>
-                                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                            </form>
-                            <form method="post" action="setup.php" class="d-inline ml-2">
-                                <button type="submit" name="runMigrations" class="btn btn-secondary"><?php echo xlt("Run Upgrade"); ?></button>
-                                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
-                            </form>
-                        </div>
-                    </div>
-
-                    <div class="card mb-3" id="claimrev-run-url">
-                        <div class="card-header d-flex justify-content-between align-items-center">
-                            <h6 class="mb-0"><?php echo xlt("Background services: cron, or the run URL"); ?></h6>
-                            <?php if ($runUrlCard !== null) { ?>
-                                <span class="badge <?php echo $runUrlCard['enabled'] ? 'badge-success' : 'badge-secondary'; ?>"><?php echo $runUrlCard['enabled'] ? xlt("On") : xlt("Off"); ?></span>
-                            <?php } ?>
-                        </div>
-                        <div class="card-body small">
+                    <?php
+                    $claimrevSectionStart(
+                        SetupChecklist::SECTION_SERVICES,
+                        xl("Background services"),
+                        $runUrlCard !== null && $runUrlCard['enabled'] ? '<span class="badge badge-light border mr-1">' . xlt("Run URL on") . '</span>' : ''
+                    );
+                    ?>
+                        <div class="small">
                             <p class="mb-1"><?php echo xlt("OpenEMR runs background services (sending claims, picking up reports, auto-billing, posting ERAs) only while someone is logged in, unless something runs them on a schedule."); ?></p>
                             <?php if ($cronLines !== null) { ?>
                                 <p class="mb-1 font-weight-bold"><?php echo xlt("Best: a cron job, every minute"); ?></p>
@@ -738,7 +752,13 @@ $checklistBadges = [
                                 <input type="text" readonly class="form-control form-control-sm text-monospace mb-2" value="<?php echo attr($cronLines['docker']); ?>" onclick="this.select();" aria-label="<?php echo xla("Docker cron line"); ?>" />
                                 <p class="mb-3 text-muted"><?php echo xlt("Within a few minutes the checklist's Background services row turns green. Nothing else needs to be on."); ?></p>
                             <?php } ?>
-                            <p class="mb-1 font-weight-bold"><?php echo xlt("No cron? The run URL"); ?></p>
+                            <details class="border rounded p-2 mb-3" id="<?php echo attr(SetupChecklist::ANCHOR_RUN_URL); ?>"<?php echo $claimrevRunUrlOpen ? ' open' : ''; ?>>
+                            <summary class="font-weight-bold"><?php echo xlt("No cron? Use the run URL"); ?>
+                                <?php if ($runUrlCard !== null) { ?>
+                                    <span class="badge <?php echo $runUrlCard['enabled'] ? 'badge-success' : 'badge-secondary'; ?> ml-1"><?php echo $runUrlCard['enabled'] ? xlt("On") : xlt("Off"); ?></span>
+                                <?php } ?>
+                            </summary>
+                            <div class="mt-2">
                             <?php if ($runUrlCard === null) { ?>
                                 <p class="text-warning mb-0"><?php echo xlt("The run URL settings could not be loaded. If you just upgraded the module, click Run Upgrade. Details are in the server error log."); ?></p>
                             <?php } else {
@@ -884,19 +904,74 @@ $checklistBadges = [
                                     </form>
                                 <?php } ?>
                             <?php } ?>
-                        </div>
-                    </div>
-                </div>
+                            </div>
+                            </details>
 
-                <div class="col-lg-6">
-                    <div class="card mb-3">
-                        <div class="card-header">
-                            <h6 class="mb-0"><?php echo xlt("Payer NPI Overrides"); ?></h6>
+                            <p class="mb-1 font-weight-bold"><?php echo xlt("Maintenance"); ?></p>
+                            <p><?php echo xlt("If the ClaimRev background services look wrong, Set Defaults re-creates their records. Run Upgrade applies the module's database changes after an update."); ?></p>
+                            <form method="post" action="setup.php" class="d-inline">
+                                <button type="submit" name="backgroundService" class="btn btn-primary"><?php echo xlt("Set Defaults"); ?></button>
+                                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                            </form>
+                            <form method="post" action="setup.php" class="d-inline ml-2">
+                                <button type="submit" name="runMigrations" class="btn btn-secondary"><?php echo xlt("Run Upgrade"); ?></button>
+                                <input type="hidden" name="csrf_token_form" value="<?php echo attr(CsrfHelper::collectCsrfToken('ClaimRevModule')); ?>" />
+                            </form>
+
+                            <details class="mt-3">
+                                <summary><?php echo xlt("Service list"); ?></summary>
+                                <div class="table-responsive mt-2">
+                    <table class="table table-sm table-striped mb-0">
+                        <thead>
+                            <tr>
+                                <th scope="col"><?php echo xlt("Name"); ?></th>
+                                <th scope="col"><?php echo xlt("Active"); ?></th>
+                                <th scope="col"><?php echo xlt("Running"); ?></th>
+                                <th scope="col"><?php echo xlt("Next Run"); ?></th>
+                                <th scope="col"><?php echo xlt("Execute Interval"); ?></th>
+                                <th scope="col"><?php echo xlt("Function"); ?></th>
+                                <th scope="col"><?php echo xlt("Require Once"); ?></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            <?php
+                            foreach ($services as $service) {
+                                ?>
+                                <tr>
+                                    <td><?php echo text(TypeCoerce::asString($service["name"] ?? '')); ?> - <?php echo text(TypeCoerce::asString($service["title"] ?? '')); ?></td>
+                                    <td><?php echo text(TypeCoerce::asString($service["active"] ?? '')); ?></td>
+                                    <td>
+                                        <?php if (TypeCoerce::asInt($service["running"] ?? 0) === 1) { ?>
+                                            <span class="text-danger font-weight-bold"><?php echo text(TypeCoerce::asString($service["running"])); ?></span>
+                                        <?php } else { ?>
+                                            <?php echo text(TypeCoerce::asString($service["running"] ?? '')); ?>
+                                        <?php } ?>
+                                    </td>
+                                    <td><?php echo text(TypeCoerce::asString($service["next_run"] ?? '')); ?></td>
+                                    <td><?php echo text(TypeCoerce::asString($service["execute_interval"] ?? '')); ?></td>
+                                    <td><?php echo text(TypeCoerce::asString($service["function"] ?? '')); ?></td>
+                                    <td><small><?php echo text(TypeCoerce::asString($service["require_once"] ?? '')); ?></small></td>
+                                </tr>
+                                <?php
+                            }
+                            ?>
+                        </tbody>
+                    </table>
+                                </div>
+                            </details>
                         </div>
-                        <div class="card-body">
+                    <?php $claimrevSectionEnd(); ?>
+
+                    <?php
+                    $claimrevSectionStart(
+                        SetupChecklist::SECTION_NPI,
+                        xl("Payer NPI overrides"),
+                        $npiOverridesUnavailable ? '' : '<span class="badge badge-light border mr-1">' . text((string) count($npiOverrides)) . '</span>'
+                    );
+                    ?>
                             <p class="small text-muted"><?php echo xlt("Eligibility checks normally send the facility NPI, or the provider NPI when Use Facility for Eligibility is off. Add a rule to send a different NPI to one payer. Rules apply to eligibility checks only, not claims."); ?></p>
                             <?php if ($npiOverridesUnavailable) { ?>
-                                <p class="text-warning mb-0"><?php echo xlt("Payer NPI overrides could not be loaded. If you just upgraded the module, click Run Upgrade under Background Services."); ?></p>
+                                <p class="text-warning mb-0"><?php echo xlt("Payer NPI overrides could not be loaded. If you just upgraded the module, click Run Upgrade under Background services, Maintenance."); ?></p>
                             <?php } else { ?>
                                 <?php if (!$hasNpiBillAccess) { ?>
                                     <p class="small text-muted"><?php echo xlt("Billing access is needed to change payer NPI overrides."); ?></p>
@@ -986,52 +1061,49 @@ $checklistBadges = [
                                     </script>
                                 <?php } ?>
                             <?php } ?>
-                        </div>
-                    </div>
-                </div>
+                    <?php $claimrevSectionEnd(); ?>
             </div>
 
-            <h3 class="mt-3"><?php echo xlt("Background Services"); ?></h3>
-            <div class="card mt-3">
-                <div class="card-body p-0">
-                    <table class="table table-striped mb-0">
-                        <thead>
-                            <tr>
-                                <th scope="col"><?php echo xlt("Name"); ?></th>
-                                <th scope="col"><?php echo xlt("Active"); ?></th>
-                                <th scope="col"><?php echo xlt("Running"); ?></th>
-                                <th scope="col"><?php echo xlt("Next Run"); ?></th>
-                                <th scope="col"><?php echo xlt("Execute Interval"); ?></th>
-                                <th scope="col"><?php echo xlt("Function"); ?></th>
-                                <th scope="col"><?php echo xlt("Require Once"); ?></th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            <?php
-                            foreach ($services as $service) {
-                                ?>
-                                <tr>
-                                    <td><?php echo text(TypeCoerce::asString($service["name"] ?? '')); ?> - <?php echo text(TypeCoerce::asString($service["title"] ?? '')); ?></td>
-                                    <td><?php echo text(TypeCoerce::asString($service["active"] ?? '')); ?></td>
-                                    <td>
-                                        <?php if (TypeCoerce::asInt($service["running"] ?? 0) === 1) { ?>
-                                            <span class="text-danger font-weight-bold"><?php echo text(TypeCoerce::asString($service["running"])); ?></span>
-                                        <?php } else { ?>
-                                            <?php echo text(TypeCoerce::asString($service["running"] ?? '')); ?>
-                                        <?php } ?>
-                                    </td>
-                                    <td><?php echo text(TypeCoerce::asString($service["next_run"] ?? '')); ?></td>
-                                    <td><?php echo text(TypeCoerce::asString($service["execute_interval"] ?? '')); ?></td>
-                                    <td><?php echo text(TypeCoerce::asString($service["function"] ?? '')); ?></td>
-                                    <td><small><?php echo text(TypeCoerce::asString($service["require_once"] ?? '')); ?></small></td>
-                                </tr>
-                                <?php
-                            }
-                            ?>
-                        </tbody>
-                    </table>
-                </div>
-            </div>
+            <script>
+                (function () {
+                    var KEY = 'claimrev.setup.open';
+                    var saved = {};
+                    try { saved = JSON.parse(window.localStorage.getItem(KEY) || '{}') || {}; } catch (e) { saved = {}; }
+                    function store() {
+                        try { window.localStorage.setItem(KEY, JSON.stringify(saved)); } catch (e) { /* private mode: just don't remember */ }
+                    }
+                    document.querySelectorAll('details.claimrev-section, #claimrev-run-url').forEach(function (d) {
+                        if (!d.hasAttribute('data-claimrev-forced') && saved[d.id] === true) {
+                            d.open = true;
+                        }
+                        var summary = d.querySelector(':scope > summary');
+                        if (summary) {
+                            // Only a user's click is remembered, not a section that opened itself.
+                            summary.addEventListener('click', function () {
+                                setTimeout(function () { saved[d.id] = d.open; store(); }, 0);
+                            });
+                        }
+                    });
+                    // Checklist links (#claimrev-...) open their section, and any fold around it.
+                    function reveal(id) {
+                        var el = document.getElementById(id);
+                        if (!el) { return; }
+                        for (var n = el; n; n = n.parentElement) {
+                            if (n.tagName === 'DETAILS') { n.open = true; }
+                        }
+                        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    }
+                    document.querySelectorAll('a[href^="#claimrev-"]').forEach(function (a) {
+                        a.addEventListener('click', function (e) {
+                            e.preventDefault();
+                            reveal(a.getAttribute('href').slice(1));
+                        });
+                    });
+                    if (window.location.hash.indexOf('#claimrev-') === 0) {
+                        reveal(window.location.hash.slice(1));
+                    }
+                })();
+            </script>
 
             <!-- Create Partner Modal -->
             <div class="modal fade" id="createPartnerModal" tabindex="-1" role="dialog" aria-labelledby="createPartnerModalLabel" aria-hidden="true">
