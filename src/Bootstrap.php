@@ -25,7 +25,6 @@ use OpenEMR\BC\ServiceContainer;
 use OpenEMR\Common\Twig\TwigContainer;
 use OpenEMR\Core\Kernel;
 use OpenEMR\Core\OEGlobalsBag;
-use OpenEMR\Events\Appointments\AppointmentSetEvent;
 use OpenEMR\Events\Appointments\CalendarUserGetEventsFilter;
 use OpenEMR\Events\Core\ScriptFilterEvent;
 use OpenEMR\Events\Core\StyleFilterEvent;
@@ -38,7 +37,6 @@ use OpenEMR\Events\RestApiExtend\RestApiCreateEvent;
 use OpenEMR\Events\RestApiExtend\RestApiResourceServiceEvent;
 use OpenEMR\Events\RestApiExtend\RestApiScopeEvent;
 use OpenEMR\Menu\MenuEvent;
-use OpenEMR\Modules\ClaimRevConnector\ClaimRevRteService;
 use OpenEMR\Modules\ClaimRevConnector\Compat\KernelCompat;
 use OpenEMR\Services\Globals\GlobalSetting;
 use Psr\Log\LoggerInterface;
@@ -116,7 +114,6 @@ class Bootstrap
             $this->registerTemplateEvents();
             $this->subscribeToApiEvents();
             $this->registerDemographicsEvents();
-            $this->registerEligibilityEvents();
             $this->registerCalendarIndicators();
             $this->registerReadyToBill();
         }
@@ -166,21 +163,6 @@ class Bootstrap
         if ($this->getGlobalConfig()->getGlobalSetting(GlobalConfig::CONFIG_ENABLE_ELIGIBILITY_CARD)) {
             $this->eventDispatcher->addListener(pRenderEvent::EVENT_SECTION_LIST_RENDER_AFTER, $this->renderEligibilitySection(...));
         }
-    }
-
-    public function registerEligibilityEvents()
-    {
-        if ($this->getGlobalConfig()->getGlobalSetting(GlobalConfig::CONFIG_ENABLE_REALTIME_ELIGIBILITY)) {
-            $this->eventDispatcher->addListener(AppointmentSetEvent::EVENT_HANDLE, $this->renderAppointmentSetEvent(...));
-        }
-    }
-    public function renderAppointmentSetEvent(AppointmentSetEvent $event): void
-    {
-        $eid = $event->eid;
-        if (!is_int($eid) && !is_string($eid)) {
-            return;
-        }
-        ClaimRevRteService::createEligibilityFromAppointment($eid);
     }
 
     public function registerCalendarIndicators(): void

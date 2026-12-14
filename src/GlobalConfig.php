@@ -37,7 +37,6 @@ class GlobalConfig
     public const CONFIG_SERVICE_TYPE_CODES = "oe_claimrev_config_service_type_codes";
     public const CONFIG_ENABLE_ELIGIBILITY_CARD = "oe_claimrev_config_add_eligibility_card";
     public const CONFIG_USE_FACILITY_FOR_ELIGIBILITY = "oe_claimrev_config_use_facility_for_eligibility";
-    public const CONFIG_ENABLE_REALTIME_ELIGIBILITY = "oe_claimrev_enable_rte";
     public const CONFIG_ENABLE_RESULTS_ELIGIBILITY = "oe_claimrev_eligibility_results_age";
     public const CONFIG_ENABLE_AUTO_SEND_ELIGIBILITY = "oe_claimrev_send_eligibility";
     public const CONFIG_X12_PARTNER_NAME = "oe_claimrev_x12_partner_name";
@@ -369,12 +368,6 @@ class GlobalConfig
             self::CONFIG_USE_FACILITY_FOR_ELIGIBILITY => [
                 'title' => 'Use Facility for Eligibility',
                 'description' => 'Information requester will be facility rather than provider',
-                'type' => GlobalSetting::DATA_TYPE_BOOL,
-                'default' => '',
-            ],
-            self::CONFIG_ENABLE_REALTIME_ELIGIBILITY => [
-                'title' => 'Turn on Real-Time Eligibility',
-                'description' => 'Enables eligibility checks on patients eligibility when an appointment is created',
                 'type' => GlobalSetting::DATA_TYPE_BOOL,
                 'default' => '',
             ],

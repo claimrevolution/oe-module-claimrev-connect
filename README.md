@@ -72,7 +72,6 @@ events, no posting endpoints) — pages that try to load show
 | `oe_claimrev_config_add_menu_button`             | Add the module's top-nav menu item (re-login required).                                                                     |
 | `oe_claimrev_config_add_eligibility_card`        | Add the eligibility card to the patient dashboard.                                                                          |
 | `oe_claimrev_config_use_facility_for_eligibility`| Use the facility (rather than the appointment provider) as the 270 information receiver.                                    |
-| `oe_claimrev_enable_rte`                         | Real-time eligibility — kick off a check when an appointment is created.                                                    |
 | `oe_claimrev_eligibility_results_age`            | Days before a stored eligibility result is considered stale. Used by the sweep + calendar indicators.                       |
 | `oe_claimrev_send_eligibility`                   | Master switch for the background eligibility send service.                                                                  |
 | `oe_claimrev_enable_watchdog`                    | Auto-resets ClaimRev background services that stay in `running=1` for >10 minutes (PHP crash, OOM kill). Default on.        |
